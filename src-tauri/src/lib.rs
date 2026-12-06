@@ -595,9 +595,22 @@ async fn hls_response(
 /// station that opened it, and the front end has to be able to tell a late
 /// title from a current one.
 #[derive(Clone, Serialize)]
-struct IcyTitle {
-    url: String,
-    title: String,
+#[serde(rename_all = "camelCase")]
+struct IcyTitle<'a> {
+    url: &'a str,
+    title: &'a str,
+    relay_url: &'a str,
+    connection_id: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RelaySourceEvent<'a> {
+    relay_url: &'a str,
+    station_url: &'a str,
+    connection_id: u64,
+    #[serde(flatten)]
+    info: &'a stream::StreamInfo,
 }
 
 /// Hand back a loopback URL that plays `url`, or None when the relay is not
@@ -612,6 +625,14 @@ fn relay_url(state: State<'_, AppState>, url: String, quiet: Option<bool>) -> Op
             relay.route(&url)
         }
     })
+}
+
+/// Release a prepared load that never reached the media element.
+#[tauri::command]
+fn relay_close(state: State<'_, AppState>, relay_url: String) {
+    if let Some(relay) = state.relay.lock().unwrap().as_ref() {
+        relay.close_prepared(&relay_url);
+    }
 }
 
 /// WebKitGTK cannot stream media from Tauri's asset protocol. Only files
@@ -676,12 +697,25 @@ async fn track_artwork(path: String) -> Result<Option<String>, String> {
 
 #[tauri::command]
 async fn probe_stream(
+    state: State<'_, AppState>,
     url: String,
     want_title: bool,
     // Optional so the call sites that do not care keep deserializing. Set by
     // the now-playing poll, which already holds a direct URL.
     skip_resolve: Option<bool>,
+    prepare_relay: Option<bool>,
+    quiet: Option<bool>,
+    skip_urls: Option<Vec<String>>,
 ) -> Result<stream::StreamInfo, String> {
+    if prepare_relay == Some(true) {
+        let relay = state.relay.lock().unwrap().clone();
+        let skip_urls = skip_urls.unwrap_or_default();
+        let (mut info, source) = stream::prepare(&url, &skip_urls).await?;
+        if let (Some(relay), Some(source)) = (relay, source) {
+            info.relay_url = Some(relay.route_prepared(&url, quiet == Some(true), source, skip_urls));
+        }
+        return Ok(info);
+    }
     stream::probe(&url, want_title, skip_resolve.unwrap_or(false)).await
 }
 
@@ -1183,22 +1217,27 @@ pub fn run() {
                 // is already playing, and knows nothing about Tauri; this is
                 // how they reach the window.
                 let emitter = relay_handle.clone();
-                let on_title: relay::TitleSink = Arc::new(move |url: &str, title: &str| {
-                    #[cfg(target_os = "android")]
-                    tauri_plugin_android_audio::update_stream_title(
-                        &emitter,
-                        url.to_string(),
-                        title.to_string(),
-                    );
-                    let _ = emitter.emit(
-                        "icy-title",
-                        IcyTitle {
-                            url: url.to_string(),
-                            title: title.to_string(),
-                        },
-                    );
+                let on_event: relay::EventSink = Arc::new(move |event| match event {
+                    relay::RelayEvent::Title { relay_url, station_url, connection_id, title } => {
+                        #[cfg(target_os = "android")]
+                        tauri_plugin_android_audio::update_stream_title(
+                            &emitter,
+                            station_url.to_string(),
+                            title.to_string(),
+                        );
+                        let _ = emitter.emit(
+                            "icy-title",
+                            IcyTitle { url: station_url, title, relay_url, connection_id },
+                        );
+                    }
+                    relay::RelayEvent::Source { relay_url, station_url, connection_id, info } => {
+                        let _ = emitter.emit(
+                            "relay-source",
+                            RelaySourceEvent { relay_url, station_url, connection_id, info },
+                        );
+                    }
                 });
-                match relay::Relay::start(on_title).await {
+                match relay::Relay::start(on_event).await {
                     Ok(relay) => {
                         *relay_handle.state::<AppState>().relay.lock().unwrap() = Some(relay);
                     }
@@ -1295,6 +1334,7 @@ pub fn run() {
             backup_track,
             probe_stream,
             relay_url,
+            relay_close,
             local_file_url,
             track_artwork,
             hls_session,

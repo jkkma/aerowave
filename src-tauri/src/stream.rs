@@ -14,8 +14,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use aerowave_core::icy::{
-    decode_text, head_end, is_hls, is_playable_type, looks_like_playlist, metadata_interval,
-    parse_head, playlist_prefix, playlist_urls, socket_host, Head, MetaStrip, PlaylistPrefix,
+    decode_text, error_document_prefix, head_end, is_hls, is_playable_type, looks_like_playlist,
+    metadata_interval, parse_head, playlist_prefix, playlist_urls, socket_host, Head, MetaStrip,
+    PlaylistPrefix,
 };
 use aerowave_core::network::{clear_userinfo, inherit_userinfo, StationNetwork};
 use aerowave_core::stream_tags::StreamTags;
@@ -50,8 +51,9 @@ pub(crate) const RELAY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const ICY_HEAD_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_REDIRECTS: usize = 6;
 const MAX_PLAYLIST_DEPTH: usize = 2;
-const MAX_STATION_CANDIDATES: usize = 8;
-const ALTERNATE_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const MAX_STATION_CANDIDATES: usize = 8;
+const ALTERNATE_WAIT: Duration = Duration::from_secs(2);
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(22);
 
 static PROBE_CLIENTS: OnceLock<StationClients> = OnceLock::new();
 static RELAY_CLIENTS: OnceLock<StationClients> = OnceLock::new();
@@ -178,6 +180,10 @@ fn is_redirect(status: reqwest::StatusCode) -> bool {
 pub struct StreamInfo {
     /// The URL that should actually be handed to <audio>.
     pub url: String,
+    /// The selected playlist entry before redirects, when it differs from
+    /// the final URL. Unlike a signed destination, it can identify a retry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_url: Option<String>,
     pub name: Option<String>,
     pub genre: Option<String>,
     pub bitrate: Option<String>,
@@ -190,6 +196,9 @@ pub struct StreamInfo {
     pub hls: bool,
     /// Only a successfully resolved ordinary LAN source may bypass the relay.
     pub direct_fallback_allowed: bool,
+    pub has_alternates: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
 }
 
 /// What `resolve` arrived at. The stream arm carries the open response, so the
@@ -214,47 +223,107 @@ enum Resolved {
 }
 
 impl Resolved {
+    fn final_url(&self) -> &str {
+        match self {
+            Self::Stream { final_url, .. }
+            | Self::Icy { final_url, .. }
+            | Self::Hls { final_url, .. } => final_url,
+        }
+    }
+
+    fn interval(&self) -> Result<usize, &'static str> {
+        match self {
+            Self::Stream { resp, .. } => http_metaint(resp),
+            Self::Icy { head, .. } => head.metadata_interval(),
+            Self::Hls { .. } => Ok(0),
+        }
+    }
+
     /// A playlist can name a mount that sends audio headers before it fails.
     /// Check for initial bytes while the resolver can still try another entry.
     async fn confirm_audio(&mut self) -> Result<(), String> {
-        let primed = match self {
+        match self {
             Self::Stream { resp, primed, .. } => {
-                metadata_interval(header(resp, "icy-metaint").as_deref())?;
-                while primed.is_empty() {
+                while !audio_prefix_ready(primed, false)? {
                     let Some(chunk) = resp.chunk().await.map_err(|e| describe(&e.without_url()))?
                     else {
-                        break;
+                        audio_prefix_ready(primed, true)?;
+                        return Ok(());
                     };
                     primed.extend_from_slice(&chunk);
                 }
-                primed
             }
-            Self::Icy {
-                socket,
-                head,
-                primed,
-                ..
-            } => {
-                metadata_interval(head.get("icy-metaint"))?;
-                if primed.is_empty() {
+            Self::Icy { socket, primed, .. } => {
+                while !audio_prefix_ready(primed, false)? {
                     let mut chunk = [0u8; 2048];
                     let read = socket.read(&mut chunk).await.map_err(|e| e.to_string())?;
+                    if read == 0 {
+                        audio_prefix_ready(primed, true)?;
+                        return Ok(());
+                    }
                     primed.extend_from_slice(&chunk[..read]);
                 }
-                primed
             }
-            Self::Hls { .. } => return Ok(()),
-        };
-        if primed.is_empty() {
-            return Err("the station returned an empty audio response".into());
+            Self::Hls { .. } => {}
         }
         Ok(())
+    }
+}
+
+fn audio_prefix_ready(bytes: &[u8], eof: bool) -> Result<bool, String> {
+    if eof && bytes.is_empty() {
+        return Err("the station returned an empty audio response".into());
+    }
+    let inspected = bytes.len().min(MAX_PLAYLIST_PREFIX_BYTES);
+    match error_document_prefix(&bytes[..inspected], eof) {
+        PlaylistPrefix::Recognized => Err("the station returned an error page instead of audio".into()),
+        PlaylistPrefix::Incomplete => Ok(inspected == MAX_PLAYLIST_PREFIX_BYTES),
+        PlaylistPrefix::Other => Ok(true),
     }
 }
 
 enum Candidate {
     Source(Resolved),
     Playlist(Vec<String>),
+}
+
+struct Selection {
+    source: Resolved,
+    candidate_url: String,
+    has_alternates: bool,
+}
+
+impl Selection {
+    fn info(&self, network: StationNetwork) -> StreamInfo {
+        let url = self.source.final_url();
+        let mut info = StreamInfo {
+            url: url.into(),
+            candidate_url: (self.candidate_url != url).then(|| self.candidate_url.clone()),
+            direct_fallback_allowed: network == StationNetwork::Lan,
+            has_alternates: self.has_alternates,
+            ..Default::default()
+        };
+        match &self.source {
+            Resolved::Stream { resp, content_type, .. } => {
+                info.name = header(resp, "icy-name");
+                info.genre = header(resp, "icy-genre");
+                info.bitrate = header(resp, "icy-br");
+                info.content_type = Some(content_type.clone()).filter(|c| !c.is_empty());
+            }
+            Resolved::Icy { head, .. } => {
+                info.name = head.get("icy-name").map(str::to_string);
+                info.genre = head.get("icy-genre").map(str::to_string);
+                info.bitrate = head.get("icy-br").map(str::to_string);
+                info.content_type = head.get("content-type").map(str::to_ascii_lowercase);
+            }
+            Resolved::Hls { content_type, .. } => {
+                info.content_type = Some(content_type.clone()).filter(|c| !c.is_empty());
+                info.hls = true;
+                info.direct_fallback_allowed = false;
+            }
+        }
+        info
+    }
 }
 
 /// An HTTP attempt that may still have reached a plaintext Shoutcast-v1
@@ -417,7 +486,10 @@ async fn open_candidate(
     let mime = content_type.split(';').next().unwrap_or("").trim();
     let playlist = !skip_resolve
         && (looks_like_playlist(final_url.path(), &content_type)
-            || (matches!(mime, "" | "application/octet-stream" | "text/plain")
+            || (matches!(
+                mime,
+                "" | "application/octet-stream" | "text/plain" | "application/xml" | "text/xml"
+            )
                 && sniff_playlist(&mut resp, &mut primed)
                     .await
                     .map_err(ResolveError::refused)?));
@@ -472,14 +544,24 @@ async fn resolve(
     url: &str,
     want_metadata: bool,
     network: &mut StationNetwork,
-    skip_resolve: bool,
-) -> Result<Resolved, ResolveError> {
-    let mut pending = vec![(url.trim().to_string(), *network, 0)];
+    options: ResolveOptions<'_>,
+) -> Result<Selection, ResolveError> {
+    const EXCLUDED: &str = "that playlist entry was already tried";
+    let root = reqwest::Url::parse(url.trim())
+        .map_err(|error| ResolveError::refused(format!("invalid station URL: {error}")))?;
+    let mut pending = vec![(root.to_string(), *network, 0)];
     let mut seen = HashSet::new();
     let mut first_error = None;
     let mut attempts = 0;
     while let Some((current, mut branch_network, depth)) = pending.pop() {
-        if attempts == MAX_STATION_CANDIDATES {
+        // A resolved leaf may get a different signed redirect on each open.
+        // Still fetch the submitted URL: its playlist can contain alternatives
+        // even if that same URL previously answered directly with audio.
+        if depth > 0 && options.skip_urls.contains(&current) {
+            first_error.get_or_insert_with(|| ResolveError::refused(EXCLUDED));
+            continue;
+        }
+        if depth > 0 && attempts == MAX_STATION_CANDIDATES {
             break;
         }
         if !seen.insert((
@@ -489,24 +571,38 @@ async fn resolve(
         )) {
             continue;
         }
-        attempts += 1;
-        let attempt = open_candidate(
-            clients,
-            &current,
-            want_metadata,
-            &mut branch_network,
-            skip_resolve,
-        );
-        let result = if pending.is_empty() {
-            attempt.await
-        } else {
-            tokio::time::timeout(ALTERNATE_WAIT, async {
-                let mut candidate = attempt.await?;
-                if let Candidate::Source(source) = &mut candidate {
+        attempts += usize::from(depth > 0);
+        let has_alternates = attempts < MAX_STATION_CANDIDATES
+            && pending.iter().any(|(url, _, _)| !options.skip_urls.contains(url));
+        let attempt = async {
+            let mut candidate = open_candidate(
+                clients,
+                &current,
+                want_metadata,
+                &mut branch_network,
+                options.skip_resolve,
+            )
+            .await?;
+            if let Candidate::Source(source) = &mut candidate {
+                if options.skip_urls.contains(&current)
+                    || options.skip_urls.contains(source.final_url())
+                {
+                    return Err(ResolveError::refused(EXCLUDED));
+                }
+                if !options.allow_hls && matches!(source, Resolved::Hls { .. }) {
+                    return Err(ResolveError::refused("HLS uses a different player"));
+                }
+                source.interval().map_err(ResolveError::refused)?;
+                if has_alternates || options.confirm_audio {
                     source.confirm_audio().await.map_err(ResolveError::refused)?;
                 }
-                Ok(candidate)
-            })
+            }
+            Ok(candidate)
+        };
+        let result = if !has_alternates {
+            attempt.await
+        } else {
+            tokio::time::timeout(ALTERNATE_WAIT, attempt)
             .await
             .unwrap_or_else(|_| {
                 Err(ResolveError::refused(
@@ -518,7 +614,11 @@ async fn resolve(
         let error = match result {
             Ok(Candidate::Source(source)) => {
                 *network = branch_network;
-                return Ok(source);
+                return Ok(Selection {
+                    source,
+                    candidate_url: current,
+                    has_alternates,
+                });
             }
             Ok(Candidate::Playlist(candidates)) if depth < MAX_PLAYLIST_DEPTH => {
                 pending.extend(
@@ -542,6 +642,20 @@ async fn resolve(
         .unwrap_or_else(|| ResolveError::refused("playlist links went round in circles")))
 }
 
+struct ResolveOptions<'a> {
+    skip_resolve: bool,
+    skip_urls: &'a HashSet<String>,
+    allow_hls: bool,
+    confirm_audio: bool,
+}
+
+fn excluded_urls(urls: &[String]) -> HashSet<String> {
+    urls.iter()
+        .take(MAX_STATION_CANDIDATES)
+        .filter_map(|url| reqwest::Url::parse(url.trim()).ok().map(Into::into))
+        .collect()
+}
+
 /// One response header, decoded the way ICY text has to be.
 ///
 /// Not `to_str`, which only succeeds for visible ASCII: `icy-name` and
@@ -553,6 +667,15 @@ fn header(resp: &reqwest::Response, key: &str) -> Option<String> {
         .get(key)
         .map(|v| decode_text(v.as_bytes()).trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn http_metaint(resp: &reqwest::Response) -> Result<usize, &'static str> {
+    metadata_interval(
+        resp.headers()
+            .get("icy-metaint")
+            .map(|value| value.to_str().map_err(|_| "invalid icy-metaint header"))
+            .transpose()?,
+    )
 }
 
 /// Ask the stream about itself, over HTTP if that works and by hand if it
@@ -572,31 +695,30 @@ async fn probe_inner(
         reqwest::Url::parse(url.trim()).map_err(|e| format!("invalid station URL: {e}"))?;
     let mut network = StationNetwork::for_source(&parsed);
     let clients = station_clients(&PROBE_CLIENTS, Duration::from_secs(5))?;
-    match resolve(clients, url, true, &mut network, skip_resolve)
-        .await
-        .map_err(|error| error.message)?
-    {
-        Resolved::Hls {
-            final_url,
-            content_type,
-        } => Ok(StreamInfo {
-            url: final_url,
-            content_type: Some(content_type).filter(|c| !c.is_empty()),
-            hls: true,
-            ..Default::default()
-        }),
-        Resolved::Stream {
-            resp,
-            primed,
-            final_url,
-            content_type,
-        } => http_probe(resp, primed, final_url, content_type, want_title, network).await,
-        Resolved::Icy {
-            socket,
-            head,
-            primed,
-            final_url,
-        } => Ok(icy_probe(socket, head, primed, final_url, want_title, network).await),
+    let selected = resolve(
+        clients,
+        url,
+        true,
+        &mut network,
+        ResolveOptions {
+            skip_resolve,
+            skip_urls: &HashSet::new(),
+            allow_hls: true,
+            confirm_audio: false,
+        },
+    )
+    .await
+    .map_err(|error| error.message)?;
+    let info = selected.info(network);
+    if !want_title {
+        return Ok(info);
+    }
+    match selected.source {
+        Resolved::Hls { .. } => Ok(info),
+        Resolved::Stream { resp, primed, .. } => http_probe(resp, primed, info).await,
+        Resolved::Icy { socket, head, primed, .. } => {
+            Ok(icy_probe(socket, head, primed, info).await)
+        }
     }
 }
 
@@ -822,36 +944,15 @@ async fn icy_probe(
     mut socket: tokio::net::TcpStream,
     head: Head,
     mut body: Vec<u8>,
-    final_url: String,
-    want_title: bool,
-    network: StationNetwork,
+    mut info: StreamInfo,
 ) -> StreamInfo {
-    let content_type = head
-        .get("content-type")
-        .map(|content_type| content_type.to_ascii_lowercase());
-
-    let mut info = StreamInfo {
-        url: final_url.clone(),
-        name: head.get("icy-name").map(str::to_string),
-        genre: head.get("icy-genre").map(str::to_string),
-        bitrate: head.get("icy-br").map(str::to_string),
-        content_type: content_type.clone(),
-        title: None,
-        warning: None,
-        hls: false,
-        direct_fallback_allowed: network == StationNetwork::Lan,
-    };
-
-    if !want_title {
-        return info;
-    }
     let metaint = head
-        .get("icy-metaint")
-        .and_then(|value| value.trim().parse().ok())
+        .metadata_interval()
+        .ok()
         .filter(|&interval| interval > 0 && interval < MAX_META_BYTES)
         .unwrap_or(0);
     let mut strip = (metaint > 0).then(|| MetaStrip::new(metaint));
-    let mut tags = StreamTags::for_stream(content_type.as_deref().unwrap_or(""), &final_url);
+    let mut tags = StreamTags::for_stream(info.content_type.as_deref().unwrap_or(""), &info.url);
     if strip.is_none() && tags.is_none() {
         return info;
     }
@@ -899,32 +1000,14 @@ async fn icy_probe(
 async fn http_probe(
     resp: reqwest::Response,
     primed: Vec<u8>,
-    direct: String,
-    content_type: String,
-    want_title: bool,
-    network: StationNetwork,
+    mut info: StreamInfo,
 ) -> Result<StreamInfo, String> {
-    let mut info = StreamInfo {
-        url: direct.clone(),
-        name: header(&resp, "icy-name"),
-        genre: header(&resp, "icy-genre"),
-        bitrate: header(&resp, "icy-br"),
-        content_type: Some(content_type.clone()).filter(|c| !c.is_empty()),
-        title: None,
-        warning: None,
-        hls: false,
-        direct_fallback_allowed: network == StationNetwork::Lan,
-    };
-
-    if !want_title {
-        return Ok(info);
-    }
-    let metaint = header(&resp, "icy-metaint")
-        .and_then(|value| value.trim().parse().ok())
+    let metaint = http_metaint(&resp)
+        .ok()
         .filter(|&interval| interval > 0 && interval < MAX_META_BYTES)
         .unwrap_or(0);
     let mut strip = (metaint > 0).then(|| MetaStrip::new(metaint));
-    let mut tags = StreamTags::for_stream(&content_type, &direct);
+    let mut tags = StreamTags::for_stream(info.content_type.as_deref().unwrap_or(""), &info.url);
     if strip.is_none() && tags.is_none() {
         return Ok(info);
     }
@@ -972,10 +1055,7 @@ pub enum RelayBody {
 }
 
 pub struct RelaySource {
-    pub content_type: String,
-    /// The final upstream address identifies a native Ogg/FLAC container even
-    /// when the user supplied a playlist wrapper with no useful extension.
-    pub metadata_url: String,
+    pub info: StreamInfo,
     pub body: RelayBody,
     /// What `icy-metaint` said, or 0 for a server interleaving nothing. The
     /// relay strips the blocks this far apart back out; see `MetaStrip`.
@@ -992,7 +1072,26 @@ pub struct RelaySource {
 /// different job from copying bytes, and rewriting the playlist's origin
 /// breaks hls.js's own URI resolution. HLS goes through `hls.rs` instead,
 /// which hands back one file at a time.
-pub async fn open_for_relay(url: &str) -> Result<RelaySource, String> {
+pub async fn open_for_relay(url: &str, skip_urls: &[String]) -> Result<RelaySource, String> {
+    let (_, source) = prepare_inner(url, skip_urls, false, RELAY_READ_TIMEOUT).await?;
+    source.ok_or_else(|| "HLS uses a different player".into())
+}
+
+/// Select a decoder and, for ordinary radio, retain the exact audio response
+/// that supplied the headers. The media request can claim it from the relay.
+pub async fn prepare(
+    url: &str,
+    skip_urls: &[String],
+) -> Result<(StreamInfo, Option<RelaySource>), String> {
+    prepare_inner(url, skip_urls, true, PREPARE_TIMEOUT).await
+}
+
+async fn prepare_inner(
+    url: &str,
+    skip_urls: &[String],
+    allow_hls: bool,
+    deadline: Duration,
+) -> Result<(StreamInfo, Option<RelaySource>), String> {
     // `Icy-MetaData: 1`, and the relay takes the blocks out again on the way
     // past. Asking for metadata and *copying* it was what broke: the blocks
     // land every `icy-metaint` bytes, so a `StreamTitle='...'` ends up in the
@@ -1010,51 +1109,33 @@ pub async fn open_for_relay(url: &str) -> Result<RelaySource, String> {
     // An established radio stream gets longer to recover from a quiet stretch
     // than a short probe, but a dead connection still ends on its own.
     let clients = station_clients(&RELAY_CLIENTS, RELAY_READ_TIMEOUT)?;
-    match tokio::time::timeout(
-        RELAY_READ_TIMEOUT,
-        resolve(clients, url, true, &mut network, false),
+    let skip_urls = excluded_urls(skip_urls);
+    let selected = tokio::time::timeout(
+        deadline,
+        resolve(
+            clients,
+            url,
+            true,
+            &mut network,
+            ResolveOptions {
+                skip_resolve: false,
+                skip_urls: &skip_urls,
+                allow_hls,
+                confirm_audio: true,
+            },
+        ),
     )
     .await
     .map_err(|_| "timed out opening the station".to_string())?
-    .map_err(|error| error.message)?
-    {
-        Resolved::Stream {
-            resp,
-            primed,
-            final_url,
-            content_type,
-        } => {
-            let content_type = if content_type.is_empty() {
-                "audio/mpeg".to_string()
-            } else {
-                content_type
-            };
-            Ok(RelaySource {
-                content_type,
-                metadata_url: final_url,
-                metaint: metadata_interval(header(&resp, "icy-metaint").as_deref())?,
-                body: RelayBody::Http {
-                    response: resp,
-                    primed,
-                },
-            })
-        }
-        Resolved::Hls { .. } => Err("HLS - this plays through hls.rs, not the relay".into()),
-        Resolved::Icy {
-            socket,
-            head,
-            primed,
-            final_url,
-        } => Ok(RelaySource {
-            content_type: head
-                .get("content-type")
-                .map(|c| c.to_ascii_lowercase())
-                .unwrap_or_else(|| "audio/mpeg".to_string()),
-            metadata_url: final_url,
-            metaint: metadata_interval(head.get("icy-metaint"))?,
-            body: RelayBody::Icy { socket, primed },
-        }),
-    }
+    .map_err(|error| error.message)?;
+    let info = selected.info(network);
+    let metaint = selected.source.interval()?;
+    let body = match selected.source {
+        Resolved::Stream { resp, primed, .. } => RelayBody::Http { response: resp, primed },
+        Resolved::Icy { socket, primed, .. } => RelayBody::Icy { socket, primed },
+        Resolved::Hls { .. } => return Ok((info, None)),
+    };
+    Ok((info.clone(), Some(RelaySource { info, body, metaint })))
 }
 
 /// Fetch one public HLS resource with a hard size cap and deadline. The
@@ -1196,7 +1277,19 @@ mod tests {
         };
         let url = format!("http://station.test:{}/stream", address.port());
         let mut network = StationNetwork::Public;
-        let result = resolve(&clients, &url, false, &mut network, false).await;
+        let result = resolve(
+            &clients,
+            &url,
+            false,
+            &mut network,
+            ResolveOptions {
+                skip_resolve: false,
+                skip_urls: &HashSet::new(),
+                allow_hls: true,
+                confirm_audio: false,
+            },
+        )
+        .await;
         let error = result.err().expect("private hop was accepted");
         assert!(
             error.raw_url.is_none(),

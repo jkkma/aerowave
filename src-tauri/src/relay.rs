@@ -17,17 +17,20 @@
 //! intended client and none of this should be reachable from off the machine.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use aerowave_core::icy::MetaStrip;
 use aerowave_core::local_media;
 use aerowave_core::stream_tags::StreamTags;
+use futures_util::future::{select, Either};
 use futures_util::StreamExt;
 use rand::Rng;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::stream::{open_for_relay, RelayBody, RELAY_READ_TIMEOUT};
+use crate::stream::{open_for_relay, RelayBody, RelaySource, StreamInfo, RELAY_READ_TIMEOUT};
 
 /// A request head is a few hundred bytes and the webview sends nothing like
 /// this much. Anything still writing one after this is not a browser.
@@ -35,11 +38,12 @@ const MAX_HEAD_BYTES: usize = 8 * 1024;
 /// Stations addressable at once. Browsing can register a great many in one
 /// session, and the table must not grow for as long as the app is open.
 const MAX_ROUTES: usize = 128;
+const PREPARED_LEASE: Duration = Duration::from_secs(10);
 
 pub struct Relay {
     pub port: u16,
     routes: Mutex<Routes>,
-    on_title: TitleSink,
+    on_event: EventSink,
     #[cfg(target_os = "linux")]
     files: Mutex<FileRoutes>,
 }
@@ -59,19 +63,27 @@ struct FileRoutes {
     order: VecDeque<String>,
 }
 
-/// What to do with a title the stream has just announced, given the station
-/// URL it came from and the title itself.
-///
-/// A callback rather than an `AppHandle` on purpose: it is what keeps this
-/// file free of Tauri, and that is the only reason `examples/relaycheck.rs`
-/// can link the relay without WebView2 and the Win32 GUI stack behind it.
-/// `lib.rs` passes one that emits `icy-title`; the example passes one that
-/// prints.
-pub type TitleSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
+/// The event callback keeps Tauri out of the transport and its test examples.
+pub enum RelayEvent<'a> {
+    Source {
+        relay_url: &'a str,
+        station_url: &'a str,
+        connection_id: u64,
+        info: &'a StreamInfo,
+    },
+    Title {
+        relay_url: &'a str,
+        station_url: &'a str,
+        connection_id: u64,
+        title: &'a str,
+    },
+}
+
+pub type EventSink = Arc<dyn Fn(RelayEvent<'_>) + Send + Sync>;
 
 #[derive(Default)]
 struct Routes {
-    by_token: HashMap<String, StationRoute>,
+    by_token: HashMap<String, Arc<Route>>,
     by_station: HashMap<StationRoute, String>,
     order: VecDeque<String>,
 }
@@ -82,6 +94,13 @@ struct StationRoute {
     quiet: bool,
 }
 
+struct Route {
+    station: StationRoute,
+    prepared: Option<Arc<Mutex<Option<RelaySource>>>>,
+    skip_urls: Vec<String>,
+    connection_id: AtomicU64,
+}
+
 fn token() -> String {
     let bytes: [u8; 16] = rand::thread_rng().gen();
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -90,7 +109,7 @@ fn token() -> String {
 impl Relay {
     /// Bind the loopback listener and start accepting. Port 0: the OS picks
     /// one, so nothing is assumed about what happens to be free.
-    pub async fn start(on_title: TitleSink) -> Result<Arc<Self>, String> {
+    pub async fn start(on_event: EventSink) -> Result<Arc<Self>, String> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(|e| format!("could not open the local relay: {e}"))?;
@@ -101,7 +120,7 @@ impl Relay {
         let relay = Arc::new(Relay {
             port,
             routes: Mutex::new(Routes::default()),
-            on_title,
+            on_event,
             #[cfg(target_os = "linux")]
             files: Mutex::new(FileRoutes::default()),
         });
@@ -146,26 +165,64 @@ impl Relay {
             match routes.by_station.get(&station) {
                 Some(existing) => existing.clone(),
                 None => {
-                    let fresh = token();
-                    routes.by_token.insert(fresh.clone(), station.clone());
+                    let fresh = routes.insert(Route {
+                        station: station.clone(),
+                        prepared: None,
+                        skip_urls: Vec::new(),
+                        connection_id: AtomicU64::new(0),
+                    });
                     routes.by_station.insert(station, fresh.clone());
-                    routes.order.push_back(fresh.clone());
-                    while routes.order.len() > MAX_ROUTES {
-                        let Some(old) = routes.order.pop_front() else {
-                            break;
-                        };
-                        if let Some(stale) = routes.by_token.remove(&old) {
-                            routes.by_station.remove(&stale);
-                        }
-                    }
                     fresh
                 }
             }
         };
+        self.station_url(&token)
+    }
+
+    pub fn route_prepared(
+        &self,
+        url: &str,
+        quiet: bool,
+        source: RelaySource,
+        mut skip_urls: Vec<String>,
+    ) -> String {
+        // Send the response that selected the decoder on the first GET. The
+        // browser can reopen the route, in which case the station is resolved
+        // from its submitted address under the same policy as a new attempt.
+        skip_urls.truncate(crate::stream::MAX_STATION_CANDIDATES);
+        let prepared = Arc::new(Mutex::new(Some(source)));
+        let lease = Arc::downgrade(&prepared);
+        tokio::spawn(async move {
+            tokio::time::sleep(PREPARED_LEASE).await;
+            if let Some(lease) = lease.upgrade() {
+                lease.lock().unwrap().take();
+            }
+        });
+        let token = self.routes.lock().unwrap().insert(Route {
+            station: StationRoute { url: url.trim().into(), quiet },
+            prepared: Some(prepared),
+            skip_urls,
+            connection_id: AtomicU64::new(0),
+        });
+        self.station_url(&token)
+    }
+
+    pub fn close_prepared(&self, url: &str) {
+        let Some(token) = url.strip_prefix(&self.station_url("")) else {
+            return;
+        };
+        let mut routes = self.routes.lock().unwrap();
+        if routes.by_token.get(token).is_some_and(|route| route.prepared.is_some()) {
+            routes.by_token.remove(token);
+            routes.order.retain(|entry| entry != token);
+        }
+    }
+
+    fn station_url(&self, token: &str) -> String {
         format!("http://127.0.0.1:{}/s/{token}", self.port)
     }
 
-    fn upstream_for(&self, token: &str) -> Option<StationRoute> {
+    fn upstream_for(&self, token: &str) -> Option<Arc<Route>> {
         self.routes.lock().unwrap().by_token.get(token).cloned()
     }
 
@@ -278,27 +335,65 @@ impl Relay {
         let Some(route) = self.upstream_for(&request.token) else {
             return reply(&mut socket, "404 Not Found").await;
         };
-        let source = match open_for_relay(&route.url).await {
+        let (mut reader, mut writer) = socket.split();
+        let mut extra = [0u8; 1];
+        // A media load can be cancelled while the broadcaster is silent. A
+        // write failure alone only notices it once upstream starts talking.
+        let transfer = self.serve_station(&mut writer, &request.token, &route);
+        let disconnect = reader.read(&mut extra);
+        futures_util::pin_mut!(transfer, disconnect);
+        match select(disconnect, transfer).await {
+            Either::Left(_) => Ok(()),
+            Either::Right((result, _)) => result,
+        }
+    }
+
+    async fn serve_station(
+        &self,
+        socket: &mut (impl AsyncWrite + Unpin),
+        token: &str,
+        route: &Route,
+    ) -> std::io::Result<()> {
+        let connection_id = route.connection_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let prepared = route.prepared.as_ref().and_then(|source| source.lock().unwrap().take());
+        let source = match prepared {
+            Some(source) => Ok(source),
+            None => open_for_relay(&route.station.url, &route.skip_urls).await,
+        };
+        let source = match source {
             Ok(source) => source,
             // The player only ever sees a status code, so the reason goes to
             // the log. `probe_stream` is what puts words on the screen.
             Err(e) => {
                 eprintln!("aerowave relay: {e}");
-                return reply(&mut socket, "502 Bad Gateway").await;
+                return reply(socket, "502 Bad Gateway").await;
             }
         };
+        let relay_url = self.station_url(token);
+        let emit = |title: Option<&str>| {
+            if route.station.quiet || route.connection_id.load(Ordering::Relaxed) != connection_id {
+                return;
+            }
+            let station_url = route.station.url.as_str();
+            let relay_url = relay_url.as_str();
+            (self.on_event)(match title {
+                Some(title) => RelayEvent::Title { relay_url, station_url, connection_id, title },
+                None => RelayEvent::Source { relay_url, station_url, connection_id, info: &source.info },
+            });
+        };
+        emit(None);
+        let content_type = source.info.content_type.as_deref().unwrap_or("audio/mpeg");
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-store\r\n\
              Connection: close\r\n\r\n",
-            source.content_type
+            content_type
         );
         socket.write_all(head.as_bytes()).await?;
         let mut pipe = Pipe::new(
-            (!route.quiet).then_some(&self.on_title),
-            &route.url,
+            (!route.station.quiet).then_some(|title: &str| emit(Some(title))),
             source.metaint,
-            &source.content_type,
-            &source.metadata_url,
+            content_type,
+            &source.info.url,
         );
         match source.body {
             RelayBody::Http { response, primed } => {
@@ -306,12 +401,12 @@ impl Relay {
                 // the upstream socket raw instead would splice the chunk
                 // sizes into the audio, which is silence with extra steps.
                 if !primed.is_empty() {
-                    pipe.write(&mut socket, &primed).await?;
+                    pipe.write(socket, &primed).await?;
                 }
                 let mut body = response.bytes_stream();
                 while let Some(chunk) = body.next().await {
                     let Ok(chunk) = chunk else { break };
-                    pipe.write(&mut socket, &chunk).await?;
+                    pipe.write(socket, &chunk).await?;
                 }
             }
             RelayBody::Icy {
@@ -322,7 +417,7 @@ impl Relay {
                 // counted from the first body byte, so it goes through the
                 // same strip as everything after it.
                 if !primed.is_empty() {
-                    pipe.write(&mut socket, &primed).await?;
+                    pipe.write(socket, &primed).await?;
                 }
                 let mut chunk = [0u8; 16384];
                 loop {
@@ -334,11 +429,30 @@ impl Relay {
                     if read == 0 {
                         break;
                     }
-                    pipe.write(&mut socket, &chunk[..read]).await?;
+                    pipe.write(socket, &chunk[..read]).await?;
                 }
             }
         }
         Ok(())
+    }
+}
+
+impl Routes {
+    fn insert(&mut self, route: Route) -> String {
+        let fresh = token();
+        self.by_token.insert(fresh.clone(), Arc::new(route));
+        self.order.push_back(fresh.clone());
+        while self.order.len() > MAX_ROUTES {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(stale) = self.by_token.remove(&old) {
+                if stale.prepared.is_none() {
+                    self.by_station.remove(&stale.station);
+                }
+            }
+        }
+        fresh
     }
 }
 
@@ -347,34 +461,36 @@ impl Relay {
 /// A station that interleaves nothing gets no stripper and its bytes go
 /// straight through, which is what every relayed station did before titles
 /// were read here.
-struct Pipe<'a> {
-    on_title: Option<&'a TitleSink>,
-    url: &'a str,
+struct Pipe<F> {
+    on_title: Option<F>,
     strip: Option<MetaStrip>,
     tags: Option<StreamTags>,
     audio: Vec<u8>,
     last: Option<String>,
 }
 
-impl<'a> Pipe<'a> {
+impl<F: Fn(&str)> Pipe<F> {
     fn new(
-        on_title: Option<&'a TitleSink>,
-        url: &'a str,
+        on_title: Option<F>,
         metaint: usize,
         content_type: &str,
         metadata_url: &str,
     ) -> Self {
+        let tags = on_title.as_ref().and_then(|_| StreamTags::for_stream(content_type, metadata_url));
         Self {
             on_title,
-            url,
             strip: (metaint > 0).then(|| MetaStrip::new(metaint)),
-            tags: on_title.and_then(|_| StreamTags::for_stream(content_type, metadata_url)),
+            tags,
             audio: Vec::new(),
             last: None,
         }
     }
 
-    async fn write(&mut self, socket: &mut TcpStream, chunk: &[u8]) -> std::io::Result<()> {
+    async fn write(
+        &mut self,
+        socket: &mut (impl AsyncWrite + Unpin),
+        chunk: &[u8],
+    ) -> std::io::Result<()> {
         self.audio.clear();
         let mut titles = match self.strip.as_mut() {
             Some(strip) => strip.push(chunk, &mut self.audio),
@@ -386,17 +502,18 @@ impl<'a> Pipe<'a> {
         if let Some(tags) = self.tags.as_mut() {
             titles.extend(tags.push(&self.audio));
         }
-        if let Some(on_title) = self.on_title {
+        tokio::time::timeout(RELAY_READ_TIMEOUT, socket.write_all(&self.audio)).await??;
+        if let Some(on_title) = &self.on_title {
             for title in titles {
                 // Some streams repeat the current title in every block.
                 if self.last.as_deref() == Some(title.as_str()) {
                     continue;
                 }
-                on_title(self.url, &title);
+                on_title(&title);
                 self.last = Some(title);
             }
         }
-        socket.write_all(&self.audio).await
+        Ok(())
     }
 }
 
@@ -426,7 +543,7 @@ async fn read_request(socket: &mut TcpStream) -> std::io::Result<Option<local_me
         .and_then(local_media::request))
 }
 
-async fn reply(socket: &mut TcpStream, status: &str) -> std::io::Result<()> {
+async fn reply(socket: &mut (impl AsyncWrite + Unpin), status: &str) -> std::io::Result<()> {
     let head = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     socket.write_all(head.as_bytes()).await
 }

@@ -182,14 +182,16 @@ async fn main() {
     // that stripping found the blocks rather than leaving them in the audio.
     let heard: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let recorder = heard.clone();
-    let on_title: relay::TitleSink = Arc::new(move |url: &str, title: &str| {
-        recorder
-            .lock()
-            .unwrap()
-            .push((url.to_string(), title.to_string()));
+    let on_event: relay::EventSink = Arc::new(move |event| {
+        if let relay::RelayEvent::Title { station_url, title, .. } = event {
+            recorder
+                .lock()
+                .unwrap()
+                .push((station_url.to_string(), title.to_string()));
+        }
     });
 
-    let relay = match relay::Relay::start(on_title).await {
+    let relay = match relay::Relay::start(on_event).await {
         Ok(r) => r,
         Err(e) => {
             eprintln!("relay would not start: {e}");

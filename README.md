@@ -28,7 +28,10 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   history entry. Saved stations reflect their current names and stream URLs
   after edits. Next and Previous follow the order you started stepping through,
   even as each station that plays moves to the top of Recent. History survives
-  restarting the app and travels with backups.
+  restarting the app and travels with backups. A discovery keeps the stream
+  path you heard, including its capitalization. Continued playback retries a
+  transient history-write failure. Saved-list transport follows the visible
+  rows and stays idle when the current filter is empty.
 - Drag a station with the mouse to change its **Saved order**, including within
   search results or favourites. The list scrolls as you drag near its edges.
   Keyboard users can focus a station and press Alt + Up/Down. Moves save before
@@ -75,15 +78,18 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   neither a readable manifest nor metadata alone counts as success.
 - A station whose format is not already known is resolved before playback so
   an extensionless endpoint or a playlist pointing to HLS reaches hls.js. That
-  request also supplies the initial station headers, avoiding another immediate
-  metadata request. A known HLS directory entry can start its decoder directly.
+  request supplies the initial station headers. On desktop, the relay can hand
+  the open stream to the player or the editor's TEST decoder, so a rotating
+  playlist supplies both audio and station information from the same mount.
+  A known HLS directory entry can start its decoder directly.
 - `.pls`, `.m3u` and `.asx` links are followed to the real stream URL — in the relay
   now, so a playlist that does not admit to being one in its file name is
   followed just the same. Relative entries resolve against the playlist's final
-  address after redirects; ASX references can point to ordinary MP3 streams.
-  When a playlist offers several streams, an empty response, a connection that
-  stalls before sending audio, or an invalid ICY interval lets the player try
-  the next entry.
+  address after redirects. ASX references can lead to an MP3 or another
+  playlist, including ASX served as XML from an extensionless URL. Desktop
+  playback and TEST can try a later stream when an earlier mount is empty,
+  stalls, sends an HTML error page, has invalid ICY framing, or leads to an
+  HLS manifest whose media fails to play.
 - Ordinary station discovery and relaying check the destination of each request,
   including redirects, playlist entries and the raw ICY fallback. Private and
   loopback IP literals, `localhost`, `.local` and `.home.arpa` names, and single-label
@@ -111,8 +117,9 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   routinely live on a different host from the playlist, so same-origin scoping
   would break a fifth of them. Playlist variables can name those origins, and
   declared variants can import definitions from their master playlist. Query
-  variables come from the master and its declared variant URLs. Every
-  redirect and the actual DNS answers are checked to keep those requests off
+  variables come from the master and its declared variant URLs. A master
+  playlist can also embed a Content Steering document that identifies a
+  backup CDN. Every redirect and the actual DNS answers are checked to keep those requests off
   loopback and private networks. HLS connects directly so the checks apply to
   the socket it opens. Networks that require a system proxy cannot use this path.
 - Now-playing for an HLS station is read from the ID3 tags inside the segments
@@ -155,9 +162,9 @@ Wake up to a radio station, or to a random track out of a folder you point it at
 - Directory artwork lookups use public station URLs without credentials, query
   strings or fragments. They skip local addresses and check the DNS answers
   before sending a URL to the directory.
-- A short-lived second connection is still opened once when a station starts,
-  for bitrate, genre and station name. Until a live title arrives, a follow-up
-  poll can run once a minute. Three consecutive errors or replies without a
+- On desktop, bitrate, genre and station name come from the playing mount.
+  Until a live title arrives, a follow-up poll can run once a minute.
+  Three consecutive errors or replies without a
   title end polling. HLS takes its song information from the active stream.
 - **ICY text has no charset**, so it is decoded as UTF-8 where that parses and
   Windows-1252 where it does not. `from_utf8_lossy` was doing both jobs and
@@ -173,9 +180,9 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   worked. When the HTTP attempt fails, the request goes out again over a plain
   socket and the head is parsed by hand. Plaintext only: ICY predates TLS and the
   servers still speaking it are `http://` to a one.
-- A dropped stream reconnects four times with a lengthening backoff. The first
-  HLS retry reuses the current manifest, and later retries resolve the submitted
-  address again to pick up a new server or token. Ordinary relay connections
+- A dropped stream reconnects four times with a lengthening backoff. Resuming
+  a wrapped HLS station resolves its submitted address again, so the broadcaster
+  can issue a fresh manifest or token. Ordinary relay connections
   start from the submitted address each time. On desktop, 30 seconds without
   decoded audio progress starts recovery, including when a connection opens
   but stays silent. Brief connections that drop again consume the retry budget.
@@ -261,7 +268,11 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   Format and bitrate use separate, side-by-side dropdowns. Applied filters can
   be removed one at a time, and Clear all starts over. The results count says how many stations
   are loaded, not how many exist in the directory. A failed search offers Try
-  again without applying unfinished edits in the search field.
+  again without applying unfinished edits in the search field. Searching a name
+  as displayed tolerates extra spaces in the directory entry. Percent signs and
+  underscores in station names are literal search characters. Multiword searches
+  check up to 5,000 directory entries against the displayed name and show when
+  that limit is reached.
 - A dropdown searches once it has stopped changing for a third of a second.
   WebView2 changes a closed dropdown once per arrow key, and each change
   otherwise started its own search and facet tally, so arrowing past twenty
@@ -284,7 +295,9 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   selected matching genre and its count even when it falls outside that two hundred.
 - MORE keeps the submitted search even if you edit the name field before
   searching again. Failed pages can be retried, and pages containing only
-  duplicates do not hide later results. Paging stops at the directory offset
+  duplicates do not hide later results. Entries linked through either their
+  submitted or checked addresses share one row and count once in each matching
+  filter. Paging stops at the directory offset
   cap instead of repeating the last page.
 - **All four filters narrow each other**, and none of them counts under itself —
   counting formats under the chosen format would only ever report the format
@@ -334,8 +347,9 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   port and a leading `www.` merged nothing, so neither is stripped. The three
   places that compare streams — the search, the tally, and the webview's own
   pass over what is already on screen — have to read a URL the same way, or a
-  row one of them collapsed reappears from another. All three compare the
-  address the directory reached where it has one. All three fold ASCII case in
+  row one of them collapsed reappears from another. A shared submitted or
+  resolved address links duplicate entries, including submissions whose
+  checked addresses carry different temporary tokens. All three fold ASCII case in
   the host and path while preserving case-sensitive query selectors.
 - **Which duplicate survives is decided by votes**, not by whichever the
   directory sorted first. `radio.plaza.one/ogg` is filed both as "Nightwave
@@ -361,8 +375,9 @@ Wake up to a radio station, or to a random track out of a folder you point it at
 - radio-browser publishes no crossed counts, so all of this is tallied from the
   stations themselves — up to about six megabytes, since the first 5,000 United
   States stations came to 5.6 MB. Dropdowns that need the same tally share a
-  request. Submitting Search again refreshes its counts, and loading more stations keeps
-  the current counts. Nothing is tallied until something is narrowing.
+  request. Browse retains the last 32 completed tallies. Submitting Search again
+  refreshes its counts, and loading more stations keeps the current counts.
+  Nothing is tallied until something is narrowing.
   For the largest countries the tally reads
   the first five thousand stations, so those counts are a floor rather than a
   total, and say so with a `+`.

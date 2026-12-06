@@ -64,6 +64,81 @@ async fn reply(socket: &mut TcpStream, status: u16, body: &str) {
     let _ = socket.write_all(response.as_bytes()).await;
 }
 
+async fn check_visible_names() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let candidates = [
+            serde_json::json!({"name":"Radio Lounge Café", "url":"https://noise.example/live", "codec":"FLAC"}),
+            serde_json::json!({"name":"RadioCafé", "url":"https://noise.example/second", "codec":"FLAC"}),
+            serde_json::json!({"name":"Radio   Café", "url":"http://tune.example/live", "url_resolved":"https://cdn.example/live?t=one", "votes":1, "codec":"MP3"}),
+            serde_json::json!({"name":"Radio\tCafe Europe", "url":"https://tune.example/live", "url_resolved":"https://cdn.example/live?t=two", "votes":2, "codec":"MP3"}),
+            serde_json::json!({"name":"Radio Café Extra", "url":"https://another.example/live", "codec":"MP3"}),
+        ];
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let Some(request) = read_request(&mut socket).await else { continue; };
+            let target = request.split_whitespace().nth(1).unwrap();
+            let parsed = reqwest::Url::parse(&format!("http://example.test{target}")).unwrap();
+            if parsed.path() == "/json/servers" {
+                reply(&mut socket, 200, r#"[{"name":"good.example"}]"#).await;
+                continue;
+            }
+            let query: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+            match query["name"].as_str() {
+                "Radio%Café" => {
+                    let offset = query.get("offset").map_or(0, |offset| offset.parse::<usize>().unwrap());
+                    let limit = query["limit"].parse::<usize>().unwrap();
+                    let page = &candidates[offset..candidates.len().min(offset + limit)];
+                    reply(&mut socket, 200, &serde_json::to_string(page).unwrap()).await;
+                }
+                "Distant%Station" => match query["offset"].as_str() {
+                    "1000" => reply(&mut socket, 200, r#"[{"name":"Distant Summer Station"},{"name":"Distant Winter Station"}]"#).await,
+                    "1002" => reply(&mut socket, 200, r#"[{"name":"Distant   Station","url":"https://distant.example/live"}]"#).await,
+                    _ => reply(&mut socket, 400, "[]").await,
+                },
+                r"100\%" => reply(&mut socket, 200, r#"[{"name":"100% Radio","url":"https://real.example/live"}]"#).await,
+                _ => reply(&mut socket, 400, "[]").await,
+            }
+        }
+    });
+    let client_origin = origin.clone();
+    let client = browse::DirectoryClient::with_endpoints(
+        format!("{origin}/json/servers"), "good.example", "example", Arc::new(move |_| client_origin.clone()),
+    ).unwrap();
+    let query = |offset| browse::Query { name: "Radio Café".into(), limit: 2, offset, ..Default::default() };
+    let first = browse::search_with(&client, query(0)).await.unwrap();
+    assert_eq!(first.offered, 4);
+    assert!(first.has_more);
+    assert_eq!(first.stations.len(), 1);
+    assert_eq!(first.stations[0].name, "Radio Cafe Europe");
+    assert!(first.stations[0].aliases.iter().any(|url| url.ends_with("?t=one")));
+    let second = browse::search_with(&client, query(first.offered)).await.unwrap();
+    assert_eq!(second.offered, 1);
+    assert!(!second.has_more);
+    assert_eq!(second.stations[0].name, "Radio Café Extra");
+    let facets = browse::facets_with(&client, query(0)).await.unwrap();
+    assert_eq!(facets.codecs.iter().find(|entry| entry.key == "MP3").unwrap().stations, 2);
+    assert_eq!(facets.codecs.iter().find(|entry| entry.key == "FLAC").unwrap().stations, 0);
+    let percent = browse::search_with(&client, browse::Query {
+        name: "100%".into(), limit: 40, ..Default::default()
+    }).await.unwrap();
+    assert_eq!(percent.stations[0].name, "100% Radio");
+    let distant = browse::search_with(&client, browse::Query {
+        name: "Distant Station".into(), limit: 2, offset: 1000, ..Default::default()
+    }).await.unwrap();
+    assert_eq!(distant.offered, 3);
+    assert_eq!(distant.stations[0].name, "Distant Station");
+    assert!(!distant.has_more && !distant.limited);
+    let capped = browse::search_with(&client, browse::Query {
+        name: "100%".into(), limit: 1, offset: 1000, ..Default::default()
+    }).await.unwrap();
+    assert_eq!(capped.offered, 1);
+    assert!(!capped.has_more && capped.limited);
+    task.abort();
+    println!("PASS: displayed names, literal percent, raw offsets, deduplication, facets and the cap agree");
+}
+
 async fn fixture(
     failure: Failure,
     alternate: bool,
@@ -394,6 +469,7 @@ async fn main() {
     )
     .await;
     println!("All directory regression fixtures passed.");
+    check_visible_names().await;
 
     if std::env::args().any(|arg| arg == "--live") {
         let (page, countries, tags) = tokio::try_join!(
@@ -413,6 +489,28 @@ async fn main() {
             countries.len(),
             tags.len()
         );
+        let normalized_name = browse::search(browse::Query {
+            name: "[REE] Radio Exterior de España".into(), limit: 20, ..Default::default()
+        }).await.expect("live displayed-name check failed");
+        let percentages = browse::search(browse::Query {
+            name: "100%".into(), limit: 10, ..Default::default()
+        }).await.expect("live literal-percent check failed");
+        assert!(normalized_name.stations.iter().any(|station| station.name == "[REE] Radio Exterior de España"));
+        assert!(!percentages.stations.is_empty());
+        assert!(percentages.stations.iter().all(|station| station.name.contains("100%")));
+        println!("PASS: live displayed-name and literal-percent searches");
+        let germany = browse::search(browse::Query {
+            country_code: "DE".into(), offset: 300, limit: 100, ..Default::default()
+        }).await.expect("live duplicate check failed");
+        let laut: Vec<_> = germany.stations.iter().filter(|station| {
+            station.url.ends_with("//stream.laut.fm/1-4-1")
+        }).collect();
+        assert!(laut.len() <= 1);
+        if laut.first().is_some_and(|station| station.aliases.iter().any(|address| address.contains("1-4-1.stream.laut.fm/1-4-1?"))) {
+            println!("PASS: live 1-4-1 laut.fm submissions collapse across different checked addresses");
+        } else {
+            println!("SKIP: the sampled German page did not contain both 1-4-1 submissions");
+        }
         for (codec, bitrate) in [("OGG", ""), ("AAC", "192")] {
             let query = || browse::Query {
                 name: "techno".into(),

@@ -18,11 +18,11 @@ use std::time::Duration;
 
 use aerowave_core::directory::{
     art_query_urls, bitrate_band_by_key, clean_name, directory_failure_forgets_mirror,
-    directory_host_candidates, directory_page_window, directory_stream_identity, directory_tag_buckets,
-    exact_tag_filter, first_tag, image_kind, is_country_code, is_directory_host, listen_url,
-    playable_url, resolved_directory_url, select_directory_host, sort_key, stream_key,
-    stream_matches, tally_directory_facets,
-    DirectoryFacetEntry, DirectoryFailure, BITRATE_BANDS, DIRECTORY_CODECS,
+    directory_host_candidates, directory_page_window, directory_stream_identity,
+    directory_stream_keys, directory_tag_buckets, exact_tag_filter, first_tag, image_kind,
+    is_country_code, is_directory_host, listen_url, playable_url, resolved_directory_url,
+    select_directory_host, sort_key, stream_matches, tally_directory_facets, DirectoryFacetEntry,
+    DirectoryFailure, DirectoryNameSearch, DirectoryStreamGroups, BITRATE_BANDS, DIRECTORY_CODECS,
 };
 use aerowave_core::network::{public_addresses, public_http_destination_allowed};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -57,6 +57,7 @@ const MAX_FACET_BYTES: usize = 32 * 1024 * 1024;
 /// per-country genre counts, so the only way to know what a country has is to
 /// look at what is in it; beyond this the counts are a floor, not a total.
 const FACET_LIMIT: u32 = 5000;
+const NAME_SCAN_BATCH: u32 = 500;
 /// Popular genres to keep from a tally, plus the selected genre when present.
 /// A large country turns up two thousand distinct tags, nearly all of them
 /// one station's own label - the same reason the global list is trimmed.
@@ -430,6 +431,8 @@ pub struct Page {
     /// Whether advancing by `offered` reaches a distinct page inside the
     /// catalogue window Browse deliberately exposes.
     pub has_more: bool,
+    /// The directory may still have candidates beyond the window we read.
+    pub limited: bool,
 }
 
 /// What is actually available underneath the filter that is already set: the
@@ -513,7 +516,7 @@ pub struct BrowseStation {
     /// Matches existing saves whose checked root address included a slash.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub legacy_directory_stream_id: Option<String>,
-    /// Other submitted addresses the directory resolved to the same stream.
+    /// Other submitted or checked addresses in this group of duplicates.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
     pub homepage: String,
@@ -697,25 +700,15 @@ fn quality_params(query: &Query, params: &mut Vec<(&'static str, String)>) {
 }
 
 pub async fn facets(query: Query) -> Result<Facets, String> {
-    let mut params: Vec<(&str, String)> = vec![
-        ("hidebroken", "true".into()),
-        ("limit", FACET_LIMIT.to_string()),
-        ("name", query.name.trim().to_string()),
-    ];
-    if let Some(tag) = exact_tag_filter(&query.tag) {
-        params.push(("tag", tag.value));
-        params.push(("tagExact", tag.exact.to_string()));
-    }
-    let code = query.country_code.trim().to_ascii_uppercase();
-    if is_country_code(&code) {
-        params.push(("countrycode", code));
-    }
-    // Counted under the format and bitrate as well. A country offered as
-    // "Paraguay (68)" while the format filter leaves it four is worse than no
-    // count at all: it promises stations that the next search cannot find.
-    quality_params(&query, &mut params);
+    facets_with(directory_client()?, query).await
+}
 
-    let raw: Vec<Raw> = directory_client()?
+pub(crate) async fn facets_with(directory: &DirectoryClient, query: Query) -> Result<Facets, String> {
+    let name = DirectoryNameSearch::new(&query.name);
+    let mut params = station_params(&query, &name);
+    params.push(("limit", FACET_LIMIT.to_string()));
+
+    let raw: Vec<Raw> = directory
         .get_json(
             "stations/search",
             &params,
@@ -726,7 +719,8 @@ pub async fn facets(query: Query) -> Result<Facets, String> {
         .await?;
     let sampled = raw.len() as u32 >= FACET_LIMIT;
 
-    let counted = tally_directory_facets(raw.iter().map(|entry| DirectoryFacetEntry {
+    let matching = raw.iter().filter(|entry| name.matches(text(&entry.name)));
+    let counted = tally_directory_facets(matching.map(|entry| DirectoryFacetEntry {
         url: text(&entry.url),
         resolved_url: text(&entry.url_resolved),
         name: text(&entry.name),
@@ -1020,18 +1014,14 @@ pub async fn art(
     }
 }
 
-pub async fn search(query: Query) -> Result<Page, String> {
-    let page = directory_page_window(query.limit, query.offset);
+fn station_params(query: &Query, name: &DirectoryNameSearch) -> Vec<(&'static str, String)> {
     let mut params: Vec<(&str, String)> = vec![
         // Stations the directory's own checker cannot reach are not worth
         // offering: everything here is meant to be pressed and heard.
         ("hidebroken", "true".into()),
         ("order", ORDER.into()),
         ("reverse", "false".into()),
-        ("limit", page.limit.to_string()),
-        // A catalogue this size is for searching, not for reading to the end.
-        ("offset", page.offset.to_string()),
-        ("name", query.name.trim().to_string()),
+        ("name", name.pattern.clone()),
     ];
     if let Some(tag) = exact_tag_filter(&query.tag) {
         params.push(("tag", tag.value));
@@ -1043,94 +1033,163 @@ pub async fn search(query: Query) -> Result<Page, String> {
     if is_country_code(&code) {
         params.push(("countrycode", code));
     }
-    quality_params(&query, &mut params);
+    quality_params(query, &mut params);
+    params
+}
 
-    let raw: Vec<Raw> = directory_client()?
-        .get_json(
-            "stations/search",
-            &params,
-            Duration::from_secs(20),
-            MAX_BODY_BYTES,
-            "radio-browser sent something unreadable",
-        )
-        .await?;
-    let offered = raw.len() as u32;
-    let has_more = page.has_more(offered);
+fn browse_station(entry: Raw) -> Option<BrowseStation> {
+    let url = listen_url(text(&entry.url), text(&entry.url_resolved))?;
+    let name = clean_name(text(&entry.name), 60);
+    if name.is_empty() {
+        return None;
+    }
+    let resolved_url = resolved_directory_url(text(&entry.url_resolved)).unwrap_or_default();
+    let (directory_stream_id, legacy_directory_stream_id) =
+        directory_stream_identity(&url, &resolved_url)
+            .map(|identity| (Some(identity.id), identity.legacy_id))
+            .unwrap_or_default();
 
-    // One row per stream. Which submission gets to be that row is decided by
-    // votes rather than by whichever the directory sorted first: ordered by
-    // name, radio.plaza.one came back as "Nightwave Plaza" with 171 votes and
-    // its other submission, "Vaporwave" with 379, was the one thrown away -
-    // so the station could not be found under the name most people file it
-    // under. The row keeps the place the stream first appeared, so the page
-    // stays in the order the directory paged it.
-    let mut order: Vec<String> = Vec::new();
-    let mut best: HashMap<String, BrowseStation> = HashMap::new();
-    for entry in raw {
-        let Some(url) = listen_url(text(&entry.url), text(&entry.url_resolved)) else {
-            continue;
-        };
-        let name = clean_name(text(&entry.name), 60);
-        if name.is_empty() {
+    let tags = clean_name(text(&entry.tags), 120);
+    let hls = number(&entry.hls) != 0
+        && (!resolved_url.is_empty() || text(&entry.url_resolved).trim().is_empty());
+    Some(BrowseStation {
+        uuid: entry.stationuuid.unwrap_or_default(),
+        name,
+        directory_stream_id,
+        legacy_directory_stream_id,
+        url,
+        resolved_url,
+        aliases: Vec::new(),
+        homepage: clean_name(text(&entry.homepage), 200),
+        tag: first_tag(&tags, 24),
+        tags,
+        country: clean_name(text(&entry.country), 40),
+        // http(s) only, and by the same rule a stream URL is held to: the
+        // directory carries `file:` and worse in this field.
+        favicon: playable_url(text(&entry.favicon), "").unwrap_or_default(),
+        codec: clean_name(text(&entry.codec), 12),
+        bitrate: number(&entry.bitrate).clamp(0, 100_000) as u32,
+        votes: number(&entry.votes),
+        hls,
+    })
+}
+
+fn collapse_stations(stations: Vec<BrowseStation>) -> Vec<BrowseStation> {
+    let keys: Vec<_> = stations
+        .iter()
+        .map(|station| directory_stream_keys(&station.url, &station.resolved_url))
+        .collect();
+    let mut groups = DirectoryStreamGroups::default();
+    let ids: Vec<_> = keys
+        .iter()
+        .map(|(url, resolved)| groups.add(url, resolved))
+        .collect();
+    let mut positions = HashMap::new();
+    let mut kept: Vec<BrowseStation> = Vec::new();
+    for (id, mut station) in ids.into_iter().zip(stations) {
+        let root = groups.root(id);
+        let next = kept.len();
+        let index = *positions.entry(root).or_insert(next);
+        if index == next {
+            kept.push(station);
             continue;
         }
-        // Duplicates are still told apart by the stream the directory reached,
-        // exactly as the facet tally and the webview's own pass compare them.
-        let resolved_url = resolved_directory_url(text(&entry.url_resolved)).unwrap_or_default();
-        let key = stream_key(if resolved_url.is_empty() { &url } else { &resolved_url });
-        let (directory_stream_id, legacy_directory_stream_id) =
-            directory_stream_identity(&url, &resolved_url)
-                .map(|identity| (Some(identity.id), identity.legacy_id))
-                .unwrap_or_default();
-
-        let tags = clean_name(text(&entry.tags), 120);
-        let hls = number(&entry.hls) != 0
-            && (!resolved_url.is_empty() || text(&entry.url_resolved).trim().is_empty());
-        let mut station = BrowseStation {
-            uuid: entry.stationuuid.unwrap_or_default(),
-            name,
-            directory_stream_id,
-            legacy_directory_stream_id,
-            url,
-            resolved_url,
-            aliases: Vec::new(),
-            homepage: clean_name(text(&entry.homepage), 200),
-            tag: first_tag(&tags, 24),
-            tags,
-            country: clean_name(text(&entry.country), 40),
-            // http(s) only, and by the same rule a stream URL is held to: the
-            // directory carries `file:` and worse in this field.
-            favicon: playable_url(text(&entry.favicon), "").unwrap_or_default(),
-            codec: clean_name(text(&entry.codec), 12),
-            bitrate: number(&entry.bitrate).clamp(0, 100_000) as u32,
-            votes: number(&entry.votes),
-            hls,
-        };
-
-        match best.get_mut(&key) {
-            Some(kept) => {
-                let alias = if station.votes > kept.votes {
-                    station.aliases = std::mem::take(&mut kept.aliases);
-                    let previous = std::mem::replace(kept, station);
-                    kept.aliases.retain(|alias| alias != &kept.url);
-                    previous.url
-                } else {
-                    station.url
-                };
-                if alias != kept.url && !kept.aliases.contains(&alias) {
-                    kept.aliases.push(alias);
-                }
-            }
-            None => {
-                order.push(key.clone());
-                best.insert(key, station);
+        // The highest-voted submission takes the first appearance's position.
+        let winner = &mut kept[index];
+        if station.votes > winner.votes {
+            std::mem::swap(winner, &mut station);
+            std::mem::swap(&mut winner.aliases, &mut station.aliases);
+            winner.aliases.retain(|url| url != &winner.url && url != &winner.resolved_url);
+        }
+        for address in [station.url, station.resolved_url] {
+            if !address.is_empty()
+                && address != winner.url
+                && address != winner.resolved_url
+                && !winner.aliases.contains(&address)
+            {
+                winner.aliases.push(address);
             }
         }
     }
-    let stations = order.iter().filter_map(|key| best.remove(key)).collect();
+    kept
+}
+
+pub async fn search(query: Query) -> Result<Page, String> {
+    search_with(directory_client()?, query).await
+}
+
+pub(crate) async fn search_with(directory: &DirectoryClient, query: Query) -> Result<Page, String> {
+    let page = directory_page_window(query.limit, query.offset);
+    let name = DirectoryNameSearch::new(&query.name);
+    let scans_phrase = name.checks_phrase();
+    let mut params = station_params(&query, &name);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut stations = Vec::new();
+    let start = if scans_phrase {
+        query.offset.min(FACET_LIMIT)
+    } else {
+        page.offset
+    };
+    let mut offset = start;
+    let (has_more, limited) = loop {
+        let remaining = FACET_LIMIT.saturating_sub(offset);
+        let limit = if scans_phrase {
+            // Start small for precise names. If the wider radio-browser pattern
+            // finds unrelated words between terms, scan past them in larger
+            // batches under one deadline and the same raw window as the tally.
+            let batch = if offset == start {
+                page.limit
+            } else {
+                NAME_SCAN_BATCH
+            };
+            batch.min(remaining)
+        } else {
+            page.limit
+        };
+        if limit == 0 {
+            break (false, true);
+        }
+        params.push(("limit", limit.to_string()));
+        params.push(("offset", offset.to_string()));
+        let raw: Vec<Raw> = directory
+            .get_json(
+                "stations/search",
+                &params,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                MAX_BODY_BYTES,
+                "radio-browser sent something unreadable",
+            )
+            .await?;
+        params.truncate(params.len() - 2);
+        let offered = raw.len() as u32;
+        let end = offset + offered;
+        for entry in raw {
+            offset += 1;
+            if name.matches(text(&entry.name)) {
+                if let Some(station) = browse_station(entry) {
+                    stations.push(station);
+                }
+            }
+            if scans_phrase && stations.len() as u32 >= page.limit {
+                break;
+            }
+        }
+        if !scans_phrase {
+            let more = page.has_more(offered);
+            break (more, offered >= limit && !more);
+        }
+        let more_candidates = offset < end || offered >= limit;
+        if !more_candidates || offset >= FACET_LIMIT {
+            break (false, more_candidates);
+        }
+        if stations.len() as u32 >= page.limit {
+            break (true, false);
+        }
+    };
     Ok(Page {
-        offered,
-        stations,
+        offered: offset - start,
+        stations: collapse_stations(stations),
         has_more,
+        limited,
     })
 }

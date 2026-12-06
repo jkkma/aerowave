@@ -252,6 +252,9 @@ const player = {
   backupAttempts: 0,  // backup tracks that have failed for one ringing alarm
   lastProgress: 0,    // when audio last actually arrived, for the ring watchdog
   resolved: null,     // the station's own stream URL, after any playlist hop
+  candidateUrl: null, // the selected playlist entry before its redirects
+  hasAlternates: false,
+  failedRoutes: new Set(),
   probed: false,      // ...and whether a probe, rather than the station, chose it
   probeError: null,   // broadcaster error to keep if playback never recovers
   directFallbackUrl: null, // exact route approved by a successful local-station probe
@@ -343,6 +346,7 @@ function stopPlayback(quiet, { skipNative = false } = {}) {
   lastMediaTime = 0;
   clearTimers();
   clearMediaProgressWatchdog();
+  closePreparedRelay(mediaLoad?.preparedRelayUrl);
   // Drop the source first: tearing down the element fires events that would
   // otherwise look like a stream failure and start a reconnect.
   player.source = null;
@@ -357,6 +361,9 @@ function stopPlayback(quiet, { skipNative = false } = {}) {
   player.paused = false;
   player.pendingPosition = null;
   player.resolved = null;
+  player.candidateUrl = null;
+  player.hasAlternates = false;
+  player.failedRoutes.clear();
   player.probed = false;
   player.probeError = null;
   player.directFallbackUrl = null;
@@ -969,7 +976,9 @@ function closeRingingDialog() {
   }
 }
 
-function canDecode(url, timeoutMs = 9000, { hls = false, signal, source = { kind: "station" }, directFallbackAllowed = false } = {}) {
+function canDecode(url, timeoutMs = 9000, {
+  hls = false, signal, source = { kind: "station" }, directFallbackAllowed = false, relayUrl = null,
+} = {}) {
   return new Promise((resolve) => {
     const probe = new Audio();
     probe.preload = "auto";
@@ -991,6 +1000,7 @@ function canDecode(url, timeoutMs = 9000, { hls = false, signal, source = { kind
       probe.pause();
       probe.removeAttribute("src");
       probe.load();
+      closePreparedRelay(relayUrl);
       resolve(result);
     };
     const abort = () => done({ ok: false, cancelled: true });
@@ -1042,7 +1052,7 @@ function canDecode(url, timeoutMs = 9000, { hls = false, signal, source = { kind
         decoder.loadSource(url);
         decoder.attachMedia(probe);
       } else {
-        const playUrl = await playable(source, url, { directFallbackAllowed, quiet: true });
+        const playUrl = relayUrl || await playable(source, url, { directFallbackAllowed, quiet: true });
         if (settled) return;
         relayed = source.kind === "station" && playUrl !== url;
         probe.src = playUrl;
@@ -1090,8 +1100,9 @@ function updateMediaMetadata() {
   // Android's foreground service owns its media session even with no page.
   if (!IS_ANDROID && "mediaSession" in navigator && window.MediaMetadata) {
     const title = $("#np-station").textContent;
-    let sub = $("#np-track").textContent;
-    if (player.source?.kind === "station" && state.settings.showMetadata === false) sub = "";
+    const sub = player.source?.kind === "station"
+      ? (state.settings.showMetadata === false ? "" : player.trackTitle)
+      : $("#np-track").textContent;
     const track = /^[\s.…]*$/.test(sub || "") ? "" : sub;
     navigator.mediaSession.metadata = player.source && title
       ? new window.MediaMetadata({ title: track || title, artist: track ? title : "",
@@ -1316,6 +1327,24 @@ function closeHlsSession(base) {
   invoke("hls_close", { session }).catch(() => {});
 }
 
+function closePreparedRelay(relayUrl) {
+  if (relayUrl) invoke("relay_close", { relayUrl }).catch(() => {});
+}
+
+function prepareDesktopStation(url, { quiet = false, skipUrls = [] } = {}) {
+  return invoke("probe_stream", { url, wantTitle: false, prepareRelay: true, quiet, skipUrls });
+}
+
+function applyStationRoute(source, info) {
+  player.resolved = info.url;
+  player.candidateUrl = info.candidateUrl || info.url;
+  player.probed = true;
+  player.hasAlternates = info.hasAlternates === true;
+  player.directFallbackUrl = info.directFallbackAllowed === true ? info.url : null;
+  source.hls = !!info.hls;
+  source.hlsUrl = source.hls ? info.url : null;
+}
+
 /**
  * Point hls.js at a playlist. Returns false when it could not start, having
  * already said why.
@@ -1347,14 +1376,16 @@ async function startHls(source, url, generation) {
   }
   hlsBase = base;
 
-  const hls = new HlsLib({
-    // The default worker is spawned from a blob: URL, which this app's policy
-    // refuses - and it fails silently rather than throwing, which would look
-    // like a station that simply never starts. Demuxing one audio stream on
-    // the main thread costs nothing worth having.
-    enableWorker: false,
-    loader: relayLoader(HlsLib.DefaultConfig.loader, base),
-  });
+  let hls;
+  try {
+    // The default worker starts from a blob: URL, which the app's policy
+    // refuses. Keep this audio stream's demuxer on the main thread.
+    hls = new HlsLib({ enableWorker: false, loader: relayLoader(HlsLib.DefaultConfig.loader, base) });
+  } catch (error) {
+    stopHls();
+    failure(String(error));
+    return false;
+  }
   hlsPlayer = hls;
   player.hls = true;
   const load = beginMediaLoad();
@@ -1369,7 +1400,7 @@ async function startHls(source, url, generation) {
   });
 
   hls.on(HlsLib.Events.FRAG_PARSING_METADATA, (_event, data) => {
-    if (hlsPlayer !== hls || !data || !data.samples) return;
+    if (hlsPlayer !== hls || load.failed || !data?.samples) return;
     for (const sample of data.samples) {
       if (!sample || !sample.data) continue;
       const tags = readId3(sample.data);
@@ -1388,7 +1419,7 @@ async function startHls(source, url, generation) {
   // .m3u8 resolves with no name, bitrate or genre to report. hls.js has been
   // told all of it by the playlist, so the third line comes from there instead.
   const showLevel = () => {
-    if (hlsPlayer !== hls) return;
+    if (hlsPlayer !== hls || load.failed) return;
     const levels = hls.levels || [];
     const level = levels[hls.currentLevel >= 0 ? hls.currentLevel : 0];
     const bits = [];
@@ -1409,8 +1440,13 @@ async function startHls(source, url, generation) {
     showLevel();
   });
 
-  hls.loadSource(url);
-  hls.attachMedia(audio);
+  try {
+    hls.loadSource(url);
+    hls.attachMedia(audio);
+  } catch (error) {
+    failMediaLoad(load, String(error));
+    return false;
+  }
   return true;
 }
 
@@ -1557,33 +1593,32 @@ async function play(source, opts = {}) {
     }
     if (superseded(generation) || player.source !== source) return;
   }
-  // A resumed station keeps the manifest reached through its playlist wrapper.
-  // The original URL still identifies the station in BROWSE and the saved list.
-  let url = source.hls && source.hlsUrl ? source.hlsUrl : source.url;
+  const refreshStation = !IS_ANDROID && !!source.hlsUrl && source.hlsUrl !== source.url;
+  let url = !refreshStation && source.hls && source.hlsUrl ? source.hlsUrl : source.url;
 
   let useHls = source.kind === "station" && !!source.hls;
   let initialInfo = null;
-  if (source.kind === "station" && (!useHls || /\.(pls|m3u|asx)([?#]|$)/i.test(url))) {
+  if (source.kind === "station" && (refreshStation || !useHls || /\.(pls|m3u|asx)([?#]|$)/i.test(url))) {
     // A /listen endpoint can serve or redirect to HLS just as a .m3u8 can.
     // Reuse this request's station headers for the first metadata update.
     try {
-      const info = await invoke("probe_stream", { url, wantTitle: false });
-      if (superseded(generation)) return;
+      const info = IS_ANDROID ? await invoke("probe_stream", { url, wantTitle: false })
+        : await prepareDesktopStation(url);
+      if (superseded(generation)) {
+        closePreparedRelay(info.relayUrl);
+        return;
+      }
       initialInfo = info;
       url = info.url;
-      player.resolved = info.url;
-      player.probed = true;
-      if (!IS_ANDROID && info.directFallbackAllowed === true) player.directFallbackUrl = info.url;
+      applyStationRoute(source, info);
       useHls = !!info.hls;
-      source.hls = useHls;
-      source.hlsUrl = useHls ? info.url : null;
       if (info.warning) say(info.warning, "bad");
     } catch (e) {
       if (superseded(generation)) return;
       if (!IS_ANDROID) player.probeError = String(e);
       // A failed informational request need not prevent a relay from playing.
       // Explicit playlists still need resolution before any media load.
-      if (/\.(pls|m3u|m3u8|asx)([?#]|$)/i.test(url)) {
+      if (refreshStation || /\.(pls|m3u|m3u8|asx)([?#]|$)/i.test(url)) {
         failure(String(e));
         return;
       }
@@ -1607,14 +1642,18 @@ async function play(source, opts = {}) {
   } else {
     let playUrl;
     try {
-      playUrl = await playable(source, url, { directFallbackAllowed: player.directFallbackUrl === url });
+      playUrl = initialInfo?.relayUrl ||
+        await playable(source, url, { directFallbackAllowed: player.directFallbackUrl === url });
     } catch (e) {
       if (!superseded(generation) && !givingUp) failure(String(e));
       return;
     }
-    if (superseded(generation) || givingUp) return;
+    if (superseded(generation) || givingUp) {
+      closePreparedRelay(initialInfo?.relayUrl);
+      return;
+    }
     player.relayed = playUrl !== url;
-    setAudioSource(playUrl);
+    setAudioSource(playUrl, { relayUrl: player.relayed ? playUrl : null, preparedRelayUrl: initialInfo?.relayUrl });
   }
   // A ringing alarm plays its one file over and over rather than moving on to
   // another; anything else is heard once and then the `ended` handler decides.
@@ -1628,7 +1667,7 @@ async function play(source, opts = {}) {
   if (player.paused || givingUp) return;
   if (!(await playLoadedAudio(generation))) return;
 
-  if (source.kind === "station" && !player.hls) startMetadata(source, initialInfo);
+  if (source.kind === "station" && !player.hls && !player.metadataStarted) startMetadata(source, initialInfo);
 }
 
 /*
@@ -2013,22 +2052,42 @@ function stopMetadata() {
   player.metadataPoll = null;
 }
 
+function showStationDetails(source, info) {
+  const bits = [];
+  if (info.bitrate) bits.push(info.bitrate + " kbps");
+  if (info.genre) bits.push(info.genre);
+  if (info.name && info.name !== source.title) bits.push(info.name);
+  if (bits.length) $("#np-meta").textContent = bits.join("  ·  ");
+}
+
+function clearStationMetadata() {
+  stopMetadata();
+  player.metadataStarted = false;
+  player.streamTitle = false;
+  setTrackTitle("");
+  $("#np-meta").textContent = "";
+}
+
 function startMetadata(source, initialInfo = null) {
   stopMetadata();
+  if (initialInfo) showStationDetails(source, initialInfo);
   if (state.settings.showMetadata === false) return;
   player.metadataStarted = true;
   // Plenty of stations send no ICY titles at all. Polling one of those opens a
   // connection a minute, for ever, to learn nothing - so give up after three.
   let titleless = 0;
   const generation = playGeneration;
+  const load = mediaLoad;
+  const mount = player.resolved || source.url;
   const current = () => player.metadataPoll === poll && !player.hls &&
-    !superseded(generation) && player.source === source;
+    !superseded(generation) && player.source === source && mediaLoad === load &&
+    !load?.failed && !player.paused;
   const poll = async (initial = null) => {
     if (!current()) return;
     let info;
     try {
       info = initial || await invoke("probe_stream", {
-        url: player.resolved || source.url,
+        url: mount,
         wantTitle: true,
         skipResolve: player.probed,
       });
@@ -2046,13 +2105,7 @@ function startMetadata(source, initialInfo = null) {
       return;
     }
     if (!info) return;
-    const bits = [];
-    if (info.bitrate) bits.push(info.bitrate + " kbps");
-    if (info.genre) bits.push(info.genre);
-    if (info.name && info.name !== source.title) bits.push(info.name);
-    // Only when the server actually said something. A probe that comes back
-    // empty must not rub out what the caller already knew.
-    if (bits.length) $("#np-meta").textContent = bits.join("  ·  ");
+    if (load?.connectionId == null && !load?.preparedRelayUrl) showStationDetails(source, info);
   };
   player.metadataPoll = poll;
   poll(initialInfo);
@@ -2065,10 +2118,32 @@ function startMetadata(source, initialInfo = null) {
   player.metaTimer = player.streamTitle ? null : setInterval(poll, 60000);
 }
 
-function startRecoveredMetadata(source, generation) {
+function startRecoveredMetadata(source, generation, info = null) {
   if (superseded(generation) || player.source !== source || player.paused || givingUp ||
       player.hls || source.kind !== "station" || player.metadataStarted) return;
-  startMetadata(source);
+  startMetadata(source, info);
+}
+
+function onRelaySource(payload) {
+  const source = player.source;
+  const load = mediaLoad;
+  if (IS_ANDROID || !source || !load || load.failed || player.paused ||
+      !payload?.relayUrl || payload.relayUrl !== load.relayUrl ||
+      payload.connectionId < (load.connectionId ?? 0)) return;
+  if (payload.connectionId !== load.connectionId || player.resolved !== payload.url) {
+    if (load.connectionId != null || (player.resolved && player.resolved !== payload.url)) {
+      clearStationMetadata();
+    }
+    load.connectionId = payload.connectionId;
+    player.resolved = payload.url;
+    player.candidateUrl = payload.candidateUrl || payload.url;
+    player.hasAlternates = payload.hasAlternates === true;
+    // A reopened token can resolve to a different mount. It has no separate
+    // authorization to leave the relay and play from the upstream directly.
+    if (player.directFallbackUrl !== payload.url) player.directFallbackUrl = null;
+  }
+  if (!player.metadataStarted) startMetadata(source, payload);
+  else showStationDetails(source, payload);
 }
 
 /**
@@ -2086,9 +2161,14 @@ function onStreamTitle(payload) {
   if (!player.relayed || player.hls) return;
   // A relay connection outlives by a moment the station that opened it, so a
   // title from the one we are no longer listening to is not ours.
-  const mine = String((IS_ANDROID ? player.nativeSourceUrl : source.url) || "").trim();
-  const from = String(payload.url || "").trim();
-  if (!mine || !from || mine !== from) return;
+  if (IS_ANDROID) {
+    const mine = String(player.nativeSourceUrl || "").trim();
+    if (!mine || mine !== String(payload.url || "").trim()) return;
+  } else {
+    const load = mediaLoad;
+    if (!load || load.failed || player.paused || !payload.relayUrl || payload.relayUrl !== load.relayUrl ||
+        (load.connectionId != null && payload.connectionId !== load.connectionId)) return;
+  }
 
   player.streamTitle = true;
   setTrackTitle(payload.title);
@@ -2160,9 +2240,13 @@ function failure(detail, opts = {}) {
     return;
   }
 
+  const prepared = !!mediaLoad?.preparedRelayUrl;
+  if (!IS_ANDROID && player.hasAlternates && player.candidateUrl) {
+    player.failedRoutes.add(player.candidateUrl);
+  }
   player.retries += 1;
   player.retryProgressSeconds = 0;
-  if (opts.fatal || player.retries > 4) {
+  if ((opts.fatal && (IS_ANDROID || !player.hasAlternates)) || player.retries > 4) {
     if (IS_ANDROID && !state.settings.backupFolder) {
       stopPlayback(true);
       setOrbArt(null);
@@ -2184,30 +2268,39 @@ function failure(detail, opts = {}) {
     // Snapshot before the await, not after: taken afterwards this could only
     // ever equal itself, so it guarded nothing.
     const generation = playGeneration;
-    if (player.source !== source || player.paused || givingUp) return;
+    const current = () => !superseded(generation) && player.source === source && !player.paused && !givingUp;
+    if (!current()) return;
+    let freshInfo = null;
     // Reuse a successful resolution for the first retry. If the initial
     // probe failed, retry it before loading so a recovered HLS station can
     // reach its decoder. Later retries look for a fresh server or token.
-    if (player.retries >= 2 || (!IS_ANDROID && !player.probed && !source.hls)) {
+    if (player.retries >= 2 || (!IS_ANDROID &&
+        (prepared || player.hasAlternates || (!player.probed && (!source.hls || !player.resolved))))) {
       if (!IS_ANDROID) player.directFallbackUrl = null;
       try {
-        const info = await invoke("probe_stream", { url: source.url, wantTitle: false });
+        const info = IS_ANDROID ? await invoke("probe_stream", { url: source.url, wantTitle: false })
+          : await prepareDesktopStation(source.url, { skipUrls: [...player.failedRoutes] });
         // A stop during the probe must not write a resolved URL back into a
         // session that has already been torn down.
-        if (superseded(generation) || player.source !== source || player.paused || givingUp) return;
+        if (!current()) {
+          closePreparedRelay(info.relayUrl);
+          return;
+        }
         player.probeError = null;
-        player.resolved = info.url;
-        player.probed = true;
-        if (!IS_ANDROID && info.directFallbackAllowed === true) player.directFallbackUrl = info.url;
-        source.hls = !!info.hls;
-        source.hlsUrl = info.hls ? info.url : null;
+        if (player.resolved !== info.url) player.triedDirect = false;
+        applyStationRoute(source, info);
+        freshInfo = info;
       } catch (error) {
-        if (superseded(generation) || player.source !== source || player.paused || givingUp) return;
+        if (!current()) return;
         if (!IS_ANDROID) player.probeError = String(error);
         // Still give the previous route a chance to recover.
+        if (!IS_ANDROID && !player.resolved && source.hlsUrl) {
+          failure(String(error));
+          return;
+        }
       }
     }
-    if (superseded(generation) || player.source !== source || player.paused || givingUp) return;
+    if (!current()) return;
     const upstream = player.resolved || source.url;
     // `source.hls`, not `player.hls`: resolving again can find a station that
     // has stopped being HLS, and the decoder still attached would say it was.
@@ -2223,26 +2316,36 @@ function failure(detail, opts = {}) {
     // playlist it cannot read. For the same reason a station that is no longer
     // HLS has to be taken off hls.js before the element gets its URL.
     stopHls();
+    clearStationMetadata();
     if (source.hls) {
       if (!(await startHls(source, upstream, generation))) return;
     } else {
       const directAllowed = player.directFallbackUrl === upstream;
       let playUrl;
       try {
-        playUrl = player.triedDirect && directAllowed ? upstream : await playable(source, upstream, { directFallbackAllowed: directAllowed });
+        if (player.triedDirect && directAllowed) {
+          closePreparedRelay(freshInfo?.relayUrl);
+          freshInfo = null;
+          playUrl = upstream;
+        } else {
+          playUrl = freshInfo?.relayUrl || await playable(source, upstream, { directFallbackAllowed: directAllowed });
+        }
       } catch (error) {
         if (!superseded(generation) && player.source === source && !player.paused && !givingUp) {
           failure(String(error));
         }
         return;
       }
-      if (superseded(generation) || player.source !== source || player.paused || givingUp) return;
+      if (!current()) {
+        closePreparedRelay(freshInfo?.relayUrl);
+        return;
+      }
       player.relayed = playUrl !== upstream;
-      setAudioSource(playUrl);
+      setAudioSource(playUrl, { relayUrl: player.relayed ? playUrl : null, preparedRelayUrl: freshInfo?.relayUrl });
     }
     if (superseded(generation) || player.source !== source || player.paused || givingUp) return;
     playLoadedAudio(generation).then(playing => {
-      if (playing) startRecoveredMetadata(source, generation);
+      if (playing) startRecoveredMetadata(source, generation, freshInfo);
     });
   }, wait);
 }
@@ -2285,6 +2388,7 @@ function fallBackToDirect(source, generation) {
 let switchingSource = false;
 function beginMediaLoad() {
   clearMediaProgressWatchdog();
+  closePreparedRelay(mediaLoad?.preparedRelayUrl);
   switchingSource = true;
   lastMediaTime = 0;
   mediaLoad = { failed: false, playRequest: null, progressWatchdog: null, progressedAt: 0 };
@@ -2297,8 +2401,10 @@ function clearMediaProgressWatchdog() {
   mediaLoad.progressWatchdog = null;
 }
 
-function setAudioSource(url) {
-  beginMediaLoad();
+function setAudioSource(url, { relayUrl = null, preparedRelayUrl = null } = {}) {
+  const load = beginMediaLoad();
+  load.relayUrl = relayUrl;
+  load.preparedRelayUrl = preparedRelayUrl;
   audio.src = url;
 }
 
@@ -2323,9 +2429,9 @@ async function playLoadedAudio(generation) {
     !superseded(generation) && !player.paused && !givingUp;
   if (player.source?.kind === "station" && !ringing) {
     clearMediaProgressWatchdog();
-    load.progressedAt = Date.now();
+    load.progressedAt = performance.now();
     load.progressWatchdog = setInterval(() => {
-      if (!current() || Date.now() - load.progressedAt < STATION_PROGRESS_TIMEOUT_MS) return;
+      if (!current() || performance.now() - load.progressedAt < STATION_PROGRESS_TIMEOUT_MS) return;
       // An old load can still be waiting on play(). Disconnect it before
       // retrying so a late buffer cannot start playing during the backoff.
       failMediaLoad(load, "the stream stopped delivering playable audio", false, { disconnect: true });
@@ -2369,7 +2475,8 @@ function failMediaLoad(load, detail, unsupported = false, { disconnect = false }
     fallBackToDirect(source, playGeneration);
     return;
   }
-  failure(detail, { fatal: unsupported && !stationRelay });
+  if (source.kind === "station") clearStationMetadata();
+  failure(detail, { fatal: unsupported && !stationRelay && !player.hls });
 }
 
 audio.addEventListener("playing", () => {
@@ -2381,12 +2488,12 @@ audio.addEventListener("playing", () => {
 // ready, playing element whose playhead advances can reassure the watchdog.
 // This checks decoding progress; it cannot establish that speakers are audible.
 audio.addEventListener("timeupdate", () => {
-  if (!player.source) return;
+  if (!player.source || mediaLoad?.failed) return;
   const now = audio.currentTime;
   if (!audio.paused && !audio.seeking && audio.readyState >= 3 && now > lastMediaTime) {
     const progressedAt = Date.now();
     player.lastProgress = progressedAt;
-    if (mediaLoad && !mediaLoad.failed) mediaLoad.progressedAt = progressedAt;
+    if (mediaLoad && !mediaLoad.failed) mediaLoad.progressedAt = performance.now();
     // A connection can briefly enter `playing` and then drop. Give a
     // reconnect its full budget until it has delivered sustained audio.
     if (player.source.kind === "station" && player.retries > 0) {
@@ -2395,6 +2502,7 @@ audio.addEventListener("timeupdate", () => {
       if (player.retryProgressSeconds >= 15) {
         player.retries = 0;
         player.retryProgressSeconds = 0;
+        player.failedRoutes.clear();
       }
     }
     rememberPlayedStation();
@@ -2794,8 +2902,8 @@ function toggleAndroidPlayback() {
  * shuffle the moment either button was pressed.
  */
 function step(delta) {
-  if (currentPane() === "browse" && browseResults.length) {
-    stepBrowse(delta);
+  if (currentPane() === "browse") {
+    if (browseResults.length) stepBrowse(delta);
     return;
   }
   if (player.source && player.source.kind === "folder") {
@@ -2806,11 +2914,11 @@ function step(delta) {
     stepRecent(delta);
     return;
   }
-  const list = visibleStations.length ? visibleStations : state.stations;
+  const list = visibleStations;
   if (!list.length) return;
   const here = list.findIndex((s) => s.id === (player.source && player.source.stationId));
-  const next = list[(here + delta + list.length * 2) % list.length] || list[0];
-  playStation(next);
+  const next = here < 0 ? (delta > 0 ? 0 : list.length - 1) : (here + delta + list.length) % list.length;
+  playStation(list[next]);
 }
 
 function stepRecent(delta) {
@@ -2887,7 +2995,9 @@ let browseBitrate = "";
 /** The directory's global lists, and the narrowed ones it works out for us. */
 let browseCountries = null;
 let browseTags = null;
+const BROWSE_FACET_CACHE_LIMIT = 32;
 const browseFacets = new Map();
+const browseFacetRequests = new Map();
 let browseResults = [];
 /** The text query that produced `browseResults`; edits apply only on Search. */
 let browseName = "";
@@ -2905,6 +3015,7 @@ let browseFilterTimer = null;
 /** Where the next page starts, counted in what the directory offered. */
 let browseOffset = 0;
 let browseMore = false;
+let browseLimited = false;
 let browseBusy = false;
 let browseError = "";
 let browseLooked = false;
@@ -2931,30 +3042,32 @@ const browseNarrows = new Map();
  * this has to read a URL the same way `stream_key` does in the backend, or
  * a row the search collapsed comes straight back on the next page.
  */
-const sameStream = (a, b) => {
+const streamKey = (u) => {
   // ASCII case only, as `to_ascii_lowercase` folds it: `/Ö` and `/ö` are two
   // paths to the backend, so they must be two here too.
-  const tidy = (u) => {
-    const url = (u || "").trim();
-    const suffixAt = url.search(/[?#]/);
-    const address = suffixAt < 0 ? url : url.slice(0, suffixAt);
-    const bare = address.replace(/[A-Z]+/g, (upper) => upper.toLowerCase()).replace(/^https?:\/\//, "");
-    if (suffixAt < 0) return bare.replace(/\/+$/, "");
-    const suffix = url.slice(suffixAt);
-    // An omitted root slash is sent as "/" by HTTP. A non-root path or
-    // the rest of the query can still identify a different stream.
-    const addressWithQuery = suffix.startsWith("?") ? bare.replace(/^([^/]+)\/$/, "$1") : bare;
-    return addressWithQuery + suffix;
-  };
-  return !!tidy(a) && tidy(a) === tidy(b);
+  const url = (u || "").trim();
+  const suffixAt = url.search(/[?#]/);
+  const address = suffixAt < 0 ? url : url.slice(0, suffixAt);
+  const bare = address.replace(/[A-Z]+/g, (upper) => upper.toLowerCase()).replace(/^https?:\/\//, "");
+  if (suffixAt < 0) return bare.replace(/\/+$/, "");
+  const suffix = url.slice(suffixAt);
+  // An omitted root slash is sent as "/" by HTTP. A non-root path or
+  // the rest of the query can still identify a different stream.
+  const addressWithQuery = suffix.startsWith("?") ? bare.replace(/^([^/]+)\/$/, "$1") : bare;
+  return addressWithQuery + suffix;
+};
+
+const sameStream = (a, b) => {
+  const key = streamKey(a);
+  return !!key && key === streamKey(b);
 };
 
 /**
- * The stream a row stands for, as `playable_url` reads it in Rust: the address
- * the directory reached where it has one. Duplicates are compared on this, not
- * on the submitted address the row plays and saves.
+ * The checked address helps restore focus when a higher-voted submission
+ * takes over. Every address in the group can establish a duplicate.
  */
 const browseStreamOf = (st) => st.resolvedUrl || st.url;
+const browseAddresses = (st) => [st.url, st.resolvedUrl, ...(st.aliases || [])].filter(Boolean);
 
 // Browse rows and previews also recognize the former hash of a root URL
 // with an explicit slash. Existing station records keep their original ID.
@@ -2976,6 +3089,56 @@ const browsePlaying = (st) => !!player.source && isBrowseRow(player.source, st);
 
 /** A saved station's tag, held to the editor's 24 characters as `first_tag` is. */
 const stationTag = (text) => Array.from(String(text || "").trim()).slice(0, 24).join("").trimEnd();
+const browseStationTag = (station) => stationTag(browseResultsTagLabel || station.tag);
+
+function mergeBrowseResults(stations) {
+  const previousCount = browseResults.length;
+  const groups = [];
+  const byStream = new Map();
+  const keepWinner = (group, candidate) => {
+    const votes = Number(candidate.station.votes) || 0;
+    const keptVotes = Number(group.station.votes) || 0;
+    if (votes > keptVotes || (votes === keptVotes && candidate.winnerIndex < group.winnerIndex)) {
+      group.station = candidate.station;
+      group.winnerIndex = candidate.winnerIndex;
+    }
+  };
+  const addAddresses = (group, addresses) => {
+    for (const address of addresses) {
+      group.addresses.add(address);
+      byStream.set(streamKey(address), group);
+    }
+  };
+
+  for (const [index, station] of [...browseResults, ...stations].entries()) {
+    const addresses = browseAddresses(station);
+    const matching = [...new Set(addresses.map(address => byStream.get(streamKey(address))).filter(Boolean))];
+    matching.sort((a, b) => a.index - b.index);
+    const candidate = { index, station, winnerIndex: index, addresses: new Set() };
+    const group = matching[0] || candidate;
+    if (!matching.length) groups.push(group);
+    keepWinner(group, candidate);
+    for (const other of matching.slice(1)) {
+      keepWinner(group, other);
+      addAddresses(group, other.addresses);
+      other.merged = true;
+    }
+    addAddresses(group, addresses);
+  }
+
+  const previous = [];
+  const added = [];
+  for (const group of groups) {
+    if (group.merged) continue;
+    const { station, addresses } = group;
+    addresses.delete(station.url);
+    addresses.delete(station.resolvedUrl);
+    const target = group.index < previousCount ? previous : added;
+    target.push({ ...station, aliases: [...addresses] });
+  }
+  browseResults = previous.concat(added.sort(byCountryThenName));
+  return previous.length;
+}
 
 /**
  * How each new page reads: country first, then the station name.
@@ -3090,7 +3253,7 @@ async function browseSearch(more, nameOverride, { refreshFacets = false } = {}) 
   }
   const trigger = document.activeElement;
   const restoreListFocus = trigger?.classList.contains("browse-more") || trigger?.classList.contains("browse-retry");
-  const firstNewRow = more ? browseResults.length : 0;
+  let firstNewRow = more ? browseResults.length : 0;
   const mine = ++browseRequest;
   const couldLoadMore = browseMore;
   browseBusy = true;
@@ -3103,6 +3266,7 @@ async function browseSearch(more, nameOverride, { refreshFacets = false } = {}) 
     browseResults = [];
     browseOffset = 0;
     browseMore = false;
+    browseLimited = false;
     $("#browse-list").scrollTop = 0;
     // Search is also the retry affordance for an initial list that failed.
     // Successful lists stay cached, and concurrent retries share one request.
@@ -3133,29 +3297,18 @@ async function browseSearch(more, nameOverride, { refreshFacets = false } = {}) 
     // A duplicate can land on a later page when another submission sorts by a
     // different name. Keep one row, but let votes choose it across pages just
     // as the backend already does within one page.
-    const appendAt = browseResults.length;
-    for (const station of page.stations) {
-      const at = browseResults.findIndex((seen) => sameStream(browseStreamOf(seen), browseStreamOf(station)));
-      if (at < 0) browseResults.push(station);
-      else {
-        const seen = browseResults[at];
-        const [winner, other] = (Number(station.votes) || 0) > (Number(seen.votes) || 0)
-          ? [station, seen] : [seen, station];
-        const aliases = new Set([...(winner.aliases || []), other.url, ...(other.aliases || [])]);
-        aliases.delete(winner.url);
-        browseResults[at] = { ...winner, aliases: [...aliases] };
-      }
-    }
-    const added = browseResults.splice(appendAt).sort(byCountryThenName);
-    browseResults.push(...added);
+    firstNewRow = mergeBrowseResults(page.stations);
     // `offered` is counted before cleanup, so zero surviving rows cannot mean
     // end-of-results. Rust applies the explicit offset cap and reports this.
     browseMore = typeof page.hasMore === "boolean"
       ? page.hasMore
       : page.offered >= BROWSE_PAGE && offset < BROWSE_MAX_OFFSET;
+    browseLimited = !!page.limited;
     browseSearched = true;
     browseNote(
-      browseResults.length
+      browseLimited
+        ? "Directory limit reached. Narrow your search for a smaller result set."
+        : browseResults.length
         ? "From radio-browser.info · Listen to try a station. Save to keep it."
         : browseMore
           ? "Nothing usable was on this page — try More stations."
@@ -3219,19 +3372,26 @@ function loadBrowseFilters(refreshFacets = false) {
 /** Reuse an in-flight tally even when a new submission asks to refresh it. */
 function facetsFor(query, refresh) {
   const key = JSON.stringify(query);
+  if (browseFacetRequests.has(key)) return browseFacetRequests.get(key);
   const cached = browseFacets.get(key);
-  if (cached && (!refresh || cached.pending)) return cached.promise;
-
-  const entry = { pending: true };
-  entry.promise = invoke("browse_facets", { query }).then((facets) => {
-    entry.pending = false;
+  browseFacets.delete(key);
+  if (cached && !refresh) {
+    browseFacets.set(key, cached);
+    return Promise.resolve(cached);
+  }
+  const request = invoke("browse_facets", { query }).then((facets) => {
+    browseFacetRequests.delete(key);
+    browseFacets.set(key, facets);
+    if (browseFacets.size > BROWSE_FACET_CACHE_LIMIT) {
+      browseFacets.delete(browseFacets.keys().next().value);
+    }
     return facets;
-  }, (e) => {
-    browseFacets.delete(key);
-    throw e;
+  }, (error) => {
+    browseFacetRequests.delete(key);
+    throw error;
   });
-  browseFacets.set(key, entry);
-  return entry.promise;
+  browseFacetRequests.set(key, request);
+  return request;
 }
 
 /**
@@ -3500,7 +3660,7 @@ function previewBrowse(st) {
     // HTTP status line, and the metadata probe cannot read those at all.
     meta: [st.codec, st.bitrate ? st.bitrate + " kbps" : ""].filter(Boolean).join("  ·  "),
     logo: st.favicon,
-    tag: st.tags || st.tag || "",
+    tag: browseStationTag(st),
     stationId: null,
     directoryStreamId: st.directoryStreamId,
     legacyDirectoryStreamId: st.legacyDirectoryStreamId,
@@ -3524,7 +3684,7 @@ function addBrowseStation(st) {
   // The genre that was searched for beats the directory's own first tag: it
   // is what this station is to the person keeping it. That is the genre of
   // the search that found the row, not a dropdown change still settling.
-  const tag = stationTag(browseResultsTagLabel || st.tag);
+  const tag = browseStationTag(st);
   const station = {
     id: newId(),
     name: st.name,
@@ -3595,7 +3755,8 @@ function renderBrowse() {
   list.setAttribute("aria-busy", String(browseBusy));
   $("#browse-count").textContent = browseResults.length
     ? `${browseResults.length} station${browseResults.length === 1 ? "" : "s"} loaded`
-    : browseBusy ? "Searching…" : browseError ? "Search unavailable" : browseSearched ? "No matches" : "Station directory";
+    : browseBusy ? "Searching…" : browseError ? "Search unavailable" : browseLimited ? "No stations loaded"
+      : browseSearched ? "No matches" : "Station directory";
 
   if (!browseResults.length) {
     const li = document.createElement("li");
@@ -3606,7 +3767,9 @@ function renderBrowse() {
         ? "The directory is unavailable. Try again in a moment."
       : browseMore
         ? "Nothing usable was on this page."
-        : browseSearched
+        : browseLimited
+          ? "No usable stations in this directory window."
+          : browseSearched
           ? "No stations match this search."
           : "Search for a station, or explore by country and genre.";
     if (!browseBusy && (browseError || (browseSearched && !browseMore && activeBrowseFilters().length))) {
@@ -3670,7 +3833,7 @@ function renderBrowse() {
     // input without nesting a Save button inside another accessible button.
     li.addEventListener("click", () => previewBrowse(st));
     list.append(li);
-    if (focusedStream && sameStream(li.dataset.streamUrl, focusedStream)) {
+    if (focusedStream && browseAddresses(st).some(address => sameStream(address, focusedStream))) {
       (focusedSave && !add.disabled ? add : listen).focus({ preventScroll: true });
     }
   });
@@ -4204,6 +4367,7 @@ let stationMovePending = false;
 let stationDrag = null;
 let stationDragClickBlocked = false;
 let historyRecordedSource = null;
+let historyRetryAt = null;
 const recentStationSaves = new Set();
 const stationFavoriteSaves = new Set();
 let androidQuickAccessKey = "";
@@ -4212,11 +4376,25 @@ function recentStations() {
   return Array.isArray(state.settings.recentStations) ? state.settings.recentStations : [];
 }
 
+function sameRecentStream(a, b) {
+  if (a.url === b.url) return true;
+  if (!sameSavedStream(a, b)) return false;
+  // Directory aliases can link different submissions. When its case folding
+  // alone links two mounts, keep the exact path and login the listener heard.
+  try {
+    const left = new URL(a.url), right = new URL(b.url);
+    if (left.host !== right.host) return true;
+    if (left.username !== right.username || left.password !== right.password) return false;
+    const first = left.pathname.replace(/\/+$/, ""), second = right.pathname.replace(/\/+$/, "");
+    return first === second || first.toLowerCase() !== second.toLowerCase();
+  } catch { return false; }
+}
+
 function matchRecentStation(stations, id, stream) {
   return stations.find(station => station.id === id) ||
     stations.find(station => station.recentId && station.recentId === id) ||
     stations.find(station => station.url === stream.url) ||
-    stations.find(station => sameSavedStream(station, stream));
+    stations.find(station => sameRecentStream(station, stream));
 }
 
 function resolveRecentStation(recent) {
@@ -4231,7 +4409,7 @@ function currentRecentStations() {
     // Two saved IDs can identify distinct mounts even when Browse considers
     // them aliases. Exact duplicate URLs still share one place in the view.
     if (!current.some(item => item.id === station.id || item.url === station.url ||
-        ((!savedIds.has(item.id) || !savedIds.has(station.id)) && sameSavedStream(item, station)))) {
+        ((!savedIds.has(item.id) || !savedIds.has(station.id)) && sameRecentStream(item, station)))) {
       current.push(station);
     }
   }
@@ -4298,10 +4476,13 @@ function renderAndroidQuickAccess() {
 }
 
 function rememberPlayedStation() {
-  if (setupRestorePending) return;
+  if (setupRestorePending || configLoadError) return;
   const source = player.source;
-  if (ringing || source?.kind !== "station" || !/^https?:\/\//i.test(source.url || "") || historyRecordedSource === source) return;
+  if (ringing || source?.kind !== "station" || !/^https?:\/\//i.test(source.url || "")) return;
+  const retry = historyRecordedSource === source;
+  if (retry && (historyRetryAt === null || performance.now() < historyRetryAt)) return;
   historyRecordedSource = source;
+  historyRetryAt = null;
   const previous = recentStations();
   const saved = matchRecentStation(state.stations, source.stationId, source);
   const old = saved ? null : matchRecentStation(previous, source.stationId, source);
@@ -4311,8 +4492,8 @@ function rememberPlayedStation() {
     directoryStreamId: source.directoryStreamId || old?.directoryStreamId,
   };
   const history = [entry, ...previous.filter(station => resolveRecentStation(station).id !== entry.id &&
-    (saved || !sameSavedStream(station, entry)))].slice(0, 20);
-  if (JSON.stringify(history) === JSON.stringify(previous)) return;
+    (saved || !sameRecentStream(station, entry)))].slice(0, 20);
+  if (!retry && JSON.stringify(history) === JSON.stringify(previous)) return;
   state.settings.recentStations = history;
   saveSettings(null, "recentStations");
   renderStations();
@@ -4323,11 +4504,13 @@ async function saveRecentStation(station) {
   // A settings write already in flight can still contain the old history ID.
   // Keep the link with the station, where it saves atomically with the new ID.
   const saved = { ...station, id: newId(), recentId: station.id, favorite: false };
+  // Older Browse previews put the entire directory tag list into history.
+  if (Array.from(saved.tag || "").length > 24) saved.tag = stationTag(saved.tag.split(",")[0]);
   recentStationSaves.add(station.id);
   renderStations();
   try {
     await saveStations({ extraStation: saved, onSuccess: () => {
-      if (!state.stations.some(item => sameSavedStream(item, saved))) state.stations.push(saved);
+      if (!state.stations.some(item => sameRecentStream(item, saved))) state.stations.push(saved);
       say(saved.name + " added to your stations", "good");
     } });
   } finally {
@@ -5065,9 +5248,9 @@ function saveStations({ extraStation = null, move = null, patch = null, removeId
       if (station) {
         // Older promotions matched Recent only by URL. Preserve that link
         // before an edit replaces the address, without changing the station ID.
-        if (!station.recentId && changes.url && !sameStream(station.url, changes.url)) {
+        if (!station.recentId && changes.url && station.url !== changes.url) {
           const recent = recentStations().find(item => item.id !== station.id &&
-            sameStream(item.url, station.url) && resolveRecentStation(item).id === station.id);
+            sameRecentStream(item, station) && resolveRecentStation(item).id === station.id);
           if (recent) changes.recentId = recent.id;
         }
         Object.assign(station, changes);
@@ -5089,7 +5272,8 @@ function saveStations({ extraStation = null, move = null, patch = null, removeId
     }
     let linkedStationId = null;
     if (extraStation) {
-      const existing = stations.find(station => sameSavedStream(station, extraStation));
+      const matches = extraStation.recentId ? sameRecentStream : sameSavedStream;
+      const existing = stations.find(station => matches(station, extraStation));
       if (!existing) stations.push({ ...extraStation });
       else if (extraStation.recentId && !existing.recentId) {
         existing.recentId = extraStation.recentId;
@@ -5242,6 +5426,7 @@ function queueSettingsSave() {
   settingsAutostartIntent = null;
   const snapshot = { ...state.settings };
   const localFields = new Set(settingEditRevisions.keys());
+  const historySource = localFields.has("recentStations") ? historyRecordedSource : null;
   const queuedReadback = settingsReadback;
   const autostartRevision = settingsAutostartRevision;
   const save = async () => {
@@ -5271,6 +5456,11 @@ function queueSettingsSave() {
           await loadState(revision);
         } catch (readError) {
           say(String(readError), "bad");
+        }
+        // A repaired disk can record this listen on a later progress event.
+        // A persistently failing disk must not be retried on every timeupdate.
+        if (historySource && historySource === historyRecordedSource && settingsRevision === revision) {
+          historyRetryAt = performance.now() + 15000;
         }
       }
       return false;
@@ -6607,47 +6797,75 @@ function wire() {
     const test = new AbortController();
     stationTest = test;
     const stale = () => test.signal.aborted || $("#st-url").value.trim() !== url;
+    const deadline = IS_ANDROID ? null : setTimeout(() => {
+      if (!stale()) {
+        note.className = "editor-note bad";
+        note.textContent = "✕ no playable audio within 27s";
+        test.abort();
+      }
+    }, 27000);
+    if (deadline != null) {
+      test.signal.addEventListener("abort", () => clearTimeout(deadline), { once: true });
+    }
     note.className = "editor-note";
     note.textContent = "Connecting…";
     try {
-      const info = await invoke("probe_stream", { url, wantTitle: true });
-      if (stale()) return;
-      const bits = [info.contentType, info.bitrate ? info.bitrate + " kbps" : null, info.name, info.title]
-        .filter(Boolean)
-        .join("  ·  ");
-      const description = bits || displayStationUrl(info.url);
-      if (!$("#st-name").value.trim() && info.name) $("#st-name").value = info.name;
-
-      if (info.warning) {
+      const skipUrls = [];
+      let lastDecodeFailure = "";
+      while (!stale()) {
+        const info = IS_ANDROID ? await invoke("probe_stream", { url, wantTitle: true })
+          : await prepareDesktopStation(url, { quiet: true, skipUrls: [...skipUrls] });
+        if (stale()) {
+          closePreparedRelay(info.relayUrl);
+          return;
+        }
+        const bits = [info.contentType, info.bitrate ? info.bitrate + " kbps" : null, info.name, info.title]
+          .filter(Boolean)
+          .join("  ·  ");
+        const description = bits || displayStationUrl(info.url);
+        if (info.warning) {
+          closePreparedRelay(info.relayUrl);
+          note.className = "editor-note bad";
+          note.textContent = "⚠ " + info.warning + " — " + description;
+          return;
+        }
+        if (IS_ANDROID) {
+          if (!$("#st-name").value.trim() && info.name) $("#st-name").value = info.name;
+          note.className = "editor-note good";
+          note.textContent = "✓ stream answered" + (info.hls ? " (HLS)" : "") +
+            ". Play it to confirm audio on this phone — " + description;
+          return;
+        }
+        note.textContent = "Server answered — checking the player can decode it…";
+        const decoded = await canDecode(info.url, info.hls ? 15000 : 9000, {
+          hls: !!info.hls,
+          source: { kind: "station", url },
+          directFallbackAllowed: info.directFallbackAllowed === true,
+          relayUrl: info.relayUrl,
+          signal: test.signal,
+        });
+        if (stale()) return;
+        if (decoded.ok) {
+          if (!$("#st-name").value.trim() && info.name) $("#st-name").value = info.name;
+          note.className = "editor-note good";
+          note.textContent = "✓ live and playable" + (info.hls ? " (HLS)" : "") + " — " + description;
+          return;
+        }
+        lastDecodeFailure = decoded.reason;
+        const candidate = info.candidateUrl || info.url;
+        if (!info.hasAlternates || skipUrls.includes(candidate)) break;
+        skipUrls.push(candidate);
+      }
+      if (!stale()) {
         note.className = "editor-note bad";
-        note.textContent = "⚠ " + info.warning + " — " + description;
-        return;
+        note.textContent = "✕ the server answers but nothing plays: " + lastDecodeFailure;
       }
-
-      if (IS_ANDROID) {
-        note.className = "editor-note good";
-        note.textContent = "✓ stream answered" + (info.hls ? " (HLS)" : "") +
-          ". Play it to confirm audio on this phone — " + description;
-        return;
-      }
-
-      note.textContent = "Server answered — checking the player can decode it…";
-      const decoded = await canDecode(info.url, info.hls ? 15000 : 9000, {
-        hls: !!info.hls,
-        source: { kind: "station", url },
-        directFallbackAllowed: info.directFallbackAllowed === true,
-        signal: test.signal,
-      });
-      if (stale()) return;
-      note.className = "editor-note " + (decoded.ok ? "good" : "bad");
-      note.textContent = decoded.ok
-        ? "✓ live and playable" + (info.hls ? " (HLS)" : "") + " — " + description
-        : "✕ the server answers but nothing plays: " + decoded.reason;
     } catch (e) {
       if (stale()) return;
       note.className = "editor-note bad";
       note.textContent = "✕ " + e;
     } finally {
+      clearTimeout(deadline);
       if (stationTest === test) stationTest = null;
     }
   });
@@ -7111,6 +7329,7 @@ async function boot() {
   await loadState();
 
   await listen("icy-title", (event) => onStreamTitle(event.payload));
+  if (!IS_ANDROID) await listen("relay-source", (event) => onRelaySource(event.payload));
   await listen("settings-updated", () => loadState().catch((e) => say(String(e), "bad")));
 
   if (IS_ANDROID) {

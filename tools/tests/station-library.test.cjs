@@ -15,8 +15,8 @@ function station(id, name, overrides = {}) {
   };
 }
 
-function libraryHarness({ stations = [], recentStations = [], navigator, invoke } = {}) {
-  const h = createHarness({ navigator, invoke });
+function libraryHarness({ stations = [], recentStations = [], navigator, invoke, performance } = {}) {
+  const h = createHarness({ navigator, invoke, performance });
   h.context.fixture = {
     stations,
     alarms: [],
@@ -207,6 +207,80 @@ test("Recent records and highlights the exact saved ID for case-sensitive mounts
   await flush();
   assert.equal(h.evaluate("player.source.url"), upper.url);
   assert.deepEqual(rows(h).filter(row => row.classList.contains("on")).map(row => row.dataset.id), ["upper"]);
+});
+
+test("an unsaved case-sensitive mount keeps its playback URL through Recent and Save", async () => {
+  const lower = station("lower", "Lowercase", { url: "https://radio.test/live", directoryStreamId: "shared" });
+  const h = libraryHarness({ stations: [lower], recentStations: [lower] });
+  h.evaluate(`previewBrowse({name:"Uppercase",url:"https://radio.test/LIVE",directoryStreamId:"shared"})`);
+  await flush();
+  h.audios[0].readyState = 4;
+  h.audios[0].currentTime = 1;
+  await h.audios[0].dispatch("timeupdate");
+  await h.el("#station-recent").dispatch("click");
+  assert.deepEqual(rowNames(h), ["Uppercase", "Lowercase"]);
+  await rows(h)[0].querySelector(".station-play").dispatch("click");
+  await flush();
+  assert.equal(h.evaluate("player.source.url"), "https://radio.test/LIVE");
+  await rows(h)[0].querySelector(".station-save-recent").dispatch("click");
+  await h.evaluate("stationSaveTail");
+  assert.deepEqual(jsonClone(stationWrites(h).at(-1).args.stations).map(s => s.url), [lower.url, "https://radio.test/LIVE"]);
+});
+
+test("saving older Recent discoveries converts an oversized genre list to an editor tag", async () => {
+  const old = station("listened", "Earlier discovery", { tag: "classical,world music,jazz,ambient,live performances" });
+  const h = libraryHarness({ recentStations: [old] });
+  await h.el("#station-recent").dispatch("click");
+  await rows(h)[0].querySelector(".station-save-recent").dispatch("click");
+  await h.evaluate("stationSaveTail");
+  assert.equal(stationWrites(h).at(-1).args.stations[0].tag, "classical");
+});
+
+test("continued listening retries a failed history write after storage recovers", async () => {
+  let now = 1000;
+  let writes = 0;
+  let stored = [];
+  const h = libraryHarness({ performance: { now: () => now }, invoke(command, args) {
+    if (command === "save_settings") {
+      if (++writes === 1) throw new Error("temporary write failure");
+      stored = jsonClone(args.settings.recentStations);
+    }
+    if (command === "get_state") return { stations: [], alarms: [], settings: { recentStations: stored } };
+  } });
+  h.evaluate('player.source={kind:"station",url:"https://radio.test/listen",title:"Heard"}');
+  const progress = async time => {
+    Object.assign(h.audios[0], { paused: false, readyState: 4, currentTime: time });
+    await h.audios[0].dispatch("timeupdate");
+  };
+  await progress(1);
+  assert.equal(await h.evaluate("flushSettings()"), false);
+  await progress(2);
+  await h.evaluate("flushSettings()");
+  assert.equal(writes, 1);
+  assert.equal(h.evaluate("recentStations().length"), 0);
+  now += 15000;
+  await progress(17);
+  assert.equal(await h.evaluate("flushSettings()"), true);
+  assert.deepEqual(stored.map(s => s.name), ["Heard"]);
+  await progress(18);
+  await h.evaluate("flushSettings()");
+  assert.equal(writes, 2);
+});
+
+test("saved transport enters at the correct end and respects an empty filtered list", async () => {
+  const h = libraryHarness({ stations: ["A", "B", "C", "D"].map(id => station(id, id)) });
+  await h.el("#btn-prev").dispatch("click");
+  assert.equal(h.evaluate("player.source.stationId"), "D");
+  h.evaluate("stopPlayback()");
+  await h.el("#btn-next").dispatch("click");
+  assert.equal(h.evaluate("player.source.stationId"), "A");
+  h.el("#station-filter").value = "no match";
+  await h.el("#station-filter").dispatch("input");
+  await h.el("#btn-next").dispatch("click");
+  assert.equal(h.evaluate("player.source.stationId"), "A");
+  h.evaluate("stopPlayback()");
+  await h.el("#btn-prev").dispatch("click");
+  assert.equal(h.evaluate("player.source"), null);
 });
 
 test("Recent plays the current saved station after its stream URL changes", async () => {

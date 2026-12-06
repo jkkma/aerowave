@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
+use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use url::Url;
 
@@ -69,7 +71,7 @@ impl Steering {
             .rev()
             .find(|resource| matches!(resource.kind, ResourceKind::Steering))?
             .url;
-        if !public_url(url) {
+        if !public_url(url) && inline_steering_document(url).is_none() {
             return None;
         }
         let mut pathways: HashMap<String, Vec<Track>> = HashMap::new();
@@ -228,9 +230,31 @@ impl Track {
 }
 
 pub fn steering_identity(url: &Url) -> Url {
+    if url.scheme() == "data" {
+        return super::resource_identity(url);
+    }
     identity_ignoring_query_parameters(url, |name| {
         matches!(name, "_HLS_pathway" | "_HLS_throughput")
     })
+}
+
+pub fn inline_steering_document(url: &Url) -> Option<Vec<u8>> {
+    let data = super::resource_identity(url);
+    let data = data.as_str().strip_prefix("data:")?;
+    if data.len() > MAX_URI_BYTES {
+        return None;
+    }
+    let (info, body) = data.split_once(',')?;
+    let mut media_type = info.split(';');
+    if !media_type.next()?.eq_ignore_ascii_case("application/json") {
+        return None;
+    }
+    let body: Vec<_> = percent_decode_str(body).collect();
+    if media_type.any(|parameter| parameter.eq_ignore_ascii_case("base64")) {
+        STANDARD.decode(body).ok()
+    } else {
+        Some(body)
+    }
 }
 
 fn public_url(url: &Url) -> bool {
@@ -285,6 +309,19 @@ fn encode_component(value: &str) -> String {
 mod tests {
     use super::*;
     use crate::hls::parse_playlist;
+
+    #[test]
+    fn inline_steering_decodes_json_without_treating_plus_as_a_space() {
+        let url =
+            Url::parse("data:application/json,%7B%22VERSION%22%3A1%2C%22name%22%3A%22a+b%22%7D")
+                .unwrap();
+        assert_eq!(
+            inline_steering_document(&url).unwrap(),
+            br#"{"VERSION":1,"name":"a+b"}"#
+        );
+        let image = Url::parse("data:image/png;base64,YWJj").unwrap();
+        assert!(inline_steering_document(&image).is_none());
+    }
 
     #[test]
     fn learns_reloads_and_clones_only_declared_pathway_variants_and_renditions() {

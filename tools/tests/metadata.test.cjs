@@ -75,13 +75,13 @@ function mediaHarness(options = {}) {
 test("relay song changes and explicit clears update both page and system media metadata", async () => {
   const h = mediaHarness();
   await h.evaluate("play({kind:'station',url:'https://radio.test/live',title:'Station',subtitle:'…'})");
-  h.evaluate("onStreamTitle({url:'https://radio.test/live',title:'Artist - Song'})");
+  h.evaluate("onStreamTitle({relayUrl: mediaLoad?.relayUrl, url:'https://radio.test/live',title:'Artist - Song'})");
   assert.equal(h.el("#np-track").textContent, "Artist - Song");
   assert.equal(h.context.navigator.mediaSession.metadata.title, "Artist - Song");
-  h.evaluate("onStreamTitle({url:'https://radio.test/live',title:''})");
+  h.evaluate("onStreamTitle({relayUrl: mediaLoad?.relayUrl, url:'https://radio.test/live',title:''})");
   assert.equal(h.el("#np-track").textContent, "");
   assert.equal(h.context.navigator.mediaSession.metadata.title, "Station");
-  h.evaluate("onStreamTitle({url:'https://radio.test/old',title:'Stale'})");
+  h.evaluate("onStreamTitle({relayUrl: 'http://127.0.0.1/older', url:'https://radio.test/live',title:'Stale'})");
   assert.equal(h.context.navigator.mediaSession.metadata.title, "Station");
   h.evaluate("stopPlayback(false)");
   assert.equal(h.context.navigator.mediaSession.metadata, null);
@@ -112,11 +112,11 @@ test("long track titles remain available in the tooltip and media session, then 
   await h.evaluate("play({kind:'station',url:'https://radio.test/live',title:'Station',subtitle:'…'})");
   const title = "Artist — " + "A long song title ".repeat(40).trim();
   h.context.incomingTitle = title;
-  h.evaluate("onStreamTitle({url:'https://radio.test/live',title:incomingTitle})");
+  h.evaluate("onStreamTitle({relayUrl: mediaLoad?.relayUrl, url:'https://radio.test/live',title:incomingTitle})");
   assert.equal(h.el("#np-track").textContent, title);
   assert.equal(h.el("#np-track").title, title);
   assert.equal(h.context.navigator.mediaSession.metadata.title, title);
-  h.evaluate("onStreamTitle({url:'https://radio.test/live',title:''})");
+  h.evaluate("onStreamTitle({relayUrl: mediaLoad?.relayUrl, url:'https://radio.test/live',title:''})");
   assert.equal(h.el("#np-track").title, "");
   assert.equal(h.context.navigator.mediaSession.metadata.title, "Station");
   h.evaluate("showNowPlaying('Next station', 'Waiting for track information')");
@@ -128,7 +128,7 @@ test("late metadata polling cannot replace a relay title or a newer station", as
   const h = mediaHarness({ invoke: (command, args) => command === "probe_stream" && args.wantTitle ? probe.promise : undefined });
   await h.evaluate("play({kind:'station',url:'https://radio.test/live',title:'Station'})");
   const poll = h.fireTimer(h.evaluate("player.metaTimer"));
-  h.evaluate("onStreamTitle({url:'https://radio.test/live',title:'Current'})");
+  h.evaluate("onStreamTitle({relayUrl: mediaLoad?.relayUrl, url:'https://radio.test/live',title:'Current'})");
   probe.resolve({ title: "Older" });
   await poll;
   assert.equal(h.el("#np-track").textContent, "Current");
@@ -146,6 +146,7 @@ test("an ordinary station's pending metadata cannot overwrite its HLS replacemen
   await h.evaluate("play({kind:'station',url:'https://radio.test/listen',title:'Station'})");
   h.evaluate("failure('first drop')");
   await h.fireTimer(h.evaluate("player.retryTimer"));
+  await flush();
   const oldPoll = h.fireTimer(h.evaluate("player.metaTimer"));
   h.evaluate("failure('second drop')");
   await h.fireTimer(h.evaluate("player.retryTimer"));
@@ -159,6 +160,58 @@ test("an ordinary station's pending metadata cannot overwrite its HLS replacemen
   await oldPoll;
   assert.equal(h.el("#np-track").textContent, "Current HLS song");
   assert.equal(h.el("#np-meta").textContent, "96 kbps  ·  HLS");
+});
+
+test("media controls use the station name until there is an actual song title", async () => {
+  const h = mediaHarness();
+  await h.evaluate("play({kind:'station',url:'https://radio.test/live',title:'Station',subtitle:'Germany · Jazz'})");
+  assert.equal(h.el("#np-track").textContent, "Germany · Jazz");
+  assert.equal(h.context.navigator.mediaSession.metadata.title, "Station");
+  assert.equal(h.context.navigator.mediaSession.metadata.artist, "");
+  h.evaluate("onStreamTitle({relayUrl: mediaLoad.relayUrl, title:'Song'})");
+  assert.equal(h.context.navigator.mediaSession.metadata.title, "Song");
+  assert.equal(h.context.navigator.mediaSession.metadata.artist, "Station");
+});
+
+test("metadata follows the active relay token and underlying connection after a reopen", async () => {
+  const pending = deferred();
+  const h = mediaHarness({ invoke: (command, args) => {
+    if (command !== "probe_stream") return;
+    if (args.wantTitle && args.url.endsWith("/first")) return pending.promise;
+    if (!args.wantTitle) return { url: "https://edge.test/first", relayUrl: "http://127.0.0.1/active", bitrate: "64" };
+  } });
+  await h.evaluate("play({kind:'station',url:'https://radio.test/listen',title:'Radio'})");
+  const oldPoll = h.fireTimer(h.evaluate("player.metaTimer"));
+  h.evaluate(`onRelaySource({relayUrl:'http://127.0.0.1/active', connectionId:2, url:'https://edge.test/second', bitrate:'128'});
+    onStreamTitle({relayUrl:'http://127.0.0.1/active', connectionId:2, title:'Current'});
+    onStreamTitle({relayUrl:'http://127.0.0.1/active', connectionId:1, title:'Older socket'});
+    onStreamTitle({relayUrl:'http://127.0.0.1/old-token', connectionId:3, title:'Older route'});
+    onRelaySource({relayUrl:'http://127.0.0.1/active', connectionId:1, url:'https://edge.test/first', bitrate:'32'});`);
+  pending.resolve({ url: "https://edge.test/first", title: "Old mount", bitrate: "32" });
+  await oldPoll;
+  assert.equal(h.evaluate("player.resolved"), "https://edge.test/second");
+  assert.equal(h.el("#np-meta").textContent, "128 kbps");
+  assert.equal(h.context.navigator.mediaSession.metadata.title, "Current");
+});
+
+test("recovery from HLS to a titleless ordinary stream clears track and format metadata", async () => {
+  const h = mediaHarness({ invoke: (command) => command === "probe_stream" ? {
+    url: "https://edge.test/ordinary", relayUrl: "http://127.0.0.1/next",
+  } : undefined });
+  await h.evaluate("play({kind:'station',url:'https://radio.test/live.m3u8',title:'Station',hls:true})");
+  h.hlsInstances[0].emit("MANIFEST_PARSED");
+  h.hlsInstances[0].emit("FRAG_PARSING_METADATA", { samples: [{ pts: 0, data: tag([textFrame("Old song")]) }] });
+  await h.audios[0].dispatch("timeupdate");
+  assert.equal(h.el("#np-track").textContent, "Old song");
+  assert.equal(h.el("#np-meta").textContent, "HLS");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    h.hlsInstances.at(-1).emit("ERROR", { fatal: true, details: "fragLoadError" });
+    await h.fireTimer(h.evaluate("player.retryTimer"));
+  }
+  assert.equal(h.evaluate("player.hls"), false);
+  assert.equal(h.el("#np-track").textContent, "");
+  assert.equal(h.el("#np-meta").textContent, "");
+  assert.equal(h.context.navigator.mediaSession.metadata.title, "Station");
 });
 
 test("a rejected metadata probe counts toward the three titleless polls", async () => {
@@ -177,7 +230,7 @@ test("a rejected metadata probe counts toward the three titleless polls", async 
 test("a relay title received during buffering prevents redundant periodic polling", async () => {
   const h = mediaHarness();
   await h.evaluate("play({kind:'station',url:'https://radio.test/live',title:'Station'})");
-  h.evaluate("onStreamTitle({url:'https://radio.test/live',title:'Current'}); startMetadata(player.source, {bitrate:'128'})");
+  h.evaluate("onStreamTitle({relayUrl: mediaLoad?.relayUrl, url:'https://radio.test/live',title:'Current'}); startMetadata(player.source, {bitrate:'128'})");
   assert.equal(h.evaluate("player.metaTimer"), null);
   assert.equal(h.el("#np-track").textContent, "Current");
   assert.equal(h.el("#np-meta").textContent, "128 kbps");

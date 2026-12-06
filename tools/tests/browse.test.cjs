@@ -435,6 +435,19 @@ test("legacy page replies cannot paginate beyond the explicit offset cap", async
   assert.equal(h.evaluate("browseMore"), false);
 });
 
+test("Browse explains a reached directory cap after keeping rows loaded so far", async () => {
+  const h = browseHarness(({ query }) => query.offset === 0
+    ? { offered: 40, hasMore: true, stations: [directoryStation("First", "https://first.test/live")] }
+    : { offered: 40, hasMore: false, limited: true, stations: [directoryStation("Last", "https://last.test/live")] });
+  seedSelects(h);
+  await h.evaluate("browseSearch(false)");
+  await h.el("#browse-list").querySelector(".browse-more").dispatch("click");
+
+  assert.equal(h.el("#browse-count").textContent, "2 stations loaded");
+  assert.match(h.el("#browse-note").textContent, /directory limit reached/i);
+  assert.equal(h.el("#browse-list").querySelector(".browse-more"), null);
+});
+
 test("later pages replace duplicate streams only when their submission has more votes", async () => {
   let request = 0;
   const h = browseHarness(() => ++request === 1
@@ -1574,6 +1587,32 @@ test("later pages collapse two submissions the directory resolved to one stream"
   assert.equal(h.evaluate("browseResults[0].name"), "Direct");
 });
 
+test("a later submission bridges changing checked URLs without trapping Next", async () => {
+  const submitted = "https://radio.test/live";
+  const checkedOne = "https://cdn.test/live?check=one";
+  const checkedTwo = "https://cdn.test/live?check=two";
+  const first = { ...directoryStation("A first", submitted, 1), resolvedUrl: checkedOne };
+  const alias = { ...directoryStation("B alias", "https://other.test/listen", 2), resolvedUrl: checkedTwo };
+  const bridge = { ...directoryStation("A winner", submitted, 9), resolvedUrl: checkedTwo };
+  const last = directoryStation("C next", "https://final.test/live");
+  const h = browseHarness(({ query }) => query.offset === 0
+    ? { offered: 40, hasMore: true, stations: [first, alias, last] }
+    : { offered: 1, hasMore: false, stations: [bridge] });
+  seedSelects(h);
+  await h.evaluate("browseSearch(false)");
+  const list = h.el("#browse-list");
+  await list.querySelectorAll(".browse-listen")[1].dispatch("click");
+  await list.querySelector(".browse-more").dispatch("click");
+
+  const buttons = list.querySelectorAll(".browse-listen");
+  assert.equal(buttons.length, 2);
+  assert.deepEqual(buttons.map(button => button.getAttribute("aria-pressed")), ["true", "false"]);
+  h.evaluate("stepBrowse(1)");
+  assert.equal(h.evaluate("player.source.title"), "C next");
+  h.evaluate("stepBrowse(1)");
+  assert.equal(h.evaluate("player.source.title"), "A winner");
+});
+
 test("a higher-voted Browse submission keeps a prior submission marked Saved", async () => {
   let request = 0;
   const first = { ...directoryStation("First", "https://a.test/listen.pls", 1), resolvedUrl: "https://cdn.test/live" };
@@ -1736,6 +1775,47 @@ test("a long searched genre is saved within the station editor's 24-character ta
 
   assert.equal(await h.evaluate("addBrowseStation(browseResults[0])"), true);
   assert.equal(h.evaluate("state.stations[0].tag"), "progressive psychedelic");
+});
+
+test("a Browse preview promoted from Recent uses the same chosen tag as direct Save", async () => {
+  const row = { ...directoryStation("Deep Space", "https://space.test/live"), tag: "Station Tag", tags: "Station Tag,Other Tag" };
+  const h = browseHarness(() => ({ offered: 1, hasMore: false, stations: [row] }));
+  seedSelects(h);
+  h.evaluate(`browseCountries = []; browseTags = [];
+    browseTag = "progressive psychedelic space rock"; browseTagLabel = browseTag`);
+  await h.evaluate("browseSearch(false)");
+  h.evaluate(`browseTagLabel = "New filter";
+    previewBrowse(browseResults[0]); rememberPlayedStation()`);
+  assert.equal(h.evaluate("recentStations()[0].tag"), "progressive psychedelic");
+  await h.evaluate("saveRecentStation(recentStations()[0])");
+  assert.equal(h.evaluate("state.stations[0].tag"), "progressive psychedelic");
+});
+
+test("facet cache evicts old successes and shares pending refreshes under pressure", async () => {
+  const pending = deferred();
+  const requests = [];
+  const result = { countries: [], tags: [], codecs: [], bitrates: [] };
+  const h = createHarness({ invoke(command, args) {
+    if (command !== "browse_facets") return undefined;
+    requests.push(args.query.name);
+    return args.query.name === "pending" ? pending.promise : result;
+  } });
+  const maximum = h.evaluate("BROWSE_FACET_CACHE_LIMIT");
+  const inflight = h.evaluate('facetsFor({ name: "pending" }, false)');
+  for (let n = 0; n < maximum; n++) await h.evaluate(`facetsFor({ name: "${n}" }, false)`);
+  await h.evaluate('facetsFor({ name: "0" }, false)');
+  await h.evaluate('facetsFor({ name: "new" }, false)');
+  assert.strictEqual(h.evaluate('facetsFor({ name: "pending" }, true)'), inflight);
+  await h.evaluate('facetsFor({ name: "0" }, false)');
+  await h.evaluate('facetsFor({ name: "1" }, false)');
+
+  pending.resolve(result);
+  await inflight;
+  assert.equal(h.evaluate("browseFacets.size"), maximum);
+  assert.equal(h.evaluate("browseFacetRequests.size"), 0);
+  assert.equal(requests.filter(name => name === "0").length, 1);
+  assert.equal(requests.filter(name => name === "1").length, 2);
+  assert.equal(requests.filter(name => name === "pending").length, 1);
 });
 
 test("a dropdown in use stays enabled and focused while its counts load", async () => {

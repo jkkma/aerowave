@@ -156,7 +156,8 @@ pub fn playlist_urls(body: &str, base_url: &str, content_type: &str, limit: usiz
                     saw_asx_root = true;
                 }
                 Ok(Event::Start(ref element) | Event::Empty(ref element))
-                    if element.name().as_ref().eq_ignore_ascii_case(b"ref") =>
+                    if element.name().as_ref().eq_ignore_ascii_case(b"ref")
+                        || element.name().as_ref().eq_ignore_ascii_case(b"entryref") =>
                 {
                     for attribute in element.attributes().flatten() {
                         if attribute.key.as_ref().eq_ignore_ascii_case(b"href") {
@@ -240,6 +241,49 @@ pub fn is_playable_type(content_type: &str) -> bool {
         || t.starts_with("application/xhtml"))
 }
 
+/// Recognize an error document at the start of a body labeled as audio.
+/// Unrecognized binary formats still belong to the media decoder.
+pub fn error_document_prefix(bytes: &[u8], eof: bool) -> PlaylistPrefix {
+    use PlaylistPrefix::{Incomplete, Other, Recognized};
+
+    let undecided = if eof { Other } else { Incomplete };
+    let bom = b"\xef\xbb\xbf";
+    if bytes.len() < bom.len() && bom.starts_with(bytes) {
+        return undecided;
+    }
+    let bytes = skip_ascii_space(bytes.strip_prefix(bom).unwrap_or(bytes));
+    if let Some(object) = bytes.strip_prefix(b"{") {
+        return match skip_ascii_space(object).first() {
+            Some(b'"' | b'}') => Recognized,
+            None => undecided,
+            _ => Other,
+        };
+    }
+    let markers: &[&[u8]] = &[
+        b"<!doctype",
+        b"<!--",
+        b"<?xml",
+        b"<html",
+        b"<head",
+        b"<body",
+        b"<title",
+    ];
+    for marker in markers {
+        if bytes.len() < marker.len() {
+            if marker[..bytes.len()].eq_ignore_ascii_case(bytes) {
+                return undecided;
+            }
+        } else if bytes[..marker.len()].eq_ignore_ascii_case(marker) {
+            return Recognized;
+        }
+    }
+    Other
+}
+
+fn skip_ascii_space(bytes: &[u8]) -> &[u8] {
+    &bytes[bytes.iter().take_while(|byte| byte.is_ascii_whitespace()).count()..]
+}
+
 /// IPv6 brackets belong in the HTTP Host header, but socket resolution needs
 /// the address itself. Keep those two representations separate.
 pub fn socket_host(url: &url::Url) -> Option<String> {
@@ -277,11 +321,18 @@ pub struct Head {
 impl Head {
     /// A header by name, case-insensitively, empty values treated as absent.
     pub fn get(&self, name: &str) -> Option<&str> {
+        self.value(name).filter(|value| !value.is_empty())
+    }
+
+    fn value(&self, name: &str) -> Option<&str> {
         self.fields
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
-            .filter(|value| !value.is_empty())
+    }
+
+    pub fn metadata_interval(&self) -> Result<usize, &'static str> {
+        metadata_interval(self.value("icy-metaint"))
     }
 }
 
@@ -309,15 +360,15 @@ pub fn parse_head(head: &str) -> Option<Head> {
 /// Where the response head ends and the audio begins: the offsets of the
 /// blank line that separates them, as (head length, body start).
 pub fn head_end(buf: &[u8]) -> Option<(usize, usize)> {
-    buf.windows(4)
+    let crlf = buf.windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .map(|at| (at, at + 4))
-        .or_else(|| {
-            // Not every server that speaks this dialect bothers with the \r.
-            buf.windows(2)
-                .position(|w| w == b"\n\n")
-                .map(|at| (at, at + 2))
-        })
+        .map(|at| (at, at + 4));
+    // Not every server that speaks this dialect bothers with the \r. The
+    // first delimiter wins even if the same read already contains audio.
+    let lf = buf.windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|at| (at, at + 2));
+    crlf.into_iter().chain(lf).min()
 }
 
 /// Where a walk through the interleaved metadata blocks got to.
@@ -1209,9 +1260,28 @@ mod tests {
         // Not every server that speaks this dialect bothers with the \r.
         let bare = b"ICY 200 OK\nicy-br:64\n\nAUDIO";
         assert_eq!(head_end(bare), Some((20, 22)));
+        let delimiter_in_audio = b"ICY 200 OK\nicy-br:64\n\nAUDIO\r\n\r\nREST";
+        assert_eq!(head_end(delimiter_in_audio), Some((20, 22)));
 
         // A head that has not finished arriving yet.
         assert_eq!(head_end(b"ICY 200 OK\r\nicy-br:64\r\n"), None);
+    }
+
+    #[test]
+    fn identifies_a_split_error_document_without_requiring_known_audio_magic() {
+        use PlaylistPrefix::{Incomplete, Other, Recognized};
+
+        for body in [
+            &b" \r\n<HTML><body>Offline"[..],
+            b"\xef\xbb\xbf<?xml version='1.0'?><error/>",
+            b"{ \"error\": \"Station moved\"}",
+        ] {
+            assert_eq!(error_document_prefix(body, false), Recognized);
+        }
+        assert_eq!(error_document_prefix(b"<ht", false), Incomplete);
+        assert_eq!(error_document_prefix(b"{ ", false), Incomplete);
+        assert_eq!(error_document_prefix(b"\xff\xfb", false), Other);
+        assert_eq!(error_document_prefix(b"Ogg", false), Other);
     }
 
     #[test]

@@ -26,8 +26,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use aerowave_core::hls::{
-    parse_playlist, playlist_identity, resource_identity, steering_identity, ResourceKind,
-    Steering, Variables,
+    inline_steering_document, parse_playlist, playlist_identity, resource_identity,
+    steering_identity, ResourceKind, Steering, Variables,
 };
 use aerowave_core::network::{
     clear_userinfo, inherit_userinfo, public_addresses, public_http_destination_allowed,
@@ -359,6 +359,35 @@ impl Hls {
     ) -> Result<Fetched, String> {
         let parsed =
             reqwest::Url::parse(url.trim()).map_err(|e| format!("invalid HLS URL: {e}"))?;
+        if parsed.scheme() == "data" && range.is_none() {
+            let body =
+                inline_steering_document(&parsed).ok_or("invalid inline steering document")?;
+            {
+                let sessions = self.sessions.lock().unwrap();
+                let Some(s) = sessions.get(session) else {
+                    return Err("no such session".into());
+                };
+                if s.last_seen.elapsed() >= SESSION_IDLE
+                    || s.bytes >= MAX_SESSION_BYTES
+                    || !s
+                        .steering
+                        .as_ref()
+                        .is_some_and(|steering| steering.observes(&parsed))
+                {
+                    return Err(
+                        "that inline steering document is not available to this session".into(),
+                    );
+                }
+            }
+            self.learn(session, &parsed, &parsed, &body, true);
+            return Ok(Fetched {
+                status: 200,
+                content_type: "application/json".into(),
+                final_url: String::new(),
+                effective_url: parsed,
+                body,
+            });
+        }
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err("only http and https can be fetched".into());
         }
@@ -636,6 +665,26 @@ mod tests {
                 &reqwest::Url::parse("https://segments.test/piece.aac").unwrap()
             )
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn inline_steering_can_name_a_clone_only_after_manifest_declaration() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        let hls = Hls::default();
+        let master = reqwest::Url::parse("https://station.test/live.m3u8").unwrap();
+        let session = hls.open(master.as_str()).unwrap();
+        let json = br#"{"VERSION":1,"PATHWAY-CLONES":[{"ID":"backup","BASE-ID":"original","URI-REPLACEMENT":{"HOST":"backup.test"}}]}"#;
+        let uri = format!("data:application/json;base64,{}", STANDARD.encode(json));
+        let playlist = format!("#EXTM3U\n#EXT-X-CONTENT-STEERING:SERVER-URI=\"{uri}\",PATHWAY-ID=\"original\"\n#EXT-X-STREAM-INF:BANDWIDTH=128000,PATHWAY-ID=\"original\"\nhttps://first.test/live.m3u8\n");
+        let clone = reqwest::Url::parse("https://backup.test/live.m3u8").unwrap();
+
+        assert!(hls.fetch(&session, &uri, None).await.is_err());
+        hls.learn(&session, &master, &master, playlist.as_bytes(), true);
+        assert!(hls.admit(&session, &clone).is_err());
+        let response = hls.fetch(&session, &uri, None).await.unwrap();
+        assert_eq!(response.body, json);
+        assert!(hls.admit(&session, &clone).is_ok());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use url::Url;
 
 mod steering;
-pub use steering::{steering_identity, Steering};
+pub use steering::{inline_steering_document, steering_identity, Steering};
 
 const MAX_VARIABLES: usize = 64;
 const MAX_URI_BYTES: usize = 4096;

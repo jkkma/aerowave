@@ -316,22 +316,30 @@ test("a station alarm fades in after a successful LAN direct fallback", async ()
 for (const started of [false, true]) {
   test(`ordinary radio reconnects when audio ${started ? "stops advancing" : "never starts"} without a media error`, async () => {
     const pending = deferred();
-    const h = createHarness({ onPlay: () => started ? undefined : pending.promise });
-    h.evaluate("state.settings.showMetadata = false; let clock = 0; Date.now = () => clock");
+    let elapsed = 0;
+    const h = createHarness({
+      onPlay: () => started ? undefined : pending.promise,
+      performance: { now: () => elapsed },
+    });
+    h.evaluate("state.settings.showMetadata = false; let wallClock = 0; Date.now = () => wallClock");
     const play = h.evaluate("play({ kind: 'station', url: 'https://radio.test/live', title: 'Radio' })");
     await flush();
+    h.evaluate("wallClock = 600_000");
+    await h.fireTimer(h.evaluate("mediaLoad.progressWatchdog"));
+    assert.equal(h.evaluate("player.retries"), 0);
     if (started) {
       await h.audios[0].dispatch("playing");
       h.audios[0].readyState = 4;
       h.audios[0].currentTime = 3;
-      h.evaluate("clock = 29_000");
+      elapsed = 29_000;
       await h.audios[0].dispatch("timeupdate");
-      h.evaluate("clock = 32_000");
+      elapsed = 32_000;
       for (const id of [...h.timers.keys()]) await h.fireTimer(id);
       assert.equal(h.evaluate("player.retries"), 0);
     }
     await h.audios[0].dispatch("waiting");
-    h.evaluate("clock = 120_000");
+    h.evaluate("wallClock = -600_000");
+    elapsed = 120_000;
     for (const id of [...h.timers.keys()]) await h.fireTimer(id);
     assert.equal(h.evaluate("player.retries"), 1);
     assert.equal(h.audios[0].paused, true);
@@ -341,32 +349,39 @@ for (const started of [false, true]) {
   });
 }
 
-test("ordinary playback and editor TEST send the submitted station to the relay", async () => {
+test("ordinary playback and editor TEST use the exact prepared mount without resolving twice", async () => {
   const submitted = "http://listener:secret@192.168.1.22/listen";
   const resolved = "http://listener:secret@192.168.1.22/live";
-  const h = createHarness({ invoke: (command) => command === "probe_stream"
-    ? { url: resolved, hls: false, directFallbackAllowed: true } : undefined });
+  const playing = "http://127.0.0.1/active";
+  const testing = "http://127.0.0.1/quiet";
+  const h = createHarness({ invoke: (command, args) => command === "probe_stream"
+    ? { url: resolved, hls: false, directFallbackAllowed: true, relayUrl: args.quiet ? testing : playing } : undefined });
   h.context.submitted = submitted;
   await h.evaluate("play({ kind: 'station', url: submitted, title: 'Radio' })");
-  const playbackRoute = h.calls.find(call => call.command === "relay_url");
+  const playbackRoute = h.calls.find(call => call.command === "probe_stream");
   assert.equal(playbackRoute.args.url, submitted);
+  assert.equal(playbackRoute.args.prepareRelay, true);
   assert.notEqual(playbackRoute.args.quiet, true);
-  h.evaluate("onStreamTitle({ url: submitted, title: 'Current song' })");
+  assert.equal(h.audios[0].src, playing);
+  h.evaluate("onStreamTitle({relayUrl: mediaLoad?.relayUrl,  url: submitted, title: 'Current song' })");
   assert.equal(h.el("#np-track").textContent, "Current song");
 
   h.evaluate("wire()");
   h.el("#st-url").value = submitted;
   const testPending = h.el("#st-test").dispatch("click");
   await flush();
-  const testRoute = h.calls.filter(call => call.command === "relay_url").at(-1);
+  const testRoute = h.calls.filter(call => call.command === "probe_stream").at(-1);
   assert.equal(testRoute.args.url, submitted);
   assert.equal(testRoute.args.quiet, true);
+  assert.equal(h.audios[1].src, testing);
+  assert.equal(h.calls.some(call => call.command === "relay_url"), false);
   h.audios[1].error = { code: 4 };
   await h.audios[1].dispatch("error");
   assert.equal(h.audios[1].src, resolved);
   await h.audios[1].dispatch("canplay");
   await testPending;
   assert.match(h.el("#st-note").textContent, /playable/);
+  assert.ok(h.calls.some(call => call.command === "relay_close" && call.args.relayUrl === testing));
   assert.doesNotMatch(h.el("#st-note").textContent, /secret/);
 });
 
@@ -470,7 +485,7 @@ test("a direct fallback resumes polling after a relay title and ignores late rel
   const h = createHarness({ invoke: (command, args) => command === "probe_stream"
     ? { url: args.url, hls: false, directFallbackAllowed: true, title: args.wantTitle ? "Direct song" : null } : undefined });
   await h.evaluate("play({ kind: 'station', url: 'http://192.168.1.22/live', title: 'Live' })");
-  h.evaluate("onStreamTitle({ url: 'http://192.168.1.22/live', title: 'Relay song' })");
+  h.evaluate("onStreamTitle({relayUrl: mediaLoad?.relayUrl,  url: 'http://192.168.1.22/live', title: 'Relay song' })");
   assert.equal(h.evaluate("player.metaTimer"), null);
   h.audios[0].error = { code: 4 };
   await h.audios[0].dispatch("error");
@@ -478,7 +493,7 @@ test("a direct fallback resumes polling after a relay title and ignores late rel
   assert.equal(h.audios[0].src, "http://192.168.1.22/live");
   assert.equal(h.calls.filter(({ command, args }) => command === "probe_stream" && args.wantTitle).length, 1);
   assert.equal(h.el("#np-track").textContent, "Direct song");
-  h.evaluate("onStreamTitle({ url: 'http://192.168.1.22/live', title: 'Late relay song' })");
+  h.evaluate("onStreamTitle({relayUrl: mediaLoad?.relayUrl,  url: 'http://192.168.1.22/live', title: 'Late relay song' })");
   assert.equal(h.el("#np-track").textContent, "Direct song");
 });
 
@@ -622,8 +637,10 @@ test("browse's known HLS flag selects its decoder immediately", async () => {
 });
 
 for (const wrapper of ["station.pls", "station.m3u", "listen"]) {
-  test(`HLS reached through ${wrapper} resumes from its resolved manifest`, async () => {
-    const h = createHarness({ invoke: (command) => command === "probe_stream" ? { url: "https://cdn.test/live.m3u8", hls: true } : undefined });
+  test(`HLS reached through ${wrapper} refreshes a signed manifest when resumed`, async () => {
+    let probes = 0;
+    const h = createHarness({ invoke: (command) => command === "probe_stream"
+      ? { url: "https://cdn.test/live.m3u8?signature=" + (++probes), hls: true } : undefined });
     h.context.wrapper = "https://radio.test/" + wrapper;
     await h.evaluate("play({ kind: 'station', url: wrapper, title: 'Live' })");
     await h.audios[0].dispatch("playing");
@@ -631,10 +648,11 @@ for (const wrapper of ["station.pls", "station.m3u", "listen"]) {
     await flush();
     assert.equal(h.hlsInstances.length, 2);
     assert.equal(h.hlsInstances[0].destroyed, true);
-    assert.equal(h.hlsInstances[1].url, "https://cdn.test/live.m3u8");
+    assert.equal(h.hlsInstances[1].url, "https://cdn.test/live.m3u8?signature=2");
     assert.equal(h.evaluate("player.source.url"), "https://radio.test/" + wrapper);
-    assert.equal(h.evaluate("player.resolved"), "https://cdn.test/live.m3u8");
-    assert.equal(h.calls.filter(({ command }) => command === "probe_stream").length, 1);
+    assert.equal(h.evaluate("player.resolved"), "https://cdn.test/live.m3u8?signature=2");
+    assert.deepEqual(h.calls.filter(({ command }) => command === "probe_stream").map(({ args }) => args.url),
+      [h.context.wrapper, h.context.wrapper]);
   });
 }
 
@@ -668,6 +686,95 @@ test("HLS discovered after the initial probe fails still avoids a direct media l
   assert.equal(h.evaluate("player.hls"), true);
   assert.equal(h.hlsInstances[0].url, "https://radio.test/live.m3u8");
   assert.notEqual(h.audios[0].src, "https://radio.test/live.m3u8");
+});
+
+for (const firstHls of [true, false]) {
+  test(`decoder failure switches from ${firstHls ? "HLS to ordinary audio" : "ordinary audio to HLS"} in a station wrapper`, async () => {
+    const wrapper = "https://radio.test/station.pls";
+    const candidateUrl = "https://radio.test/primary";
+    const first = firstHls ? "https://edge.test/broken.m3u8" : "https://edge.test/broken.mp3";
+    const second = firstHls ? "https://edge.test/live.mp3" : "https://edge.test/live.m3u8";
+    let primaryRequests = 0;
+    const h = createHarness({ invoke: (command, args) => {
+      if (command !== "probe_stream" || !args.prepareRelay) return;
+      assert.equal(args.url, wrapper);
+      if (!args.skipUrls.includes(candidateUrl)) {
+        return {
+          url: first + "?signature=" + (++primaryRequests), candidateUrl, hls: firstHls,
+          hasAlternates: true, relayUrl: firstHls ? null : "http://127.0.0.1/broken",
+        };
+      }
+      assert.deepEqual(Array.from(args.skipUrls), [candidateUrl]);
+      return { url: second, hls: !firstHls, relayUrl: firstHls ? "http://127.0.0.1/working" : null };
+    } });
+    h.context.wrapper = wrapper;
+    await h.evaluate("play({kind:'station',url:wrapper,title:'Radio'})");
+    if (firstHls) h.hlsInstances[0].emit("ERROR", { fatal: true, details: "fragLoadError" });
+    else {
+      h.audios[0].error = { code: 4 };
+      await h.audios[0].dispatch("error");
+    }
+    await h.fireTimer(h.evaluate("player.retryTimer"));
+    assert.equal(primaryRequests, 1);
+    assert.equal(h.evaluate("player.resolved"), second);
+    assert.equal(h.evaluate("player.hls"), !firstHls);
+    if (firstHls) assert.equal(h.audios[0].src, "http://127.0.0.1/working");
+    else assert.equal(h.hlsInstances[0].url, second);
+    assert.equal(h.calls.some(call => call.command === "relay_url"), false);
+  });
+}
+
+test("editor TEST skips a failed HLS entry that redirects to rotating signed manifests", async () => {
+  const candidateUrl = "https://radio.test/primary";
+  const manifest = "https://edge.test/broken.m3u8";
+  const prepared = "http://127.0.0.1/quiet";
+  let primaryRequests = 0;
+  const h = createHarness({ invoke: (command, args) => {
+    if (command !== "probe_stream") return;
+    assert.equal(args.quiet, true);
+    assert.equal(args.prepareRelay, true);
+    return args.skipUrls.includes(candidateUrl)
+      ? { url: "https://edge.test/live.mp3", relayUrl: prepared, name: "Working mount" }
+      : { url: manifest + "?signature=" + (++primaryRequests), candidateUrl, hls: true, hasAlternates: true, name: "Broken mount" };
+  } });
+  h.evaluate("wire(); openStationEditor(null)");
+  h.el("#st-url").value = "https://radio.test/station.pls";
+  const pending = h.el("#st-test").dispatch("click");
+  await flush();
+  h.hlsInstances[0].emit("ERROR", { fatal: true, details: "fragLoadError" });
+  await flush();
+  assert.equal(h.audios[2].src, prepared);
+  await h.audios[2].dispatch("canplay");
+  await pending;
+  assert.equal(primaryRequests, 1);
+  assert.equal(h.el("#st-name").value, "Working mount");
+  assert.match(h.el("#st-note").textContent, /live and playable/);
+  assert.ok(h.calls.some(call => call.command === "relay_close" && call.args.relayUrl === prepared));
+});
+
+test("a relay reopen records which stable candidate to skip on decoder failure", async () => {
+  const candidate = "https://radio.test/next-preset";
+  const relayUrl = "http://127.0.0.1/active";
+  const replacement = "https://edge.test/backup.m3u8";
+  const h = createHarness({ invoke: (command, args) => {
+    if (command !== "probe_stream" || !args.prepareRelay) return;
+    if (!args.skipUrls.length) {
+      return { url: "https://edge.test/original.mp3", candidateUrl: "https://radio.test/old-preset", relayUrl };
+    }
+    assert.deepEqual(Array.from(args.skipUrls), [candidate]);
+    return { url: replacement, hls: true };
+  } });
+  h.context.routeUpdate = {
+    relayUrl, connectionId: 2, url: "https://edge.test/next.mp3?signature=71", candidateUrl: candidate, hasAlternates: true,
+  };
+  await h.evaluate("play({kind:'station',url:'https://radio.test/station.pls',title:'Radio'})");
+  h.evaluate(`onRelaySource(routeUpdate);
+    onRelaySource({...routeUpdate, connectionId: 1, candidateUrl: 'https://radio.test/old-preset'});`);
+  h.audios[0].error = { code: 4 };
+  await h.audios[0].dispatch("error");
+  await h.fireTimer(h.evaluate("player.retryTimer"));
+  assert.equal(h.hlsInstances.length, 1);
+  assert.equal(h.hlsInstances[0].url, replacement);
 });
 
 test("a failed superseded retry probe cannot tear down a newer HLS station", async () => {
@@ -800,11 +907,30 @@ test("station editor changes cancel a pending TEST without stale name or status 
   const pending = h.el("#st-test").dispatch("click");
   h.el("#st-url").value = "https://radio.test/new";
   await h.el("#st-url").dispatch("input");
-  info.resolve({ url: "https://radio.test/old", name: "Old station", hls: true });
+  const relayUrl = "http://127.0.0.1/late";
+  info.resolve({ url: "https://radio.test/old", name: "Old station", relayUrl });
   await pending;
   assert.equal(h.el("#st-name").value, "");
   assert.equal(h.el("#st-note").textContent, "");
   assert.equal(h.hlsInstances.length, 0);
+  assert.equal(h.audios.length, 1);
+  assert.ok(h.calls.some(call => call.command === "relay_close" && call.args.relayUrl === relayUrl));
+});
+
+test("editor TEST deadline includes resolving and reclaims any late prepared connection", async () => {
+  const probe = deferred();
+  const h = createHarness({ invoke: (command) => command === "probe_stream" ? probe.promise : undefined });
+  h.evaluate("wire(); openStationEditor(null)");
+  h.el("#st-url").value = "https://radio.test/slow";
+  const pending = h.el("#st-test").dispatch("click");
+  const deadline = [...h.timers].find(([, timer]) => timer.ms === 27000)[0];
+  await h.fireTimer(deadline);
+  assert.match(h.el("#st-note").textContent, /within 27s/);
+  probe.resolve({ url: "https://edge.test/late", relayUrl: "http://127.0.0.1/late" });
+  await pending;
+  assert.equal(h.audios.length, 1);
+  assert.ok(h.calls.some(call => call.command === "relay_close" && call.args.relayUrl === "http://127.0.0.1/late"));
+  assert.match(h.el("#st-note").textContent, /within 27s/);
 });
 
 test("HLS teardown pause events do not stop the replacement attempt", async () => {

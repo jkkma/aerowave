@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 use crate::network::StationNetwork;
 
@@ -163,6 +164,50 @@ pub fn clean_name(raw: &str, max: usize) -> String {
         out = out.chars().take(max).collect::<String>().trim_end().to_string();
     }
     out
+}
+
+/// Radio Browser searches the submitted name with SQL LIKE. Escape literal
+/// pattern characters and let each displayed space cover raw whitespace runs.
+/// The local comparison rejects candidates with other characters in that gap.
+pub struct DirectoryNameSearch {
+    pub pattern: String,
+    phrase: Option<String>,
+}
+
+impl DirectoryNameSearch {
+    pub fn new(raw: &str) -> Self {
+        let name = clean_name(raw, usize::MAX);
+        let phrase = name.contains(' ').then(|| fold_directory_name(&name));
+        let mut pattern = String::new();
+        for ch in name.chars() {
+            match ch {
+                ' ' => pattern.push('%'),
+                '%' | '_' | '\\' => {
+                    pattern.push('\\');
+                    pattern.push(ch);
+                }
+                _ => pattern.push(ch),
+            }
+        }
+        Self { pattern, phrase }
+    }
+
+    pub fn checks_phrase(&self) -> bool {
+        self.phrase.is_some()
+    }
+
+    pub fn matches(&self, name: &str) -> bool {
+        self.phrase.as_ref().map_or(true, |phrase| {
+            fold_directory_name(&clean_name(name, usize::MAX)).contains(phrase)
+        })
+    }
+}
+
+fn fold_directory_name(name: &str) -> String {
+    name.nfd()
+        .filter(|&ch| !is_combining_mark(ch))
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// The most useful tag out of the directory's comma-separated list, cleaned
@@ -357,6 +402,60 @@ pub fn stream_key(url: &str) -> String {
     }
 }
 
+/// Both URLs can establish identity. Directory checks can add a rotating
+/// selector to the resolved address of two otherwise identical submissions.
+pub fn directory_stream_keys(url: &str, resolved_url: &str) -> (String, String) {
+    (stream_key(url), stream_key(resolved_url))
+}
+
+/// Submissions form connected groups: a later alias can join two rows already
+/// seen. Use a separate grouping per facet bucket so a bridge classified
+/// only under another bucket cannot erase a row from this one's count.
+#[derive(Default)]
+pub struct DirectoryStreamGroups<'a> {
+    by_key: HashMap<&'a str, usize>,
+    parents: Vec<usize>,
+    count: u32,
+}
+
+impl<'a> DirectoryStreamGroups<'a> {
+    pub fn add(&mut self, submitted: &'a str, resolved: &'a str) -> usize {
+        let submitted = self.index(submitted);
+        if resolved.is_empty() {
+            return submitted;
+        }
+        let resolved = self.index(resolved);
+        let one = self.root(submitted);
+        let two = self.root(resolved);
+        if one != two {
+            self.parents[one.max(two)] = one.min(two);
+            self.count -= 1;
+        }
+        submitted
+    }
+
+    fn index(&mut self, key: &'a str) -> usize {
+        *self.by_key.entry(key).or_insert_with(|| {
+            let index = self.parents.len();
+            self.parents.push(index);
+            self.count += 1;
+            index
+        })
+    }
+
+    pub fn root(&mut self, mut index: usize) -> usize {
+        while index != self.parents[index] {
+            self.parents[index] = self.parents[self.parents[index]];
+            index = self.parents[index];
+        }
+        index
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct DirectoryStreamIdentity {
     pub id: String,
@@ -502,7 +601,7 @@ pub fn directory_tag_buckets(
         })
         .filter(|tag| !tag.name.is_empty())
         .collect();
-    tags.sort_by_key(|tag| std::cmp::Reverse(tag.stations));
+    tags.sort_by(|a, b| b.stations.cmp(&a.stations).then_with(|| a.value.cmp(&b.value)));
     let retained = tags
         .iter()
         .position(|tag| tag.value == retained_tag.trim())
@@ -512,7 +611,7 @@ pub fn directory_tag_buckets(
     if let Some(retained) = retained {
         tags.push(retained);
     }
-    tags.sort_by_key(|tag| sort_key(&tag.name));
+    tags.sort_by_cached_key(|tag| (sort_key(&tag.name), tag.value.clone()));
     tags
 }
 
@@ -523,57 +622,50 @@ pub fn directory_tag_buckets(
 pub fn tally_directory_facets<'a>(
     entries: impl IntoIterator<Item = DirectoryFacetEntry<'a>>,
 ) -> DirectoryFacetTally {
-    let mut tally = DirectoryFacetTally {
-        codecs: vec![0; DIRECTORY_CODECS.len()],
-        bitrates: vec![0; BITRATE_BANDS.len()],
-        ..DirectoryFacetTally::default()
-    };
-    let mut seen_tags: HashSet<(String, String)> = HashSet::new();
-    let mut seen_countries: HashSet<(String, String)> = HashSet::new();
-    let mut seen_codecs: HashSet<(String, usize)> = HashSet::new();
-    let mut seen_bitrates: HashSet<(String, usize)> = HashSet::new();
+    let entries: Vec<_> = entries.into_iter().filter_map(|entry| {
+        let url = listen_url(entry.url, entry.resolved_url)?;
+        if clean_name(entry.name, 60).is_empty() { return None; }
+        let resolved_url = resolved_directory_url(entry.resolved_url).unwrap_or_default();
+        let keys = directory_stream_keys(&url, &resolved_url);
+        Some((entry, keys))
+    }).collect();
+    let mut tags = HashMap::<&str, DirectoryStreamGroups<'_>>::new();
+    let mut countries = HashMap::<String, (String, DirectoryStreamGroups<'_>)>::new();
+    let mut codecs: [_; DIRECTORY_CODECS.len()] = std::array::from_fn(|_| DirectoryStreamGroups::default());
+    let mut bitrates: [_; BITRATE_BANDS.len()] = std::array::from_fn(|_| DirectoryStreamGroups::default());
 
-    for entry in entries {
-        let Some(url) = listen_url(entry.url, entry.resolved_url) else {
-            continue;
-        };
-        if clean_name(entry.name, 60).is_empty() {
-            continue;
-        }
-        let stream = stream_key(resolved_directory_url(entry.resolved_url).as_deref().unwrap_or(&url));
+    for (entry, (submitted, resolved)) in &entries {
 
         let codec = clean_name(entry.codec, 16).to_ascii_uppercase();
         if let Some(slot) = DIRECTORY_CODECS.iter().position(|known| *known == codec) {
-            if seen_codecs.insert((stream.clone(), slot)) {
-                tally.codecs[slot] += 1;
-            }
+            codecs[slot].add(submitted, resolved);
         }
 
         if let Some(slot) = bitrate_band_index(entry.bitrate) {
-            if seen_bitrates.insert((stream.clone(), slot)) {
-                tally.bitrates[slot] += 1;
-            }
+            bitrates[slot].add(submitted, resolved);
         }
 
         for tag in entry.tags.split(',') {
             let value = tag.trim();
-            if !value.is_empty() && seen_tags.insert((stream.clone(), value.to_string())) {
-                *tally.tags.entry(value.to_string()).or_default() += 1;
+            if !value.is_empty() {
+                tags.entry(value).or_default().add(submitted, resolved);
             }
         }
 
         let code = clean_name(entry.country_code, 2).to_ascii_uppercase();
         let name = clean_name(entry.country_name, 60);
-        if is_country_code(&code)
-            && !name.is_empty()
-            && seen_countries.insert((stream.clone(), code.clone()))
-        {
-            let slot = tally.countries.entry(code).or_insert((name, 0));
-            slot.1 += 1;
+        if is_country_code(&code) && !name.is_empty() {
+            countries.entry(code).or_insert_with(|| (name, DirectoryStreamGroups::default()))
+                .1.add(submitted, resolved);
         }
     }
 
-    tally
+    DirectoryFacetTally {
+        tags: tags.into_iter().map(|(tag, groups)| (tag.to_string(), groups.count())).collect(),
+        countries: countries.into_iter().map(|(code, (name, groups))| (code, (name, groups.count()))).collect(),
+        codecs: codecs.iter().map(DirectoryStreamGroups::count).collect(),
+        bitrates: bitrates.iter().map(DirectoryStreamGroups::count).collect(),
+    }
 }
 
 /// Does a directory entry describe one of the stream addresses the player
@@ -1026,6 +1118,49 @@ mod tests {
             })
         );
         assert_eq!(exact_tag_filter("  "), None);
+    }
+
+    #[test]
+    fn station_name_patterns_escape_literals_and_match_displayed_whitespace() {
+        let search = DirectoryNameSearch::new("  Radio Café 100%_ ");
+        assert_eq!(search.pattern, r"Radio%Café%100\%\_");
+        assert!(search.matches("RADIO\t  Cafe\n100%_ FM"));
+        assert!(!search.matches("Radio Jazz Café 100%_ FM"));
+        assert!(!search.matches("Radio Cafe 100.3 FM"));
+        assert_eq!(DirectoryNameSearch::new(r"100%_\FM").pattern, r"100\%\_\\FM");
+    }
+
+    #[test]
+    fn rotating_checks_and_shared_checked_addresses_join_inside_each_facet() {
+        let entries = [
+            ("http://stream.example/live", "https://checked.example/live?t=one", "rock,jazz"),
+            ("https://stream.example/live", "https://checked.example/live?t=two", "jazz"),
+            ("https://other.example/live", "https://checked.example/live?t=two", "rock,jazz"),
+        ];
+        let tally = tally_directory_facets(entries.map(|(url, resolved_url, tags)| DirectoryFacetEntry {
+            url,
+            resolved_url,
+            name: "Station",
+            tags,
+            country_code: "DE",
+            country_name: "Germany",
+            codec: "MP3",
+            bitrate: 128,
+        }));
+        assert_eq!(tally.tags["jazz"], 1);
+        assert_eq!(tally.tags["rock"], 2);
+        assert_eq!(tally.countries["DE"].1, 1);
+        assert_eq!(tally.codecs[0], 1);
+        assert_eq!(tally.bitrates[4], 1);
+    }
+
+    #[test]
+    fn equal_genre_counts_have_a_stable_cutoff() {
+        let counts = ["alpha", "beta", "gamma"].into_iter().map(|tag| (tag.to_string(), 1));
+        for freq in [counts.clone().collect(), counts.rev().collect()] {
+            let selected = directory_tag_buckets(freq, 2, "gamma");
+            assert_eq!(selected.iter().map(|tag| tag.value.as_str()).collect::<Vec<_>>(), ["alpha", "beta", "gamma"]);
+        }
     }
 
     #[test]
