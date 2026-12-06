@@ -613,14 +613,39 @@ test("HTML and CSS adopt modern color-scheme, text-scale, cascade layers, switch
   const root = path.resolve(__dirname, "../..");
   const html = fs.readFileSync(path.join(root, "src/index.html"), "utf8");
   const css = fs.readFileSync(path.join(root, "src/styles.css"), "utf8");
+  const preview = fs.readFileSync(path.join(root, "tools/orb-preview.html"), "utf8");
 
   assert.match(html, /<meta\s+name="color-scheme"\s+content="dark">/);
   assert.match(html, /<meta\s+name="text-scale"\s+content="scale">/);
   assert.match(html, /<dialog[^>]+id="ringing"[^>]+closedby="none"/);
   assert.match(html, /id="ring-dismiss"[^>]*autofocus/);
+  assert.match(html, /<h1[^>]+id="ring-label"/);
+  assert.match(html, /<h1[^>]+id="backup-title"/);
+  assert.match(html, /<h1[^>]+id="power-title"/);
+  assert.match(html, /<h1[^>]+id="al-name-dialog-title"/);
   assert.match(html, /<input[^>]+type="checkbox"[^>]+switch[^>]+role="switch"[^>]+id="setting-clock"/);
   assert.doesNotMatch(html, /vendor\/hls\.min\.js/);
   assert.match(css, /@layer\s+base,\s*layout,\s*components,\s*platform,\s*utilities;/);
+
+  // Android-only visibility must only be suppressed when body is not .android,
+  // and utility .hidden must hide controls everywhere without overlapping footers.
+  assert.doesNotMatch(css, /(?:^|\s)\.android-only\s*\{\s*display:\s*none\s*;/m);
+  assert.match(css, /body:not\(\.android\)\s+\.android-only\s*\{\s*display:\s*none\s*!important;\s*\}/);
+  assert.match(css, /\[hidden\],\s*\.hidden\s*\{\s*display:\s*none\s*!important;\s*\}/);
+  assert.doesNotMatch(css, /\.editor-test-row\s*\{[^}]*position:\s*absolute/);
+  assert.doesNotMatch(css, /\.settings-category:not\(\[open\]\)\s*>\s*\.settings-category-body/);
+  assert.doesNotMatch(css, /\.orbwrap\s*\{[^}]*content-visibility:\s*auto/);
+  assert.match(css, /body\.playing\s+\.orb:not\(\.gl\)/);
+  assert.match(css, /dialog::backdrop\s*\{[^}]*overflow:\s*hidden/);
+  assert.match(css, /transition-behavior:\s*allow-discrete;/);
+  assert.match(css, /select\.field\s*\{\s*appearance:\s*auto;\s*\}/);
+  assert.doesNotMatch(css, /\.slider::-webkit-slider-[^,{]+,\s*\.slider::-moz-range-/);
+  assert.match(css, /@supports\s+not\s*\(scrollbar-color:\s*auto\)\s*\{[^}]*scrollbar-width:\s*auto;/s);
+  assert.doesNotMatch(css, /\[aria-invalid="true"\]\s*,\s*[^\{]*:user-invalid/);
+
+  assert.match(preview, /<meta\s+name="text-scale"\s+content="scale">/);
+  assert.match(preview, /<div[^>]+id="orb"[^>]+role="img"/);
+  assert.match(preview, /<div[^>]+class="preview-toggle"[^>]+role="group"/);
 });
 
 test("say() applies mood classes without inline color and clears on reset", async () => {
@@ -701,4 +726,63 @@ test("ensureHls lazily loads vendor/hls.min.js only when Hls is absent", async (
   await appended.dispatch("load");
   const resolved = await pending;
   assert.equal(resolved, originalHls);
+});
+
+test("Space on a ringing Snooze button uses native activation while background Space dismisses", async () => {
+  const h = createHarness();
+  h.evaluate("wire()");
+  ringFixture(h);
+  await flush();
+
+  const snooze = h.el("#ring-snooze");
+  snooze.focus();
+  const onSnooze = await h.document.dispatch("keydown", { code: "Space", key: " " });
+  assert.equal(onSnooze.defaultPrevented, false);
+  assert.equal(h.calls.some(c => c.command === "dismiss_alarm"), false);
+
+  h.document.body.focus();
+  const onBody = await h.document.dispatch("keydown", { code: "Space", key: " " });
+  assert.equal(onBody.defaultPrevented, true);
+  assert.equal(h.calls.some(c => c.command === "dismiss_alarm"), true);
+});
+
+test("global Escape ignores IME/prevented events and only closes editors in the active pane", async () => {
+  const h = createHarness();
+  const radio = h.el("#pane-radio");
+  const browse = h.el("#pane-browse");
+  radio.id = "pane-radio";
+  browse.id = "pane-browse";
+  radio.classList.add("on");
+  h.evaluate("wire()");
+  h.evaluate("openStationEditor(null)");
+  assert.equal(h.el("#station-editor").classList.contains("hidden"), false);
+
+  const imeEscape = await h.document.dispatch("keydown", { key: "Escape", isComposing: true });
+  assert.equal(imeEscape.defaultPrevented, false);
+  assert.equal(h.el("#station-editor").classList.contains("hidden"), false);
+
+  radio.classList.remove("on");
+  browse.classList.add("on");
+  await h.document.dispatch("keydown", { key: "Escape" });
+  assert.equal(h.el("#station-editor").classList.contains("hidden"), false);
+
+  browse.classList.remove("on");
+  radio.classList.add("on");
+  const closeEscape = await h.document.dispatch("keydown", { key: "Escape" });
+  assert.equal(closeEscape.defaultPrevented, true);
+  assert.equal(h.el("#station-editor").classList.contains("hidden"), true);
+});
+
+test("close button accessible name and artwork replay reflect state changes", () => {
+  const h = createHarness();
+  h.evaluate("state.settings.minimizeToTray = true; renderSettings()");
+  assert.equal(h.el("#btn-close").getAttribute("aria-label"), "Close to tray");
+  assert.equal(h.el("#btn-close").title, "Close to tray");
+
+  h.evaluate("state.settings.minimizeToTray = false; renderSettings()");
+  assert.equal(h.el("#btn-close").getAttribute("aria-label"), "Close Aerowave");
+  assert.equal(h.el("#btn-close").title, "Close Aerowave");
+
+  h.evaluate("showOrbArt(null, 'data:image/png;base64,abc')");
+  assert.equal(h.evaluate("window.aerowaveOrbArt"), "data:image/png;base64,abc");
 });

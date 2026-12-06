@@ -2,11 +2,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function deferred() {
-  let resolve, reject;
-  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
-  return { promise, resolve, reject };
-}
+const deferred = () => Promise.withResolvers();
 
 class Element {
   constructor(tag = "div") {
@@ -41,11 +37,20 @@ class Element {
   append(...items) {
     for (const item of items) {
       if (typeof item !== "object") continue;
+      if (item.parentElement && item.parentElement !== this) item.parentElement.removeChild(item);
       item.parentElement = this;
-      this.children.push(item);
+      if (!this.children.includes(item)) this.children.push(item);
     }
   }
   appendChild(item) { this.append(item); return item; }
+  removeChild(item) {
+    const i = this.children.indexOf(item);
+    if (i >= 0) {
+      this.children.splice(i, 1);
+      item.parentElement = null;
+    }
+    return item;
+  }
   remove(index) { this.children.splice(index, 1); }
   replaceChildren(...items) { this.children = []; this.append(...items); }
   setAttribute(key, value) { this.attributes.set(key, String(value)); }
@@ -131,6 +136,7 @@ function createHarness(options = {}) {
   };
   const document = new Element("document");
   document.body = new Element("body");
+  document.body.ownerDocument = document;
   document.head = new Element("head");
   document.head.ownerDocument = document;
   document.activeElement = document.body;

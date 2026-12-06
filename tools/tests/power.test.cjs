@@ -306,7 +306,7 @@ test("a rejected Escape cancellation leaves the power countdown and a visible er
   assert.equal(event.defaultPrevented, true);
   assert.equal(h.el("#power-countdown").open, true);
   assert.match(h.el("#power-error").textContent, /Could not cancel:.*already started/);
-  assert.equal(h.el("#power-error").classList.contains("hidden"), false);
+  assert.equal(h.el("#power-error").hidden, false);
 });
 
 test("an older set-timer reply cannot reopen power after a newer cancellation event", async () => {
@@ -621,4 +621,23 @@ test("a delayed wake-time lookup cannot resurrect an alarm that is no longer arm
   await old;
   assert.doesNotMatch(h.el("#power-status").textContent, /armed for/);
   assert.equal(h.evaluate("powerStatus.armedAtMs"), null);
+});
+
+test("power countdown manages aria-describedby dynamically and announces inside the dialog", async () => {
+  let status = { ...capabilities, wakeAllowed: false };
+  const h = powerHarness({ invoke: command => command === "power_status" ? status : undefined });
+  await h.evaluate("refreshPowerStatus()");
+  pendingPower(h, 15, "sleep");
+  assert.equal(h.el("#power-wake-warning").hidden, false);
+  assert.equal(h.el("#power-countdown").getAttribute("aria-describedby"), "power-description power-wake-warning");
+  assert.match(h.el("#power-announce").textContent, /Sleep PC in \d+ seconds/);
+
+  status = capabilities;
+  await h.evaluate("refreshPowerStatus()");
+  h.evaluate("renderSleepTimer()");
+  assert.equal(h.el("#power-wake-warning").hidden, true);
+  assert.equal(h.el("#power-countdown").getAttribute("aria-describedby"), "power-description");
+
+  h.evaluate("closePowerCountdown()");
+  assert.equal(h.el("#power-announce").textContent, "");
 });

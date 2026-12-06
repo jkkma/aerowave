@@ -449,3 +449,56 @@ test("a station rejected before native playback uses the selected backup at the 
   assert.equal(call.args.payload.sourceFolder, "content://provider/tree/music");
   assert.equal(call.args.payload.volume, 0.08);
 });
+
+test("Android ringing exposes disabled snooze explanation and keeps failed action errors inside the dialog", async () => {
+  const h = createHarness({ navigator, invoke: command => {
+    if (command.endsWith("|dismiss_alarm")) throw new Error("bridge timeout");
+    if (command.endsWith("|get_alarm_state")) return snapshot(5, ring());
+  } });
+  h.context.testRing = snapshot(4, { ...ring("t1"), trigger: "test", canSnooze: false });
+  h.evaluate("applyAndroidAlarmState(testRing)");
+  assert.equal(h.el("#ring-snooze").disabled, true);
+  assert.equal(h.el("#ring-snooze-note").hidden, false);
+  assert.equal(h.el("#ring-snooze").getAttribute("aria-describedby"), "ring-snooze-note");
+
+  h.context.realRing = snapshot(5, ring());
+  h.evaluate("applyAndroidAlarmState(realRing)");
+  assert.equal(h.el("#ring-snooze").disabled, false);
+  assert.equal(h.el("#ring-snooze-note").hidden, true);
+  assert.equal(h.el("#ring-snooze").getAttribute("aria-describedby"), null);
+
+  await h.evaluate("dismissRing()");
+  assert.match(h.el("#ring-note").textContent, /Could not change the alarm:.*bridge timeout/);
+  assert.equal(h.el("#ringing").open, true);
+});
+
+test("stale overlapping Android ring failure cannot clobber a newer occurrence's error", async () => {
+  const firstDismiss = deferred();
+  const h = createHarness({ navigator, invoke: (command, args) => {
+    if (command.endsWith("|dismiss_alarm")) {
+      if (args.payload.occurrenceId === "one") return firstDismiss.promise;
+      throw new Error("second failure");
+    }
+    if (command.endsWith("|get_alarm_state")) return snapshot(6, ring("two"));
+  } });
+  h.context.first = snapshot(4, ring("one"));
+  h.evaluate("applyAndroidAlarmState(first)");
+  const pendingFirst = h.evaluate("dismissRing()");
+
+  h.context.second = snapshot(6, ring("two"));
+  h.evaluate("applyAndroidAlarmState(second)");
+  await h.evaluate("dismissRing()");
+  assert.match(h.el("#ring-note").textContent, /second failure/);
+  h.el("#status-msg").textContent = "";
+
+  firstDismiss.reject(new Error("first failure"));
+  await pendingFirst;
+  assert.match(h.el("#ring-note").textContent, /second failure/);
+  assert.doesNotMatch(h.el("#ring-note").textContent, /first failure/);
+  assert.doesNotMatch(h.el("#status-msg").textContent, /first failure/);
+  assert.equal(h.evaluate("androidRingPending.size"), 0);
+
+  h.context.polledSecond = snapshot(7, ring("two"));
+  h.evaluate("applyAndroidAlarmState(polledSecond)");
+  assert.match(h.el("#ring-note").textContent, /second failure/);
+});

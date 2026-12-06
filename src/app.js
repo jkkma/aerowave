@@ -66,6 +66,14 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const pad2 = (n) => String(n).padStart(2, "0");
 const DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const sortCopy = (items, compare) =>
+  typeof items.toSorted === "function" ? items.toSorted(compare) : [...items].sort(compare);
+
+function cloneData(value) {
+  if (typeof structuredClone === "function") return structuredClone(value);
+  const serialized = JSON.stringify(value);
+  return serialized === undefined ? undefined : JSON.parse(serialized);
+}
 
 function dismissAndroidKeyboard() {
   if (!IS_ANDROID) return;
@@ -81,6 +89,8 @@ if (IS_ANDROID) {
   $("#pane-player").append($("#station-music"));
   $("#pane-player").append($("#player-sleep-timer"));
   $("#station-views").append($("#station-recent"), $("#station-all"));
+  $("#station-editor-body").append($("#st-test-row"));
+  $("#alarm-editor-body").append($("#al-test-row"));
   $("#station-sort").value = "name";
   $("#station-order-hint").hidden = true;
   $("#tab-player").classList.add("tab", "on");
@@ -599,6 +609,7 @@ function applyAndroidAlarmState(snapshot, { authoritative = true } = {}) {
   if (!nextRing) {
     if (ringing?.native) {
       ringing = null;
+      androidRingError = null;
       closeRingingDialog();
       $("#ring-dismiss").disabled = false;
       $("#ring-snooze").disabled = false;
@@ -608,6 +619,7 @@ function applyAndroidAlarmState(snapshot, { authoritative = true } = {}) {
     return;
   }
   const changed = !ringing?.native || ringing.occurrenceId !== nextRing.occurrenceId;
+  if (androidRingError && androidRingError.occurrenceId !== nextRing.occurrenceId) androidRingError = null;
   ringing = { ...nextRing, native: true };
   interruptBackupPreview();
   $("#ring-trigger").textContent = nextRing.trigger === "test" ? "Alarm test"
@@ -615,12 +627,12 @@ function applyAndroidAlarmState(snapshot, { authoritative = true } = {}) {
   $("#ring-time").textContent = fmtAlarmTime(nextRing.hour, nextRing.minute);
   $("#ring-label").textContent = nextRing.label || "Alarm";
   $("#ring-source").textContent = nextRing.title || "Alarm sound";
-  $("#ring-note").textContent = nextRing.note || "";
+  $("#ring-note").textContent = (androidRingError?.occurrenceId === nextRing.occurrenceId ? androidRingError.message : "") ||
+    nextRing.note || "";
   $("#ring-snooze-mins").textContent = nextRing.snoozeMins + " min";
   const actionPending = androidRingPending.has(nextRing.occurrenceId);
-  $("#ring-snooze").disabled = !nextRing.canSnooze || actionPending;
   $("#ring-dismiss").disabled = actionPending;
-  $("#ring-snooze").title = nextRing.canSnooze ? "" : "Test alarms cannot be snoozed";
+  syncRingSnoozeUi(!nextRing.canSnooze, actionPending);
   $("#ringcard").classList.remove("silent");
   openRingingDialog();
   renderSleepTimer();
@@ -813,11 +825,11 @@ function syncAndroidAlarms(includeAlarms = false, alarms = state.alarms) {
   const error = configLoadError || androidAlarmReadError;
   const request = ++androidAlarmSourceRequest;
   const operation = error ? Promise.reject(new Error(androidAlarmWriteError()))
-    : writeAndroidAlarms("sync_alarms", JSON.parse(JSON.stringify({
+    : writeAndroidAlarms("sync_alarms", cloneData({
       ...(includeAlarms ? { alarms } : {}),
       stations: state.stations,
       backupFolder: state.settings.backupFolder || null,
-    })));
+    }));
   return operation.then(snapshot => {
     if (request === androidAlarmSourceRequest) setAndroidAlarmError("source", null);
     return snapshot;
@@ -862,9 +874,12 @@ function writeAndroidAlarms(command, payload) {
   });
 }
 
+let androidRingError = null;
+
 async function androidRingAction(command) {
   const ring = ringing;
   if (!ring?.native || androidRingPending.has(ring.occurrenceId)) return;
+  if (androidRingError?.occurrenceId === ring.occurrenceId) androidRingError = null;
   androidRingPending.add(ring.occurrenceId);
   $("#ring-snooze").disabled = $("#ring-dismiss").disabled = true;
   try {
@@ -873,7 +888,12 @@ async function androidRingAction(command) {
     await refreshAndroidPlayback({ allowRestore: true });
     refreshNextAlarm();
   } catch (error) {
-    say("Could not change the alarm: " + String(error), "bad", true);
+    if (ringing?.native && ringing.occurrenceId === ring.occurrenceId) {
+      const message = "Could not change the alarm: " + String(error);
+      androidRingError = { occurrenceId: ring.occurrenceId, message };
+      $("#ring-note").textContent = message;
+      say(message, "bad", true);
+    }
     await refreshAndroidAlarms();
   } finally {
     androidRingPending.delete(ring.occurrenceId);
@@ -1934,6 +1954,7 @@ function syncAndroidArtwork(source) {
 function showOrbArt(source, picture) {
   if (source && player.source !== source) return;
   player.artwork = picture;
+  window.aerowaveOrbArt = picture;
   if (window.aerowaveOrb?.ok) window.aerowaveOrb.setImage(picture);
   updateMediaMetadata();
   if (IS_ANDROID) renderAndroidMiniPlayer();
@@ -3274,7 +3295,8 @@ async function browseSearch(more, nameOverride, { refreshFacets = false } = {}) 
     renderBrowseFilters();
   }
   browseNote(more ? "Fetching more…" : "Searching the directory…");
-  renderBrowse();
+  if (more && browseResults.length > 0) syncBrowseBusyState();
+  else renderBrowse();
   try {
     const offset = browseOffset;
     const page = await invoke("browse_stations", {
@@ -3743,100 +3765,153 @@ function refreshBrowseIndicators() {
   });
 }
 
+function sameBrowseRowData(a, b) {
+  if (!a || !b) return false;
+  return a.url === b.url &&
+    a.resolvedUrl === b.resolvedUrl &&
+    a.name === b.name &&
+    (a.favicon || "") === (b.favicon || "") &&
+    (a.country || "") === (b.country || "") &&
+    (a.tags || "") === (b.tags || "") &&
+    (a.codec || "") === (b.codec || "") &&
+    (a.bitrate || 0) === (b.bitrate || 0) &&
+    !!a.hls === !!b.hls &&
+    (a.directoryStreamId || null) === (b.directoryStreamId || null);
+}
+
+function syncBrowseBusyState() {
+  const list = $("#browse-list");
+  list.setAttribute("aria-busy", String(browseBusy));
+  const more = list.querySelector(".browse-more");
+  if (more) {
+    more.textContent = browseBusy ? "Loading…" : "More stations";
+    more.disabled = browseBusy;
+  }
+}
+
+function createBrowseRow(st) {
+  const li = document.createElement("li");
+  li.className = "row browse-row";
+  li._browseStation = st;
+  li.dataset.url = st.url;
+  li.dataset.streamUrl = browseStreamOf(st);
+  if (browsePlaying(st)) li.classList.add("on");
+
+  const mark = document.createElement("span");
+  mark.className = "browse-station-mark";
+  mark.setAttribute("aria-hidden", "true");
+  stationThumbnail(mark, st, (st.name || "Radio").trim().slice(0, 2).toLocaleUpperCase(), { recoverArtwork: true });
+
+  const name = document.createElement("span");
+  name.className = "name";
+  const b = document.createElement("b");
+  b.textContent = st.name;
+  b.title = st.name;
+  const small = document.createElement("small");
+  small.textContent = [st.country, st.tags].filter(Boolean).join(" · ") || "Internet radio";
+  small.title = small.textContent;
+  name.append(b, small);
+  const format = document.createElement("span");
+  format.className = "browse-format";
+  format.textContent = [st.codec, st.bitrate ? `${st.bitrate} kbps` : "", st.hls ? "HLS" : ""]
+    .filter(Boolean).join(" · ");
+  format.title = format.textContent;
+  const listen = document.createElement("button");
+  listen.type = "button";
+  listen.className = "gel browse-listen";
+  updateBrowseListenButton(listen, li._browseStation);
+  listen.addEventListener("click", (e) => {
+    e.stopPropagation();
+    return previewBrowse(li._browseStation);
+  });
+  li.append(mark, name, format, listen);
+
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "icon browse-save";
+  updateBrowseAddButton(add, li._browseStation);
+  add.addEventListener("click", (e) => {
+    e.stopPropagation();
+    return addBrowseStation(li._browseStation);
+  });
+  li.append(add);
+
+  // Keep the generous pointer target; the two real buttons handle keyboard
+  // input without nesting a Save button inside another accessible button.
+  li.addEventListener("click", () => previewBrowse(li._browseStation));
+  return li;
+}
+
 function renderBrowse() {
   const list = $("#browse-list");
   const scrollTop = list.scrollTop;
-  const focused = document.activeElement;
-  const focusedRow = focused?.closest(".browse-row");
-  const focusedStream = focusedRow?.dataset.streamUrl;
-  const focusedSave = focused?.classList.contains("browse-save");
-  releaseStationThumbnails(list);
-  list.replaceChildren();
+  const existingRows = Array.from(list.children).filter((row) => row.classList.contains("browse-row"));
+  const canAppendRows = browseResults.length > 0 &&
+    existingRows.length > 0 &&
+    existingRows.length <= browseResults.length &&
+    existingRows.every((row, index) => sameBrowseRowData(row._browseStation, browseResults[index]));
+
   list.setAttribute("aria-busy", String(browseBusy));
   $("#browse-count").textContent = browseResults.length
     ? `${browseResults.length} station${browseResults.length === 1 ? "" : "s"} loaded`
     : browseBusy ? "Searching…" : browseError ? "Search unavailable" : browseLimited ? "No stations loaded"
       : browseSearched ? "No matches" : "Station directory";
 
-  if (!browseResults.length) {
-    const li = document.createElement("li");
-    li.className = "empty";
-    li.textContent = browseBusy
-      ? "Searching…"
-      : browseError
-        ? "The directory is unavailable. Try again in a moment."
-      : browseMore
-        ? "Nothing usable was on this page."
-        : browseLimited
-          ? "No usable stations in this directory window."
-          : browseSearched
-          ? "No stations match this search."
-          : "Search for a station, or explore by country and genre.";
-    if (!browseBusy && (browseError || (browseSearched && !browseMore && activeBrowseFilters().length))) {
-      const action = document.createElement("button");
-      action.type = "button";
-      action.className = "gel " + (browseError ? "browse-retry" : "browse-clear");
-      action.textContent = browseError ? "Try again" : "Clear filters";
-      action.addEventListener("click", () => browseError
-        ? browseSearch(browseMore, browseName, { refreshFacets: true })
-        : clearBrowseFilters());
-      li.append(action);
+  if (canAppendRows) {
+    for (const child of Array.from(list.children)) {
+      if (!child.classList.contains("browse-row")) list.removeChild(child);
     }
-    list.append(li);
-  } else browseResults.forEach((st) => {
-    const li = document.createElement("li");
-    li.className = "row browse-row";
-    li.dataset.url = st.url;
-    li.dataset.streamUrl = browseStreamOf(st);
-    if (browsePlaying(st)) li.classList.add("on");
-
-    const mark = document.createElement("span");
-    mark.className = "browse-station-mark";
-    mark.setAttribute("aria-hidden", "true");
-    stationThumbnail(mark, st, (st.name || "Radio").trim().slice(0, 2).toLocaleUpperCase(), { recoverArtwork: true });
-
-    const name = document.createElement("span");
-    name.className = "name";
-    const b = document.createElement("b");
-    b.textContent = st.name;
-    b.title = st.name;
-    const small = document.createElement("small");
-    small.textContent = [st.country, st.tags].filter(Boolean).join(" · ") || "Internet radio";
-    small.title = small.textContent;
-    name.append(b, small);
-    const format = document.createElement("span");
-    format.className = "browse-format";
-    format.textContent = [st.codec, st.bitrate ? `${st.bitrate} kbps` : "", st.hls ? "HLS" : ""]
-      .filter(Boolean).join(" · ");
-    format.title = format.textContent;
-    const listen = document.createElement("button");
-    listen.type = "button";
-    listen.className = "gel browse-listen";
-    updateBrowseListenButton(listen, st);
-    listen.addEventListener("click", (e) => {
-      e.stopPropagation();
-      return previewBrowse(st);
+    existingRows.forEach((row, index) => {
+      row._browseStation = browseResults[index];
+      row.dataset.streamUrl = browseStreamOf(browseResults[index]);
     });
-    li.append(mark, name, format, listen);
-
-    const add = document.createElement("button");
-    add.type = "button";
-    add.className = "icon browse-save";
-    updateBrowseAddButton(add, st);
-    add.addEventListener("click", (e) => {
-      e.stopPropagation();
-      return addBrowseStation(st);
-    });
-    li.append(add);
-
-    // Keep the generous pointer target; the two real buttons handle keyboard
-    // input without nesting a Save button inside another accessible button.
-    li.addEventListener("click", () => previewBrowse(st));
-    list.append(li);
-    if (focusedStream && browseAddresses(st).some(address => sameStream(address, focusedStream))) {
-      (focusedSave && !add.disabled ? add : listen).focus({ preventScroll: true });
+    for (let index = existingRows.length; index < browseResults.length; index++) {
+      list.append(createBrowseRow(browseResults[index]));
     }
-  });
+    refreshBrowseIndicators();
+  } else {
+    const focused = document.activeElement;
+    const focusedRow = focused?.closest(".browse-row");
+    const focusedStream = focusedRow?.dataset.streamUrl;
+    const focusedSave = focused?.classList.contains("browse-save");
+    releaseStationThumbnails(list);
+    list.replaceChildren();
+
+    if (!browseResults.length) {
+      const li = document.createElement("li");
+      li.className = "empty";
+      li.textContent = browseBusy
+        ? "Searching…"
+        : browseError
+          ? "The directory is unavailable. Try again in a moment."
+        : browseMore
+          ? "Nothing usable was on this page."
+          : browseLimited
+            ? "No usable stations in this directory window."
+            : browseSearched
+            ? "No stations match this search."
+            : "Search for a station, or explore by country and genre.";
+      if (!browseBusy && (browseError || (browseSearched && !browseMore && activeBrowseFilters().length))) {
+        const action = document.createElement("button");
+        action.type = "button";
+        action.className = "gel " + (browseError ? "browse-retry" : "browse-clear");
+        action.textContent = browseError ? "Try again" : "Clear filters";
+        action.addEventListener("click", () => browseError
+          ? browseSearch(browseMore, browseName, { refreshFacets: true })
+          : clearBrowseFilters());
+        li.append(action);
+      }
+      list.append(li);
+    } else browseResults.forEach((st) => {
+      const li = createBrowseRow(st);
+      const listen = li.querySelector(".browse-listen");
+      const add = li.querySelector(".browse-save");
+      list.append(li);
+      if (focusedStream && browseAddresses(st).some(address => sameStream(address, focusedStream))) {
+        (focusedSave && !add.disabled ? add : listen).focus({ preventScroll: true });
+      }
+    });
+  }
 
   list.scrollTop = scrollTop;
   if (!browseMore) return;
@@ -4002,6 +4077,14 @@ function armRingWatchdog(quietMs, note, reason) {
   }, 1000);
 }
 
+function syncRingSnoozeUi(snoozeDisabled, actionPending = false) {
+  $("#ring-snooze").disabled = snoozeDisabled || actionPending;
+  $("#ring-snooze").title = snoozeDisabled ? "Test alarms cannot be snoozed" : "";
+  $("#ring-snooze-note").hidden = !snoozeDisabled;
+  if (snoozeDisabled) $("#ring-snooze").setAttribute("aria-describedby", "ring-snooze-note");
+  else $("#ring-snooze").removeAttribute("aria-describedby");
+}
+
 function onAlarmFire(payload) {
   if (payload.occurrenceId != null) {
     // Rust sends increasing u64 IDs as strings. A pending_alarm reply can
@@ -4055,8 +4138,7 @@ function onAlarmFire(payload) {
     (payload.title || "");
   $("#ring-note").textContent = payload.note || "";
   $("#ring-snooze-mins").textContent = payload.snoozeMins + " min";
-  $("#ring-snooze").disabled = payload.trigger === "test";
-  $("#ring-snooze").title = payload.trigger === "test" ? "Test alarms cannot be snoozed" : "";
+  syncRingSnoozeUi(payload.trigger === "test");
   openRingingDialog();
   // Focus Dismiss cleanly after opening the top-layer dialog, including when
   // an incoming occurrence replaces an already-open alarm card.
@@ -4645,8 +4727,12 @@ function wireStationDragging() {
       moveStation(drag.id, drag.targetId, drag.after);
     }
   });
-  list.addEventListener("pointercancel", clearStationDrag);
-  list.addEventListener("lostpointercapture", clearStationDrag);
+  list.addEventListener("pointercancel", event => {
+    if (stationDrag && event.pointerId === stationDrag.pointerId) clearStationDrag();
+  });
+  list.addEventListener("lostpointercapture", event => {
+    if (stationDrag && event.pointerId === stationDrag.pointerId) clearStationDrag();
+  });
   list.addEventListener("dragstart", event => { if (stationDrag) event.preventDefault(); });
   list.addEventListener("click", event => {
     if (!stationDragClickBlocked || event.detail === 0) return;
@@ -4661,7 +4747,9 @@ function wireStationDragging() {
   });
   window.addEventListener("blur", clearStationDrag);
   // A click released outside the list can end before pointer capture starts.
-  document.addEventListener("pointerup", () => { if (!stationDrag?.active) clearStationDrag(); });
+  document.addEventListener("pointerup", event => {
+    if (stationDrag && !stationDrag.active && event.pointerId === stationDrag.pointerId) clearStationDrag();
+  });
 }
 
 function refreshStationIndicators() {
@@ -4951,18 +5039,22 @@ async function changeAlarmSkip(id, skip, expectedAtMs) {
   }
 }
 
+let pendingAlarmFocus = null;
+
 function renderAlarms() {
   alarmReadiness.invalidate();
   const list = $("#alarm-list");
   const scrollTop = list.scrollTop;
   const focused = document.activeElement;
-  const focusedId = focused?.closest?.(".alarm-card")?.dataset.id;
+  const focusedRow = focused?.closest?.(".alarm-card");
+  const focusedId = focusedRow?.dataset.id;
   const focusedAction = focused?.classList.contains("alarm-skip") ? ".alarm-skip"
     : focused?.classList.contains("alarm-duplicate") ? ".alarm-duplicate"
     : focused?.classList.contains("alarm-delete") ? ".alarm-delete"
     : focused?.classList.contains("sw") ? ".sw" : ".alarm-card-main";
+  if (focused && focused !== document.body && !focusedRow) pendingAlarmFocus = null;
   list.replaceChildren();
-  const sorted = state.alarms.toSorted((a, b) => a.hour - b.hour || a.minute - b.minute);
+  const sorted = sortCopy(state.alarms, (a, b) => a.hour - b.hour || a.minute - b.minute);
   $("#btn-add-alarm").hidden = IS_ANDROID && !sorted.length;
 
   if (!sorted.length) {
@@ -5032,6 +5124,7 @@ function renderAlarms() {
         sw.checked = !!alarm.enabled;
         return;
       }
+      if (document.activeElement === sw) pendingAlarmFocus = { id: alarm.id, action: ".sw" };
       const nextEnabled = !!sw.checked;
       const alarms = state.alarms.map((item) =>
         item.id === alarm.id ? { ...item, enabled: nextEnabled } : item);
@@ -5066,6 +5159,7 @@ function renderAlarms() {
     remove.addEventListener("click", async () => {
       if (alarmSkipPending || alarmSavePending || alarmDeletePending || alarmEditorSaving || setupRestorePending ||
           !state.alarms.some(item => item.id === alarm.id)) return;
+      pendingAlarmFocus = null;
       const index = sorted.findIndex(item => item.id === alarm.id);
       const restoreFocus = document.activeElement === remove;
       alarmDeletePending = alarm.id;
@@ -5126,9 +5220,22 @@ function renderAlarms() {
     list.append(li);
   });
   list.scrollTop = scrollTop;
+  const settled = !alarmSavePending && !alarmSkipPending && !alarmDeletePending && !setupRestorePending;
+  const canRestore = !ringing && $("#pane-alarms").classList.contains("on") && !$("#pane-alarms").classList.contains("editing");
   if (focusedId) {
     const row = Array.from(list.children).find(row => row.dataset.id === focusedId);
-    row?.querySelector(focusedAction)?.focus({ preventScroll: true });
+    const target = row?.querySelector(focusedAction);
+    if (target && !target.disabled) {
+      target.focus({ preventScroll: true });
+      if (settled) pendingAlarmFocus = null;
+    }
+  } else if (settled && pendingAlarmFocus) {
+    if (canRestore && (document.activeElement === document.body || !document.activeElement?.isConnected)) {
+      const row = Array.from(list.children).find(entry => entry.dataset.id === pendingAlarmFocus.id);
+      const target = row?.querySelector(pendingAlarmFocus.action);
+      if (target && !target.disabled) target.focus({ preventScroll: true });
+    }
+    pendingAlarmFocus = null;
   }
 }
 
@@ -5221,6 +5328,9 @@ function renderSettings() {
   $("#volume").value = vol;
   syncSlider($("#volume"), $("#volval"));
   if (IS_ANDROID) return;
+  const closeLabel = state.settings.minimizeToTray === false ? "Close Aerowave" : "Close to tray";
+  $("#btn-close").title = closeLabel;
+  $("#btn-close").setAttribute("aria-label", closeLabel);
   $("#sleep-action").value = state.settings.sleepTimerAction || "stop";
   renderSleepTimer();
   renderPowerStatus();
@@ -5237,7 +5347,7 @@ let stationStateRevision = 0;
  * queue. A failed Browse addition therefore cannot leak into a later edit,
  * while a successful one is committed to live state before that edit runs.
  */
-function saveStations({ extraStation = null, move = null, patch = null, removeId = null, onSuccess = null, onFailure = null } = {}) {
+function saveStations({ extraStation = null, move = null, patch = null, position = null, removeId = null, onSuccess = null, onFailure = null } = {}) {
   if (setupRestorePending) return Promise.resolve(false);
   ++stationStateRevision;
   const run = async () => {
@@ -5254,6 +5364,14 @@ function saveStations({ extraStation = null, move = null, patch = null, removeId
           if (recent) changes.recentId = recent.id;
         }
         Object.assign(station, changes);
+        if (Number.isInteger(position) && position >= 0) {
+          const from = stations.indexOf(station);
+          const to = Math.min(position, stations.length - 1);
+          if (from >= 0 && to !== from) {
+            stations.splice(from, 1);
+            stations.splice(to, 0, station);
+          }
+        }
       } else if (patch.create) stations.push({ id: patch.id, ...changes });
       else { say("This station was removed. Cancel this edit and add it again.", "bad"); return false; }
     }
@@ -5298,7 +5416,17 @@ function saveStations({ extraStation = null, move = null, patch = null, removeId
       // this write was pending and has its own queued save.
       if (patch) {
         const station = state.stations.find(item => item.id === patch.id);
-        if (station) Object.assign(station, changes);
+        if (station) {
+          Object.assign(station, changes);
+          if (Number.isInteger(position) && position >= 0) {
+            const from = state.stations.indexOf(station);
+            const to = Math.min(position, state.stations.length - 1);
+            if (from >= 0 && to !== from) {
+              state.stations.splice(from, 1);
+              state.stations.splice(to, 0, station);
+            }
+          }
+        }
         else if (patch.create) state.stations.push({ id: patch.id, ...changes });
       }
       if (removeId !== null) state.stations = state.stations.filter(station => station.id !== removeId);
@@ -5526,6 +5654,8 @@ async function loadState(expectedSettingsRevision = null) {
       }
     }
   }
+  const clockChanged = !IS_ANDROID && (state.settings.clock24h !== false) !== (loaded.settings.clock24h !== false);
+  const wasClock = clockChanged && alarmEditorOpen() ? validateEditorTime() : null;
   state = loaded;
   renderStations();
   refreshBrowseIndicators();
@@ -5533,6 +5663,10 @@ async function loadState(expectedSettingsRevision = null) {
   if (IS_ANDROID) await refreshAndroidAlarms({ initialize: true });
   renderAlarms();
   refreshNextAlarm();
+  if (clockChanged) {
+    tickClock();
+    updateEditorClockMode(wasClock);
+  }
   refreshFolderLabels();
   if (!IS_ANDROID) refreshPowerStatus();
 }
@@ -5577,6 +5711,7 @@ let backupBusy = false;
 let setupRestorePending = false;
 let setupRestoreEpoch = 0;
 let backupRestoreContent = null;
+let backupReturnFocus = null;
 
 function backupMessage(message, bad = false) {
   $("#backup-status").textContent = message;
@@ -5622,6 +5757,9 @@ async function exportSetup() {
 
 async function previewSetupRestore(previous = false) {
   if (backupBusy) return;
+  const fallbackTrigger = $(previous ? "#backup-previous" : "#backup-import");
+  backupReturnFocus = (document.activeElement === $("#backup-import") || document.activeElement === $("#backup-previous"))
+    ? document.activeElement : fallbackTrigger;
   setBackupBusy(true);
   backupRestoreContent = null;
   backupMessage(previous ? "Reading the recovery copy…" : "Choose a backup file…");
@@ -5640,6 +5778,10 @@ async function previewSetupRestore(previous = false) {
   finally {
     setBackupBusy(false);
     if ($("#backup-preview").open) $("#backup-cancel").focus();
+    else if (backupReturnFocus?.isConnected && (document.activeElement === document.body || !document.activeElement?.isConnected)) {
+      backupReturnFocus.focus();
+      backupReturnFocus = null;
+    }
   }
 }
 
@@ -5647,7 +5789,9 @@ function cancelSetupRestore() {
   if (backupBusy) return;
   backupRestoreContent = null;
   $("#backup-preview").close();
-  $("#backup-import").focus();
+  const target = backupReturnFocus?.isConnected ? backupReturnFocus : $("#backup-import");
+  backupReturnFocus = null;
+  target.focus();
 }
 
 function interruptBackupPreview() {
@@ -5665,6 +5809,7 @@ async function restoreSetup() {
   $("#backup-restore").textContent = "Restoring…";
   $("#backup-error").textContent = "";
   let restoreFailed = false;
+  let restoredFocusTarget = null;
   try {
     await settleSetupWrites({ recovery: !!configLoadError });
     if (ringing || $("#power-countdown").open) throw new Error("Finish the active alarm or power countdown before restoring.");
@@ -5695,7 +5840,8 @@ async function restoreSetup() {
     backupMessage("Backup restored. Review your alarms and folders before switching alarms on." +
       (rawRecoveryPath ? " Original settings were kept at " + rawRecoveryPath + "." : ""));
     say("Backup restored; imported alarms are off.", "good");
-    $("#backup-import").focus();
+    restoredFocusTarget = backupReturnFocus?.isConnected ? backupReturnFocus : $("#backup-import");
+    backupReturnFocus = null;
   } catch (error) {
     restoreFailed = true;
     $("#backup-error").textContent = String(error);
@@ -5705,6 +5851,11 @@ async function restoreSetup() {
     setupRestorePending = false;
     setBackupBusy(false);
     $("#backup-restore").textContent = "Restore backup";
+    if (!restoreFailed && restoredFocusTarget?.isConnected && !ringing && !$("#backup-preview").open &&
+        (document.activeElement === document.body || !document.activeElement?.isConnected ||
+         document.activeElement === $("#backup-restore") || document.activeElement === $("#backup-cancel"))) {
+      restoredFocusTarget.focus();
+    }
     await showConfigLocation();
     await refreshStorageStatus();
     if (restoreFailed) {
@@ -5779,6 +5930,23 @@ async function handleWindowAction({ requestId }) {
 
 let editingStation = null;
 let stationEditorReturnFocus = null;
+let stationEditorInitialPosition = null;
+
+function setStationFieldValidity(id, invalid, baseDescribedBy = "") {
+  const field = $(id);
+  field.setAttribute("aria-invalid", invalid ? "true" : "false");
+  const describedBy = [baseDescribedBy, invalid ? "st-note" : ""].filter(Boolean).join(" ");
+  if (describedBy) field.setAttribute("aria-describedby", describedBy);
+  else field.removeAttribute("aria-describedby");
+}
+
+function validateStationUrl(url) {
+  if (!url) return "Enter a stream URL.";
+  if (!/^https?:\/\//i.test(url)) return "The URL must start with http:// or https://";
+  try { new URL(url); }
+  catch { return "Enter a valid stream URL."; }
+  return null;
+}
 
 function openStationEditor(station) {
   if (stationEditorSaving) return;
@@ -5791,10 +5959,32 @@ function openStationEditor(station) {
   $("#st-name").value = station ? station.name : "";
   $("#st-url").value = station ? station.url : "";
   $("#st-tag").value = station ? station.tag || "" : "";
-  $("#st-url").removeAttribute("aria-invalid");
+  const positionRow = $("#st-position-row");
+  const positionSelect = $("#st-position");
+  positionSelect.replaceChildren();
+  const canSetPosition = !IS_ANDROID && !!station && state.stations.length > 1;
+  positionRow.hidden = !canSetPosition;
+  stationEditorInitialPosition = null;
+  if (canSetPosition) {
+    const currentIndex = Math.max(0, state.stations.findIndex(item => item.id === station.id));
+    state.stations.forEach((_, index) => {
+      const option = document.createElement("option");
+      option.value = String(index);
+      option.textContent = index === 0 ? "1 (first)"
+        : index === state.stations.length - 1 ? `${state.stations.length} (last)` : String(index + 1);
+      if (index === currentIndex) option.selected = true;
+      positionSelect.append(option);
+    });
+    stationEditorInitialPosition = String(currentIndex);
+    positionSelect.value = stationEditorInitialPosition;
+  }
+  setStationFieldValidity("#st-name", false);
+  setStationFieldValidity("#st-url", false, "st-url-hint");
   $("#st-note").textContent = "";
   $("#st-note").className = "editor-note";
+  $("#st-delete").hidden = !station;
   $("#st-delete").classList.toggle("hidden", !station);
+  $("#station-editor").hidden = false;
   $("#station-editor").classList.remove("hidden");
   $("#pane-radio").classList.add("editing");
   if (IS_ANDROID) renderAndroidMiniPlayer();
@@ -5811,6 +6001,8 @@ function closeStationEditor() {
   cancelStationTest();
   stationEditorSaveFailed = false;
   editingStation = null;
+  stationEditorInitialPosition = null;
+  $("#station-editor").hidden = true;
   $("#station-editor").classList.add("hidden");
   $("#pane-radio").classList.remove("editing");
   if (IS_ANDROID) renderAndroidMiniPlayer();
@@ -5892,6 +6084,49 @@ let editorQuickMins = 0;
 let editorTimeRequest = 0;
 let editorPendingTime = 0;
 
+function setAlarmFieldValidity(id, invalid) {
+  const field = $(id);
+  field.setAttribute("aria-invalid", invalid ? "true" : "false");
+  const errorId = id === "#al-station" ? "al-sourcenote" : "al-time-note";
+  if (invalid) field.setAttribute("aria-describedby", errorId);
+  else field.removeAttribute("aria-describedby");
+}
+
+function setAlarmTimeError(message = "") {
+  const note = $("#al-time-note");
+  note.textContent = message;
+  note.hidden = !message;
+}
+
+function showAlarmTimeError(check) {
+  setAlarmFieldValidity("#al-hour", check.field === "#al-hour");
+  setAlarmFieldValidity("#al-minute", check.field === "#al-minute");
+  setAlarmTimeError(check.error);
+}
+
+function clearAlarmFieldValidity() {
+  for (const id of ["#al-hour", "#al-minute", "#al-station"]) setAlarmFieldValidity(id, false);
+  setAlarmTimeError("");
+}
+
+function showAlarmSourceHint() {
+  const note = $("#al-sourcenote");
+  note.className = "editor-note";
+  note.textContent =
+    editorKind === "folder"
+      ? "A random track repeats until you answer the alarm. Snoozing keeps the same track."
+      : IS_ANDROID
+        ? "If the stream cannot play, backup music takes over, followed by the phone’s alarm sound."
+        : "If the stream will not start within twelve seconds, the backup folder plays instead.";
+  // Both sources try backup music before the platform emergency sound.
+  if (!state.settings.backupFolder) {
+    note.className = "editor-note" + (IS_ANDROID ? "" : " bad");
+    note.textContent += IS_ANDROID
+      ? " Without backup music, the phone’s alarm sound is the fallback."
+      : " Choose backup music in Settings; the built-in offline tone is the final fallback.";
+  }
+}
+
 function setEditorTime(hour, minute, quickMins = 0) {
   ++editorTimeRequest;
   // Only the RING IN chips pass a span, so every other way of moving the
@@ -5900,7 +6135,37 @@ function setEditorTime(hour, minute, quickMins = 0) {
   editorPm = hour >= 12;
   $("#al-hour").value = editorUses12h() ? String(hour % 12 || 12) : pad2(hour);
   $("#al-minute").value = pad2(minute);
+  setAlarmFieldValidity("#al-hour", false);
+  setAlarmFieldValidity("#al-minute", false);
+  setAlarmTimeError("");
   syncTimeUi();
+}
+
+function validateEditorTime() {
+  const rawHour = $("#al-hour").value.trim();
+  const rawMinute = $("#al-minute").value.trim();
+  if (!/^\d{1,2}$/.test(rawHour)) {
+    return {
+      ok: false,
+      field: "#al-hour",
+      error: editorUses12h() ? "Enter an hour from 1 to 12." : "Enter an hour from 0 to 23.",
+    };
+  }
+  const typed = Number(rawHour);
+  let hour;
+  if (editorUses12h()) {
+    if (typed < 1 || typed > 12) return { ok: false, field: "#al-hour", error: "Enter an hour from 1 to 12." };
+    hour = (typed % 12) + (editorPm ? 12 : 0);
+  } else {
+    if (typed < 0 || typed > 23) return { ok: false, field: "#al-hour", error: "Enter an hour from 0 to 23." };
+    hour = typed;
+  }
+  if (!/^\d{1,2}$/.test(rawMinute)) {
+    return { ok: false, field: "#al-minute", hour, error: "Enter a minute from 00 to 59." };
+  }
+  const minute = Number(rawMinute);
+  if (minute < 0 || minute > 59) return { ok: false, field: "#al-minute", hour, error: "Enter a minute from 00 to 59." };
+  return { ok: true, hour, minute };
 }
 
 function readEditorTime() {
@@ -5916,9 +6181,10 @@ function readEditorTime() {
 /** Everything downstream of those two fields: which of AM and PM is lit,
  *  which quick-set chip matches, and the line saying when it next rings. */
 function syncTimeUi() {
-  const { hour, minute } = readEditorTime();
+  const { hour } = readEditorTime();
+  const isPm = editorUses12h() ? editorPm : hour >= 12;
   $$("#al-meridiem .chip").forEach((btn) => {
-    const lit = (btn.dataset.ampm === "pm") === (hour >= 12);
+    const lit = (btn.dataset.ampm === "pm") === isPm;
     btn.classList.toggle("on", lit);
     btn.setAttribute("aria-pressed", String(lit));
   });
@@ -5977,15 +6243,52 @@ async function setEditorTimeIn(mins) {
   setEditorTime(at.hour, at.minute, mins);
 }
 
+const alarmEditorOpen = () => alarmDraftId !== null && !$("#alarm-editor").hidden && !$("#alarm-editor").classList.contains("hidden");
+
+function setClockModeUi() {
+  const hidden = !editorUses12h();
+  $("#al-meridiem").hidden = hidden;
+  $("#al-meridiem").classList.toggle("hidden", hidden);
+}
+
 /** AM and PM mean nothing on a 24-hour clock, so the pair comes and goes
  *  with that setting, and the time is rewritten in the reading it wants. */
 function applyClockMode(hour, minute) {
-  $("#al-meridiem").classList.toggle("hidden", !editorUses12h());
+  setClockModeUi();
   setEditorTime(hour, minute);
+}
+
+function updateEditorClockMode(was) {
+  if (!alarmEditorOpen()) {
+    setClockModeUi();
+    return;
+  }
+  if (was?.ok) {
+    applyClockMode(was.hour, was.minute);
+    return;
+  }
+  setClockModeUi();
+  if (typeof was?.hour === "number") {
+    editorPm = was.hour >= 12;
+    $("#al-hour").value = editorUses12h() ? String(was.hour % 12 || 12) : pad2(was.hour);
+  }
+  const recheck = validateEditorTime();
+  if (recheck.ok) {
+    setAlarmFieldValidity("#al-hour", false);
+    setAlarmFieldValidity("#al-minute", false);
+    setAlarmTimeError("");
+  } else {
+    showAlarmTimeError(recheck);
+  }
+  syncTimeUi();
 }
 
 function updateDayHint() {
   const hint = $("#al-dayhint");
+  if (!IS_ANDROID && !validateEditorTime().ok) {
+    hint.textContent = "Enter a valid alarm time.";
+    return;
+  }
   if (editorDays.length) {
     const { hour, minute } = readEditorTime();
     hint.textContent = `${daysLabel(editorDays)} at ${fmtAlarmTime(hour, minute)}`;
@@ -5998,28 +6301,16 @@ function updateDayHint() {
 function setKind(kind) {
   ++editorFolderRequest;
   editorKind = kind;
-  $("#al-station").removeAttribute("aria-invalid");
+  setAlarmFieldValidity("#al-station", false);
   $$("#al-kind .chip").forEach((c) => {
     c.classList.toggle("on", c.dataset.kind === kind);
     c.setAttribute("aria-pressed", String(c.dataset.kind === kind));
   });
+  $("#al-station").hidden = kind !== "station";
   $("#al-station").classList.toggle("hidden", kind !== "station");
+  $("#al-folderpick").hidden = kind !== "folder";
   $("#al-folderpick").classList.toggle("hidden", kind !== "folder");
-  const note = $("#al-sourcenote");
-  note.className = "editor-note";
-  note.textContent =
-    kind === "folder"
-      ? "A random track repeats until you answer the alarm. Snoozing keeps the same track."
-      : IS_ANDROID
-        ? "If the stream cannot play, backup music takes over, followed by the phone’s alarm sound."
-        : "If the stream will not start within twelve seconds, the backup folder plays instead.";
-  // Both sources try backup music before the platform emergency sound.
-  if (!state.settings.backupFolder) {
-    note.className = "editor-note" + (IS_ANDROID ? "" : " bad");
-    note.textContent += IS_ANDROID
-      ? " Without backup music, the phone’s alarm sound is the fallback."
-      : " Choose backup music in Settings; the built-in offline tone is the final fallback.";
-  }
+  showAlarmSourceHint();
 }
 
 function fillStationSelect(selected) {
@@ -6076,6 +6367,9 @@ function syncAutoSnooze() {
   select.title = select.disabled
     ? "Choose a ring duration to use auto-snooze"
     : "When the ring duration ends, snooze instead of stopping";
+  $("#al-autosnooze-note").hidden = !select.disabled;
+  if (select.disabled) select.setAttribute("aria-describedby", "al-autosnooze-note");
+  else select.removeAttribute("aria-describedby");
   const snooze = +$("#al-snooze").value;
   const duration = +$("#al-autostop").value;
   const repeats = +select.value;
@@ -6163,8 +6457,7 @@ function openAlarmEditor(alarm, { copy = false } = {}) {
   showEditorFolder();
   fillStationSelect(src.kind === "station" ? src.stationId : (state.stations[0] || {}).id);
   setKind(src.kind);
-
-  $("#al-station").removeAttribute("aria-invalid");
+  clearAlarmFieldValidity();
   const alarmVolume = Math.round((base.volume ?? 0.8) * 100);
   $("#al-volume").min = Math.min(10, alarmVolume);
   $("#al-volume").value = alarmVolume;
@@ -6180,13 +6473,16 @@ function openAlarmEditor(alarm, { copy = false } = {}) {
   syncAutoSnooze();
 
   $("#al-editor-title").textContent = copy ? "Duplicate alarm" : alarm ? "Edit alarm" : "New alarm";
+  $("#al-copy-note").hidden = !copy;
   $("#al-copy-note").classList.toggle("hidden", !copy);
   $("#al-copy-note").textContent = "Adjust the time or repeat days, then save your copy." +
     (copy && !alarmDraftEnabled ? " This copy will be off, like the original." : "");
   $("#al-options").open = false;
+  $("#al-delete").hidden = !editingAlarm;
   $("#al-delete").classList.toggle("hidden", !editingAlarm);
   $("#al-save").textContent = alarmSaveCaption();
   $("#pane-alarms").classList.add("editing");
+  $("#alarm-editor").hidden = false;
   $("#alarm-editor").classList.remove("hidden");
   if (IS_ANDROID) renderAndroidMiniPlayer();
   $("#alarm-editor .alarm-editor-body").scrollTop = 0;
@@ -6237,6 +6533,7 @@ function closeAlarmEditor(savedId = null) {
   androidAlarmDraftStale = false;
   alarmDraftId = null;
   alarmCopySourceId = null;
+  $("#alarm-editor").hidden = true;
   $("#alarm-editor").classList.add("hidden");
   $("#pane-alarms").classList.remove("editing");
   if (IS_ANDROID) renderAndroidMiniPlayer();
@@ -6280,22 +6577,24 @@ if (IS_ANDROID) window.__aerowaveHandleAndroidBack = handleAndroidBack;
 
 function readAlarmEditor() {
   if (IS_ANDROID && androidAlarmDraftStale) {
-    return { error: "This alarm changed on Android while its editor was open. Cancel and reopen it to review the current alarm before saving or turning it on." };
+    return { error: "This alarm changed on Android while its editor was open. Cancel and reopen it to review the current alarm before saving or turning it on.", field: null };
   }
   if (editorPendingTime === editorTimeRequest && editorPendingTime !== 0) {
-    return { error: "Wait for the alarm time to finish updating." };
+    return { error: "Wait for the alarm time to finish updating.", field: null };
   }
-  const { hour, minute } = readEditorTime();
+  const parsed = IS_ANDROID ? { ok: true, ...readEditorTime() } : validateEditorTime();
+  if (!parsed.ok) return { error: parsed.error, field: parsed.field };
+  const { hour, minute } = parsed;
   let source;
   if (editorKind === "station") {
     const id = $("#al-station").value;
-    if (!id) return { error: "add a station first, or point the alarm at a folder" };
+    if (!id) return { error: "Add a station first, or point the alarm at a folder.", field: "#al-station" };
     source = { kind: "station", stationId: id };
   } else if (editorKind === "folder") {
-    if (!editorFolder) return { error: "choose a folder first" };
+    if (!editorFolder) return { error: "Choose a folder first.", field: "#al-folderbtn" };
     source = { kind: "folder", path: editorFolder };
   } else {
-    return { error: "pick a station or a folder" };
+    return { error: "Pick a station or a folder.", field: null };
   }
   return {
     alarm: {
@@ -6304,7 +6603,7 @@ function readAlarmEditor() {
       label: $("#al-label").value.trim(),
       hour,
       minute,
-      days: editorDays.toSorted((a, b) => a - b),
+      days: sortCopy(editorDays, (a, b) => a - b),
       enabled: alarmDraftEnabled,
       source,
       volume: Number($("#al-volume").value) / 100,
@@ -6314,6 +6613,26 @@ function readAlarmEditor() {
       autoSnoozes: +$("#al-autosnooze").value,
     },
   };
+}
+
+function reportAlarmEditorError(result, { focus = false } = {}) {
+  if (result.field === "#al-hour" || result.field === "#al-minute") {
+    showAlarmTimeError({ field: result.field, error: result.error });
+  } else {
+    setAlarmFieldValidity("#al-station", result.field === "#al-station");
+    const note = $("#al-sourcenote");
+    note.className = "editor-note bad";
+    note.textContent = result.error;
+  }
+  if (focus) {
+    const target = result.field ? $(result.field) : ($("#al-save") || $("#al-cancel"));
+    if (result.field) {
+      target?.focus?.();
+      target?.scrollIntoView?.({ block: "nearest" });
+    } else {
+      target?.focus?.({ preventScroll: true });
+    }
+  }
 }
 
 // --------------------------------------------------------- sleep timer ---
@@ -6356,6 +6675,7 @@ function endSleepFade() {
 function closePowerCountdown(restoreFocus = true) {
   const dialog = $("#power-countdown");
   if (!dialog.open) return;
+  $("#power-announce").textContent = "";
   dialog.close();
   if (restoreFocus && !ringing && powerFocusBefore?.isConnected) powerFocusBefore.focus();
   powerFocusBefore = null;
@@ -6393,17 +6713,22 @@ function renderSleepTimer() {
     if ($("#sleep-left").textContent !== label) $("#sleep-left").textContent = label;
     if ($("#power-title").textContent !== title) $("#power-title").textContent = title;
     if ($("#power-seconds").textContent !== left + "s") $("#power-seconds").textContent = left + "s";
-    $("#power-wake-warning").hidden = timer.action !== "sleep" ||
+    const hideWakeWarning = timer.action !== "sleep" ||
       (state.settings.wakeForAlarms !== false && powerStatus?.wakeSupported === true && powerStatus.wakeAllowed === true && !powerStatus.error);
+    $("#power-wake-warning").hidden = hideWakeWarning;
     const dialog = $("#power-countdown");
+    dialog.setAttribute("aria-describedby", hideWakeWarning ? "power-description" : "power-description power-wake-warning");
     if (!ringing && !dialog.open) {
       powerFocusBefore = document.activeElement;
       $("#power-error").textContent = "";
+      $("#power-error").hidden = true;
       $("#power-error").classList.add("hidden");
       dialog.showModal();
       $("#power-cancel").focus();
       refreshPowerStatus();
-      say(sleepActionLabel(timer.action) + " in " + left + " seconds. Cancel or press Escape to keep this PC on.");
+      const announcement = sleepActionLabel(timer.action) + " in " + left + " seconds. Cancel or press Escape to keep this PC on.";
+      $("#power-announce").textContent = announcement;
+      say(announcement);
     }
     return;
   }
@@ -6474,6 +6799,7 @@ async function setSleep(minutes) {
   } catch (error) {
     if (minutes === 0 && $("#power-countdown").open) {
       $("#power-error").textContent = "Could not cancel: " + String(error);
+      $("#power-error").hidden = false;
       $("#power-error").classList.remove("hidden");
     }
     say(String(error), "bad", true);
@@ -6753,29 +7079,33 @@ function wire() {
     if (stationEditorSaving) return;
     const name = $("#st-name").value.trim();
     const url = $("#st-url").value.trim();
-    if (!name || !url) return;
-    if (!/^https?:\/\//i.test(url)) {
+    if (!name) {
       const note = $("#st-note");
-      note.textContent = "The URL must start with http:// or https://";
+      note.textContent = "Enter a station name.";
       note.className = "editor-note bad";
-      $("#st-url").setAttribute("aria-invalid", "true");
+      setStationFieldValidity("#st-name", true);
+      setStationFieldValidity("#st-url", false, "st-url-hint");
+      $("#st-name").focus();
+      return;
+    }
+    setStationFieldValidity("#st-name", false);
+    const urlError = validateStationUrl(url);
+    if (urlError) {
+      const note = $("#st-note");
+      note.textContent = urlError;
+      note.className = "editor-note bad";
+      setStationFieldValidity("#st-url", true, "st-url-hint");
       $("#st-url").focus();
       return;
     }
-    try { new URL(url); }
-    catch {
-      const note = $("#st-note");
-      note.textContent = "Enter a valid stream URL.";
-      note.className = "editor-note bad";
-      $("#st-url").setAttribute("aria-invalid", "true");
-      $("#st-url").focus();
-      return;
-    }
-    $("#st-url").removeAttribute("aria-invalid");
+    setStationFieldValidity("#st-url", false, "st-url-hint");
     const changes = { name, url, tag: $("#st-tag").value.trim() };
     if (!editingStation) changes.favorite = false;
     else if (editingStation.url !== url) Object.assign(changes, { logo: "", hls: false, directoryStreamId: null });
-    await saveStationEditorChange({ patch: { id: stationDraftId, changes, create: !editingStation } }, "station saved");
+    const rawPos = editingStation && !IS_ANDROID && stationEditorInitialPosition !== null ? $("#st-position").value : "";
+    const nextPos = rawPos && rawPos !== stationEditorInitialPosition ? parseInt(rawPos, 10) : NaN;
+    const position = Number.isInteger(nextPos) && nextPos >= 0 ? nextPos : null;
+    await saveStationEditorChange({ patch: { id: stationDraftId, changes, create: !editingStation }, position }, "station saved");
   });
 
   $("#st-delete").addEventListener("click", async () => {
@@ -6783,17 +7113,50 @@ function wire() {
     await saveStationEditorChange({ removeId: editingStation.id }, "station deleted");
   });
 
+  $("#st-name").addEventListener("input", () => {
+    if ($("#st-name").getAttribute("aria-invalid") === "true" && $("#st-name").value.trim()) {
+      setStationFieldValidity("#st-name", false);
+      $("#st-note").textContent = "";
+      $("#st-note").className = "editor-note";
+    }
+  });
   $("#st-url").addEventListener("input", () => {
     cancelStationTest();
-    $("#st-url").removeAttribute("aria-invalid");
+    if ($("#st-url").getAttribute("aria-invalid") === "true") {
+      if (!validateStationUrl($("#st-url").value.trim())) {
+        setStationFieldValidity("#st-url", false, "st-url-hint");
+        $("#st-note").textContent = "";
+        $("#st-note").className = "editor-note";
+      }
+      return;
+    }
     $("#st-note").textContent = "";
     $("#st-note").className = "editor-note";
+  });
+  $("#st-url").addEventListener("blur", () => {
+    const url = $("#st-url").value.trim();
+    if (!url) return;
+    const urlError = validateStationUrl(url);
+    if (urlError) {
+      const note = $("#st-note");
+      note.textContent = urlError;
+      note.className = "editor-note bad";
+      setStationFieldValidity("#st-url", true, "st-url-hint");
+    }
   });
   $("#st-test").addEventListener("click", async () => {
     cancelStationTest();
     const url = $("#st-url").value.trim();
     const note = $("#st-note");
-    if (!url) return;
+    const urlError = validateStationUrl(url);
+    if (urlError) {
+      note.textContent = urlError;
+      note.className = "editor-note bad";
+      setStationFieldValidity("#st-url", true, "st-url-hint");
+      $("#st-url").focus();
+      return;
+    }
+    setStationFieldValidity("#st-url", false, "st-url-hint");
     const test = new AbortController();
     stationTest = test;
     const stale = () => test.signal.aborted || $("#st-url").value.trim() !== url;
@@ -6954,11 +7317,23 @@ function wire() {
 
   $$(".stepper").forEach((btn) =>
     btn.addEventListener("click", () => {
-      const { hour, minute } = readEditorTime();
       const dir = +btn.dataset.dir;
-      // The hour steps through all twenty-four even when only twelve are on
-      // show, so 11 AM steps to 12 PM the way a clock does. The minute wraps
-      // inside its own hour rather than carrying, as the spinner always has.
+      if (!IS_ANDROID) {
+        const check = validateEditorTime();
+        if (!check.ok) {
+          showAlarmTimeError(check);
+          $(check.field).focus();
+          $(check.field).scrollIntoView?.({ block: "nearest" });
+          return;
+        }
+        // The hour steps through all twenty-four even when only twelve are on
+        // show, so 11 AM steps to 12 PM the way a clock does. The minute wraps
+        // inside its own hour rather than carrying, as the spinner always has.
+        if (btn.dataset.step === "hour") setEditorTime((check.hour + dir + 24) % 24, check.minute);
+        else setEditorTime(check.hour, (check.minute + dir + 60) % 60);
+        return;
+      }
+      const { hour, minute } = readEditorTime();
       if (btn.dataset.step === "hour") setEditorTime((hour + dir + 24) % 24, minute);
       else setEditorTime(hour, (minute + dir + 60) % 60);
     })
@@ -6973,18 +7348,51 @@ function wire() {
     field.addEventListener("input", () => {
       ++editorTimeRequest;
       editorQuickMins = 0; // a typed time is no longer a span from now
+      if (!IS_ANDROID && ($("#al-hour").getAttribute("aria-invalid") === "true" ||
+          $("#al-minute").getAttribute("aria-invalid") === "true")) {
+        const check = validateEditorTime();
+        if (check.ok) {
+          setAlarmFieldValidity("#al-hour", false);
+          setAlarmFieldValidity("#al-minute", false);
+          setAlarmTimeError("");
+        } else if (check.field !== "#" + id) {
+          showAlarmTimeError(check);
+        }
+      }
       syncTimeUi();
     });
     field.addEventListener("blur", () => {
-      const { hour, minute } = readEditorTime();
-      setEditorTime(hour, minute);
+      if (IS_ANDROID) {
+        const { hour, minute } = readEditorTime();
+        setEditorTime(hour, minute);
+        return;
+      }
+      const check = validateEditorTime();
+      if (check.ok) {
+        setEditorTime(check.hour, check.minute);
+      } else {
+        showAlarmTimeError(check);
+      }
     });
   });
 
   $$("#al-meridiem .chip").forEach((btn) =>
     btn.addEventListener("click", () => {
+      ++editorTimeRequest;
+      editorQuickMins = 0;
+      editorPm = btn.dataset.ampm === "pm";
+      if (!IS_ANDROID) {
+        const check = validateEditorTime();
+        if (!check.ok) {
+          syncTimeUi();
+          showAlarmTimeError(check);
+          return;
+        }
+        setEditorTime((check.hour % 12) + (editorPm ? 12 : 0), check.minute);
+        return;
+      }
       const { hour, minute } = readEditorTime();
-      setEditorTime((hour % 12) + (btn.dataset.ampm === "pm" ? 12 : 0), minute);
+      setEditorTime((hour % 12) + (editorPm ? 12 : 0), minute);
     })
   );
 
@@ -6993,7 +7401,12 @@ function wire() {
   );
 
   $$("#al-kind .chip").forEach((chip) => chip.addEventListener("click", () => setKind(chip.dataset.kind)));
-  $("#al-station").addEventListener("change", () => $("#al-station").removeAttribute("aria-invalid"));
+  $("#al-station").addEventListener("change", () => {
+    if ($("#al-station").getAttribute("aria-invalid") === "true" && $("#al-station").value) {
+      setAlarmFieldValidity("#al-station", false);
+      showAlarmSourceHint();
+    }
+  });
 
   $("#al-folderbtn").addEventListener("click", async () => {
     const request = ++editorFolderRequest;
@@ -7026,18 +7439,10 @@ function wire() {
     if (alarmEditorSaving) return;
     const result = readAlarmEditor();
     if (result.error) {
-      const note = $("#al-sourcenote");
-      note.className = "editor-note bad";
-      note.textContent = result.error;
-      if (editorKind === "station") {
-        $("#al-station").setAttribute("aria-invalid", "true");
-        $("#al-station").focus();
-      } else {
-        $("#al-folderbtn").focus();
-      }
+      reportAlarmEditorError(result, { focus: true });
       return;
     }
-    $("#al-station").removeAttribute("aria-invalid");
+    clearAlarmFieldValidity();
     const idx = state.alarms.findIndex((a) => a.id === result.alarm.id);
     if (editingAlarm && idx < 0) {
       say("This alarm was removed. Cancel this edit and create a new alarm.", "bad", true);
@@ -7105,11 +7510,10 @@ function wire() {
   $("#al-test").addEventListener("click", async () => {
     const result = readAlarmEditor();
     if (result.error) {
-      const note = $("#al-sourcenote");
-      note.className = "editor-note bad";
-      note.textContent = result.error;
+      reportAlarmEditorError(result, { focus: true });
       return;
     }
+    clearAlarmFieldValidity();
     // Deliberately not saved. TEST used to commit the edit so the backend
     // could look the alarm up by id, which armed the edited time the moment
     // the button was pressed and left CANCEL with nothing to undo. The alarm
@@ -7144,8 +7548,9 @@ function wire() {
         return;
       }
       // The hour field holds 12- or 24-hour digits according to this very
-      // setting, so take the time in the old reading before switching.
-      const was = row.dataset.setting === "clock24h" && !IS_ANDROID ? readEditorTime() : null;
+      // setting, so validate the draft in the old reading before switching.
+      const clockChange = row.dataset.setting === "clock24h" && !IS_ANDROID;
+      const was = clockChange && alarmEditorOpen() ? validateEditorTime() : null;
       state.settings[row.dataset.setting] = next;
       if (row.dataset.setting === "showMetadata") refreshMetadataPreference();
       if (row.dataset.setting === "clock24h") {
@@ -7153,7 +7558,7 @@ function wire() {
         if (!IS_ANDROID) {
           renderAlarms();
           refreshNextAlarm();
-          applyClockMode(was.hour, was.minute);
+          updateEditorClockMode(was);
         }
       }
       saveSettings(row.dataset.setting === "startWithWindows" ? next : null, row.dataset.setting);
@@ -7167,17 +7572,21 @@ function wire() {
     if (activeWindowActions.size) return;
     if ($("#backup-preview").open) return;
     if (!ringing && $("#power-countdown").open) return;
-    const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
+    const active = document.activeElement;
+    const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(active.tagName);
     // Space belongs to whichever control has focus. The exception is a ringing
-    // alarm: a field left focused overnight must not swallow the dismiss.
-    const onControl = document.activeElement.closest("button, summary, .row");
-    if (e.code === "Space" && (ringing || (!typing && !onControl))) {
+    // alarm when focus landed on a non-ringing control overnight.
+    const onControl = active.closest("button, summary, .row");
+    const onRingButton = !!ringing && (active === $("#ring-dismiss") || active === $("#ring-snooze") ||
+      (active?.tagName === "BUTTON" && !!active.closest?.(".ringactions")));
+    if (e.code === "Space" && ((ringing && !onRingButton) || (!ringing && !typing && !onControl))) {
       e.preventDefault();
       if (ringing) dismissRing();
       else if (IS_ANDROID) toggleAndroidPlayback();
       else togglePlay();
     }
     if (e.key === "Escape") {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if (ringing) return; // an alarm should take a deliberate button press
       if (IS_ANDROID && currentPane() === "player" && androidPlayerReturnPane) {
         e.preventDefault();
@@ -7189,8 +7598,14 @@ function wire() {
         closeAlarmNameDialog();
         return;
       }
-      closeAlarmEditor();
-      closeStationEditor();
+      const activePane = $(".pane.on");
+      if ((!activePane || activePane.id === "pane-alarms") && !$("#alarm-editor").classList.contains("hidden")) {
+        e.preventDefault();
+        closeAlarmEditor();
+      } else if ((!activePane || activePane.id === "pane-radio") && !$("#station-editor").classList.contains("hidden")) {
+        e.preventDefault();
+        closeStationEditor();
+      }
     }
   });
 

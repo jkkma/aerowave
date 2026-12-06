@@ -9,6 +9,8 @@
 @layer base {
   :root {
     color-scheme: dark;
+    accent-color: var(--aqua);
+    interpolate-size: allow-keywords;
 
     --abyss:    #03121c;
     --deep:     #072a3d;
@@ -58,8 +60,16 @@
 
   body {
     display: grid;
-    grid-template-rows: 42px 1fr 28px;
+    grid-template-rows: minmax(42px, auto) minmax(0, 1fr) minmax(28px, auto);
     font-size: .9375rem;
+    line-height: 1.45;
+  }
+
+  h1, h2, h3 { text-wrap: balance; }
+
+  ::selection {
+    background: rgba(111, 227, 245, .32);
+    color: var(--foam);
   }
 }
 
@@ -286,8 +296,6 @@
     place-items: center;
     width: 100%;
     min-height: 230px;
-    content-visibility: auto;
-    contain-intrinsic-size: auto 230px;
   }
 
   .orb {
@@ -413,6 +421,7 @@
     display: -webkit-box;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 2;
+    line-clamp: 2;
     overflow: hidden;
     overflow-wrap: anywhere;
   }
@@ -435,7 +444,7 @@
     /* The ::after gloss below is a stadium, and the button it sits in may be a
        circle. Without this its corners stand outside the button - on the big
        round one they read as a paler shape behind it. */
-    overflow: hidden;
+    overflow: clip;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -465,8 +474,8 @@
     background: linear-gradient(180deg, rgba(255, 255, 255, .35), rgba(255, 255, 255, .02));
     pointer-events: none;
   }
-  .gel:hover  { filter: brightness(1.14) saturate(1.05); }
-  .gel:active { transform: translateY(1px); box-shadow: 0 1px 0 rgba(0, 0, 0, .3), inset 0 2px 6px rgba(0, 20, 30, .5); }
+  .gel:hover:not(:disabled)  { filter: brightness(1.14) saturate(1.05); }
+  .gel:active:not(:disabled) { transform: translateY(1px); box-shadow: 0 1px 0 rgba(0, 0, 0, .3), inset 0 2px 6px rgba(0, 20, 30, .5); }
   .gel:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; }
   .row:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
   button:focus-visible, .slider:focus-visible, .sw:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; }
@@ -499,13 +508,13 @@
   .volwrap { display: flex; align-items: center; gap: 8px; margin-left: 6px; }
   .volic { width: 17px; height: 17px; fill: rgba(214, 246, 255, .85); stroke: rgba(214, 246, 255, .85); stroke-width: 1.6; fill-rule: evenodd; }
   .volic path:last-child { fill: none; }
-  .volval { font-family: var(--mono); font-size: .65625rem; color: #b9d7e4; width: 22px; }
+  .volval { font-family: var(--mono); font-size: .65625rem; color: #b9d7e4; min-inline-size: 3ch; text-align: end; }
 
   .slider {
     -webkit-appearance: none;
     appearance: none;
     width: 128px;
-    height: 20px;
+    height: 24px;
     background: transparent;
     cursor: pointer;
   }
@@ -561,6 +570,7 @@
 
   .chips { display: flex; gap: 5px; }
   .chip {
+    min-height: 24px;
     padding: 4px 10px;
     border-radius: 6px;
     border: 1px solid rgba(160, 216, 236, .18);
@@ -573,7 +583,7 @@
     cursor: pointer;
     user-select: none;
   }
-  .chip:hover { border-color: rgba(190, 240, 255, .55); }
+  .chip:hover:not(:disabled) { border-color: rgba(190, 240, 255, .55); }
   .chip:disabled { opacity: .5; cursor: not-allowed; }
   .chip.on {
     background: linear-gradient(180deg, #c8f2f7, #83d2dd);
@@ -615,9 +625,8 @@
     position: absolute;
     inset-inline: 24%;
     bottom: 3px;
-    height: 2px;
     border-radius: 999px;
-    background: rgba(5, 32, 43, .65);
+    border-block-end: 2px solid rgba(5, 32, 43, .65);
   }
 
   .pane {
@@ -671,7 +680,7 @@
     white-space: nowrap;
     cursor: pointer;
   }
-  .browse-filter-chip:hover { background: rgba(138, 228, 245, .27); }
+  .browse-filter-chip:hover:not(:disabled) { background: rgba(138, 228, 245, .27); }
   .browse-filter-chip:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
   .browse-toolbar { display: flex; align-items: center; gap: 8px; min-height: 28px; min-width: 0; }
   #browse-count { flex: 1; min-width: 0; color: #c2e2f2; font-size: .6875rem; }
@@ -684,14 +693,14 @@
     gap: 8px;
     min-width: 0;
     content-visibility: auto;
-    contain-intrinsic-size: auto 56px;
+    contain-intrinsic-block-size: auto 3.5rem;
   }
   #browse-list .browse-station-mark {
     grid-area: mark;
     display: grid;
     place-items: center;
     position: relative;
-    overflow: hidden;
+    overflow: clip;
     width: 34px;
     height: 34px;
     border: 1px solid rgba(182, 239, 249, .34);
@@ -769,22 +778,6 @@
     scrollbar-width: thin;
     scrollbar-color: var(--sb-thumb) var(--sb-track);
   }
-  @supports not (scrollbar-color: auto) {
-    .pane::-webkit-scrollbar,
-    .list::-webkit-scrollbar,
-    .station-editor-body::-webkit-scrollbar,
-    .alarm-editor-body::-webkit-scrollbar,
-    .settings-body::-webkit-scrollbar { width: 10px; }
-    .pane::-webkit-scrollbar-thumb,
-    .list::-webkit-scrollbar-thumb,
-    .station-editor-body::-webkit-scrollbar-thumb,
-    .alarm-editor-body::-webkit-scrollbar-thumb,
-    .settings-body::-webkit-scrollbar-thumb {
-      border: 3px solid transparent;
-      border-radius: 999px;
-      background: linear-gradient(180deg, #9beeff, #2b9dc0) padding-box;
-    }
-  }
 
   .row {
     display: flex;
@@ -855,7 +848,7 @@
     cursor: pointer;
     user-select: none;
   }
-  .row .icon:hover { color: #fff; border-color: rgba(200, 244, 255, .3); background: rgba(190, 246, 255, .16); }
+  .row .icon:hover:not(:disabled) { color: #fff; border-color: rgba(200, 244, 255, .3); background: rgba(190, 246, 255, .16); }
   .row .icon.star.on { color: var(--amber); text-shadow: 0 0 6px rgba(255, 176, 46, .25); }
 
   .empty { padding: 26px 14px; text-align: center; color: #c2e2f2; font-size: .8125rem; }
@@ -899,21 +892,21 @@
     cursor: pointer;
     user-select: none;
   }
-  .station-view:hover { background: rgba(210, 246, 255, .09); }
+  .station-view:hover:not(:disabled) { background: rgba(210, 246, 255, .09); }
   .station-view.on { color: var(--foam); border-color: rgba(178, 239, 248, .28); background: linear-gradient(180deg, rgba(119, 218, 235, .24), rgba(62, 156, 180, .2)); box-shadow: inset 0 1px 0 rgba(224, 251, 255, .1); }
   .station-view span:not([aria-hidden]) { font-size: .625rem; padding: 1px 5px; border-radius: 5px; background: rgba(183, 235, 247, .1); }
   #station-favorites > [aria-hidden] { color: var(--amber-hi); }
   #station-sort { width: auto; max-width: 136px; font-size: .6875rem; min-height: 34px; }
   .station-results { display: flex; align-items: center; flex-wrap: wrap; column-gap: 12px; row-gap: 4px; min-height: 22px; font-size: .6875rem; color: #c2e2f2; }
   #btn-discover-stations { margin-left: auto; }
-  .station-link { padding: 3px 0; border: 0; background: none; color: var(--aqua-hi); font: 600 .6875rem var(--hud); cursor: pointer; }
+  .station-link { display: inline-flex; align-items: center; min-height: 24px; padding: 3px 0; border: 0; background: none; color: var(--aqua-hi); font: 600 .6875rem var(--hud); cursor: pointer; }
   .station-link:hover { text-decoration: underline; text-underline-offset: 3px; }
   .station-view:focus-visible, .station-link:focus-visible, .station-play:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
   #station-list { padding: 5px; }
   #station-list .station-row { gap: 5px; padding: 4px 7px 4px 4px; }
   #station-list:not(.reordering) .station-row {
     content-visibility: auto;
-    contain-intrinsic-size: auto 56px;
+    contain-intrinsic-block-size: auto 3.5rem;
   }
   #station-list .station-row.reorderable { cursor: grab; -webkit-user-select: none; user-select: none; }
   .station-row.reorderable .station-play { cursor: grab; }
@@ -944,7 +937,7 @@
   #station-list:has(.station-empty) { display: grid; place-items: center; }
   .station-empty { max-width: 330px; }
   .station-empty b { display: block; color: var(--foam); font-size: 1.0625rem; font-weight: 600; }
-  .station-empty p { margin: 8px 0 12px; line-height: 1.5; }
+  .station-empty p { margin: 8px 0 12px; line-height: 1.5; text-wrap: pretty; }
   .station-music.folderbox { display: flex; align-items: center; gap: 12px; padding: 12px 2px 0; border-top: 1px solid rgba(170, 224, 244, .17); }
   .station-music-info { min-width: 0; flex: 1; }
   .station-music .folderpath { margin-top: 4px; padding: 0; background: none; box-shadow: none; font: .6875rem var(--body); }
@@ -966,7 +959,7 @@
     scrollbar-color: var(--sb-thumb) var(--sb-track);
   }
   .station-editor-body .lbl { gap: 6px; }
-  #st-url-hint { margin-top: -8px; font-size: .6875rem; }
+  #st-url-hint { margin: 0; font-size: .6875rem; }
   .station-editor-footer { display: grid; gap: 10px; padding: 12px; border-top: 1px solid rgba(180, 233, 245, .17); }
   #st-note { max-height: 6em; overflow-y: auto; }
   #st-note:empty { display: none; }
@@ -1029,7 +1022,7 @@
   .alarm-empty-clock::before { height: 20px; transform: rotate(38deg); }
   .alarm-empty-clock::after { height: 16px; transform: rotate(-68deg); }
   .alarm-empty h3 { margin: 0; font-size: 1.1875rem; font-weight: 600; color: var(--foam); }
-  .alarm-empty p { margin: 0 0 7px; font-size: .8125rem; line-height: 1.5; }
+  .alarm-empty p { margin: 0 0 7px; font-size: .8125rem; line-height: 1.5; text-wrap: pretty; }
 
   .alarms { display: grid; align-content: start; gap: 8px; padding: 5px; }
   .alarm-card {
@@ -1151,7 +1144,6 @@
   .settings-category[open] > summary::before { transform: rotate(90deg); }
   .settings-category > summary:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; border-radius: 4px; }
   .settings-category-title { margin: 0; color: var(--aqua-hi); font-size: .75rem; font-weight: 650; }
-  .settings-category:not([open]) > .settings-category-body { display: none; }
   .settings-category-body { display: grid; gap: 8px; padding-top: 8px; }
   .settings { list-style: none; margin: 0; padding: 0; }
   .settings .row { padding: 0; gap: 12px; cursor: default; border: 0; border-radius: 0; }
@@ -1188,7 +1180,7 @@
   .sw:disabled { opacity: .5; cursor: not-allowed; }
 
   .about { min-width: 0; overflow-wrap: anywhere; padding: 12px 6px 2px; font-size: .78125rem; line-height: 1.5; color: rgba(206, 236, 248, .78); }
-  .about p { margin: 8px 0; }
+  .about p { margin: 8px 0; text-wrap: pretty; }
   .wherefrom {
     font-family: var(--mono);
     font-size: .65625rem;
@@ -1258,7 +1250,10 @@
   .field:disabled { opacity: .45; cursor: not-allowed; }
   .field:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; border-color: var(--aqua); box-shadow: 0 0 0 2px rgba(110, 226, 250, .28); }
   .field:focus:not(:focus-visible) { border-color: var(--aqua); box-shadow: 0 0 0 2px rgba(110, 226, 250, .28); }
-  .field[aria-invalid="true"] { border-color: var(--alert); box-shadow: 0 0 0 2px rgba(255, 106, 77, .3); }
+  .field[aria-invalid="true"],
+  .timefield[aria-invalid="true"] { border-color: var(--alert); box-shadow: 0 0 0 2px rgba(255, 106, 77, .3); }
+  .field:user-invalid,
+  .timefield:user-invalid { border-color: var(--alert); box-shadow: 0 0 0 2px rgba(255, 106, 77, .3); }
   .field::placeholder { color: #a9cad8; }
   select.field {
     appearance: none;
@@ -1276,7 +1271,7 @@
 
   .editor-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
   .flex { flex: 1; }
-  .editor-note { margin: 0; overflow-wrap: anywhere; font-family: var(--body); font-size: .75rem; letter-spacing: normal; color: #c2e2f2; min-height: 1em; }
+  .editor-note { margin: 0; overflow-wrap: anywhere; text-wrap: pretty; font-family: var(--body); font-size: .75rem; letter-spacing: normal; color: #c2e2f2; min-height: 1em; }
   .editor-note.bad { color: var(--alert-text); }
   .editor-note.good { color: var(--alien); }
 
@@ -1293,10 +1288,11 @@
     cursor: pointer;
     user-select: none;
   }
-  .stepper:hover { background: linear-gradient(180deg, rgba(190, 246, 255, .5), rgba(60, 170, 200, .3)); color: #fff; }
+  .stepper:hover:not(:disabled) { background: linear-gradient(180deg, rgba(190, 246, 255, .5), rgba(60, 170, 200, .3)); color: #fff; }
   .timefield {
-    width: 62px;
-    padding: 2px 0;
+    min-width: 62px;
+    width: 3.4ch;
+    padding: 2px 4px;
     text-align: center;
     border: 1px solid rgba(150, 214, 236, .35);
     border-radius: 8px;
@@ -1319,7 +1315,7 @@
      control parked beside them. Centring on the row rather than padding down to
      a baseline keeps it right whatever the steppers measure. */
   .meridiem { display: grid; gap: 2px; align-self: center; }
-  .meridiem .chip { width: 44px; padding: 4px 0; text-align: center; }
+  .meridiem .chip { min-width: 44px; padding: 4px 6px; text-align: center; }
 
   /* The clock is the tallest thing in the row, so the label centres on it too
      rather than sinking to the bottom of the steppers. */
@@ -1330,7 +1326,8 @@
 
   .days { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
   .days button {
-    width: 30px; height: 28px;
+    min-width: 30px; min-height: 28px;
+    padding: 2px 4px;
     border-radius: 7px;
     border: 1px solid rgba(160, 216, 236, .18);
     background: linear-gradient(180deg, rgba(220, 246, 255, .09), rgba(6, 36, 50, .2));
@@ -1405,7 +1402,7 @@
   #al-repeat-presets { flex-wrap: wrap; }
   #al-repeat-presets .chip { flex: 1 1 auto; }
   #al-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 5px; }
-  #al-days button { width: auto; min-width: 0; height: 33px; }
+  #al-days button { width: auto; min-width: 0; min-height: 33px; padding: 4px 2px; }
   #alarm-editor .sourcerow { gap: 9px; }
   #alarm-editor .sourcerow .editor-note { line-height: 1.45; }
   body:not(.android) #alarm-editor .sourcerow { grid-template-columns: auto minmax(0, 1fr); align-items: center; }
@@ -1427,6 +1424,9 @@
   dialog::backdrop {
     overscroll-behavior: contain;
   }
+  dialog::backdrop {
+    overflow: hidden;
+  }
 
   html:has(dialog:modal),
   html:has(dialog:modal) body {
@@ -1437,12 +1437,12 @@
   #backup-status:empty, #backup-error:empty { display: none; }
   .backup-dialog { width: min(460px, 90vw); max-height: 88vh; overflow-y: auto; padding: 24px; color: var(--foam); border: 1px solid rgba(170, 226, 244, .6); background-color: #073047; }
   .backup-dialog::backdrop { background: rgba(1, 8, 13, .82); backdrop-filter: blur(9px); }
-  .backup-dialog h2 { margin: 0 0 14px; font-size: 1.4375rem; }
+  .backup-dialog h1 { margin: 0 0 14px; font-size: 1.4375rem; }
   .backup-dialog p { margin: 12px 0; font-size: .8125rem; line-height: 1.5; }
   .backup-dialog .editor-actions { justify-content: flex-end; flex-wrap: wrap; margin-top: 20px; }
   .power-dialog { width: min(440px, 88vw); padding: 30px; text-align: center; color: var(--foam); border: 1px solid rgba(170, 226, 244, .6); background-color: #073047; }
   .power-dialog::backdrop { background: rgba(1, 8, 13, .82); backdrop-filter: blur(9px); }
-  .power-dialog h2 { margin: 12px 0 4px; font-size: 1.5rem; color: var(--amber-hi); }
+  .power-dialog h1 { margin: 12px 0 4px; font-size: 1.5rem; color: var(--amber-hi); }
   .power-dialog p { font-size: .8125rem; line-height: 1.5; }
   .power-dialog .editor-note { margin-top: 12px; font-size: .6875rem; }
   .power-seconds { font-family: var(--hud); font-size: 4rem; font-variant-numeric: tabular-nums; color: var(--amber); }
@@ -1474,7 +1474,7 @@
     width: min(560px, 82vw);
     padding: 30px 34px 26px;
     text-align: center;
-    overflow: hidden;
+    overflow: clip;
   }
 
   .ringpulse {
@@ -1496,7 +1496,7 @@
     color: var(--foam);
     text-shadow: 0 0 40px rgba(255, 200, 120, .6), 0 3px 0 rgba(0, 0, 0, .5);
   }
-  .ringlabel { position: relative; font-size: 1.1875rem; color: var(--amber-hi); margin-bottom: 4px; }
+  .ringlabel { position: relative; margin: 0 0 4px; font-size: 1.1875rem; font-weight: 600; color: var(--amber-hi); }
   .ringsource {
     position: relative;
     font-family: var(--body);
@@ -1533,11 +1533,9 @@
   .browse-filters-toggle { display: none; }
   .tab-icon { display: none; }
 
-  /* On desktop, Test still sits beside the editor actions. In the phone editor
-     it belongs at the end of the scrollable form, clear of the keyboard footer. */
-  #station-editor, #alarm-editor { position: relative; }
-  .editor-test-row { position: absolute; bottom: 11px; left: 13px; z-index: 1; display: flex; align-items: center; gap: 8px; }
-  #station-editor .editor-test-row { bottom: 12px; left: 12px; }
+  /* Test and Delete share the wrapping footer row on desktop without overlapping
+     Cancel/Save; Android moves them into the scrollable editor body. */
+  .editor-test-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
   .alarm-name-dialog:not([open]) { display: none; }
 
@@ -1587,19 +1585,41 @@
     outline-offset: -1px;
   }
 
+  body:not(.android) .list,
+  body:not(.android) .settings-body {
+    scrollbar-gutter: stable;
+  }
+
   body:not(.android) #pane-player { display: none !important; }
 
   @media (prefers-reduced-motion: no-preference) {
     .bloom { animation: breathe 17s ease-in-out infinite; }
     .shafts { animation: drift 34s linear infinite; }
     .orb { transition: box-shadow .5s ease; }
-    body.playing .orb { animation: orbpulse 3.6s ease-in-out infinite; }
+    body.playing .orb:not(.gl) { animation: orbpulse 3.6s ease-in-out infinite; }
     .orb.gl.kick,
     body.playing .orb.gl.kick { animation: orbhop .5s ease-out; }
     .lamp.busy { animation: blink 1s steps(2) infinite; }
     .gel { transition: filter .15s, transform .07s; }
     .sw::after { transition: transform .16s ease; }
-    #al-options summary::before { transition: transform .15s ease; }
+    #al-options summary::before,
+    .settings-category > summary::before,
+    .android #config-details > summary::before { transition: transform .15s ease; }
+    @supports selector(::details-content) {
+      .settings-category::details-content,
+      #al-options::details-content,
+      .settings-details::details-content {
+        block-size: 0;
+        overflow: clip;
+        transition: block-size .2s ease, content-visibility .2s;
+        transition-behavior: allow-discrete;
+      }
+      .settings-category[open]::details-content,
+      #al-options[open]::details-content,
+      .settings-details[open]::details-content {
+        block-size: auto;
+      }
+    }
     .ringpulse { animation: pulse 1.9s ease-in-out infinite; }
 
     .ringing,
@@ -1614,8 +1634,9 @@
       transition:
         opacity .25s ease,
         transform .3s cubic-bezier(.2, 1.3, .4, 1),
-        overlay .25s allow-discrete,
-        display .25s allow-discrete;
+        overlay .25s,
+        display .25s;
+      transition-behavior: allow-discrete;
     }
     .ringing:not([open]),
     .ringing:not([open]) .ringcard,
@@ -1657,6 +1678,42 @@
     }
   }
 
+  @media (prefers-reduced-motion: reduce) {
+    .ringing,
+    .ringing::backdrop,
+    .backup-dialog,
+    .backup-dialog::backdrop,
+    .power-dialog,
+    .power-dialog::backdrop,
+    .alarm-name-dialog,
+    .alarm-name-dialog::backdrop {
+      transition: opacity .1s ease, overlay .1s, display .1s;
+      transition-behavior: allow-discrete;
+    }
+    .ringing:not([open]),
+    .ringing:not([open])::backdrop,
+    .backup-dialog:not([open]),
+    .backup-dialog:not([open])::backdrop,
+    .power-dialog:not([open]),
+    .power-dialog:not([open])::backdrop,
+    .alarm-name-dialog:not([open]),
+    .alarm-name-dialog:not([open])::backdrop {
+      opacity: 0;
+    }
+    @starting-style {
+      .ringing[open],
+      .ringing[open]::backdrop,
+      .backup-dialog[open],
+      .backup-dialog[open]::backdrop,
+      .power-dialog[open],
+      .power-dialog[open]::backdrop,
+      .alarm-name-dialog[open],
+      .alarm-name-dialog[open]::backdrop {
+        opacity: 0;
+      }
+    }
+  }
+
   @media (max-height: 850px) and (min-width: 905px) {
     body:not(.android) #alarm-editor .editor-title { padding: 9px 13px; }
     body:not(.android) .alarm-editor-body { gap: 8px; padding: 8px; }
@@ -1668,7 +1725,7 @@
   }
 
   @media (max-width: 1000px) {
-    .orbwrap { min-height: 176px; contain-intrinsic-size: auto 176px; }
+    .orbwrap { min-height: 176px; }
     .orb { width: 150px; height: 150px; }
   }
 
@@ -1690,22 +1747,21 @@
     height: 100dvh;
     min-height: 0;
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 42px minmax(0, 1fr) 24px;
+    grid-template-rows: minmax(42px, auto) minmax(0, 1fr) minmax(24px, auto);
     overscroll-behavior: none;
   }
 
   .android .android-unavailable,
   .android .desktop-only,
   .android .winbtns { display: none !important; }
-  .android .android-only { display: block; }
 
   .android .titlebar { min-height: 42px; padding: 0 12px; gap: 7px; }
   .android .titlebar [data-tauri-drag-region] { -webkit-app-region: no-drag; }
-  .android .brand { flex: 1 1 auto; gap: 7px; min-width: 0; overflow: hidden; }
+  .android .brand { flex: 1 1 auto; gap: 7px; min-width: 0; overflow: clip; }
   .android .brand .sub, .android .tb-date { display: none; }
   .android .wordmark { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .android .titleclock { flex: none; gap: 5px; font-size: .75rem; }
-  .android .statusbar { min-height: 24px; padding: 0 12px; overflow: hidden; }
+  .android .statusbar { min-height: 24px; padding: 0 12px; overflow: clip; }
   .android .statusbar .hud-mini { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .android main {
@@ -1722,17 +1778,17 @@
      timer rail. The explanatory line can wrap instead of hiding its last words. */
   .android .stage {
     grid-template-columns: 60px minmax(0, 1fr);
-    grid-template-rows: 60px 48px auto;
+    grid-template-rows: minmax(60px, auto) minmax(48px, auto) auto;
     gap: 7px 8px;
     place-items: stretch;
     padding: 9px 10px;
     overflow: visible;
   }
-  .android .orbwrap { grid-column: 1; grid-row: 1; min-height: 60px; contain-intrinsic-size: auto 60px; }
+  .android .orbwrap { grid-column: 1; grid-row: 1; min-height: 60px; }
   .android .orb { width: 60px; height: 60px; }
   .android .nowplaying { grid-column: 2; grid-row: 1; min-width: 0; align-self: center; text-align: left; }
   .android .station { margin: 2px 0; font-size: clamp(1rem, .5rem + 2.5vw, 1.25rem); max-height: 2.4em; overflow: hidden; }
-  .android .track { font-size: .75rem; max-height: 1.4em; -webkit-line-clamp: 1; }
+  .android .track { font-size: .75rem; max-height: 1.4em; -webkit-line-clamp: 1; line-clamp: 1; }
   .android .meta:empty { display: none; }
   .android .transport {
     grid-column: 1 / -1;
@@ -1747,7 +1803,7 @@
   .android #btn-prev, .android #btn-next { width: 48px; height: 48px; }
   .android .volwrap { min-width: 0; width: 100%; gap: 4px; margin: 0; }
   .android .volic { flex: none; width: 15px; }
-  .android .volval { flex: none; width: 22px; }
+  .android .volval { flex: none; min-inline-size: 3ch; }
   .android .slider { flex: 1; min-width: 0; width: 100%; height: 48px; }
   .android #volume::-webkit-slider-runnable-track { height: 18px; }
   .android #volume::-webkit-slider-thumb {
@@ -1772,11 +1828,32 @@
     max-width: 100%;
     flex-wrap: nowrap;
     overflow-x: auto;
+    scroll-snap-type: inline proximity;
     overscroll-behavior-x: contain;
     scrollbar-width: thin;
     scrollbar-color: var(--sb-thumb) var(--sb-track);
   }
-  .android #sleep-chips .chip { flex: none; min-width: 48px; min-height: 48px; }
+  .android #sleep-chips .chip { flex: none; min-width: 48px; min-height: 48px; scroll-snap-align: start; }
+  @supports (animation-timeline: scroll()) {
+    @keyframes sleep-chips-mask {
+      0% {
+        -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 20px), transparent 100%);
+        mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 20px), transparent 100%);
+      }
+      10%, 90% {
+        -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 16px, #000 calc(100% - 20px), transparent 100%);
+        mask-image: linear-gradient(90deg, transparent 0%, #000 16px, #000 calc(100% - 20px), transparent 100%);
+      }
+      100% {
+        -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 16px, #000 100%);
+        mask-image: linear-gradient(90deg, transparent 0%, #000 16px, #000 100%);
+      }
+    }
+    .android #sleep-chips {
+      animation: sleep-chips-mask linear both;
+      animation-timeline: scroll(self inline);
+    }
+  }
   .android .sleep-action-row:has(#sleep-left:empty) { display: none; }
   .android .sleep-hint { font-size: .6875rem; line-height: 1.35; white-space: normal; overflow: visible; }
   .android #sleep-left { white-space: normal; }
@@ -1822,6 +1899,7 @@
     line-height: 1.15;
     text-align: center;
     white-space: normal;
+    overflow-wrap: anywhere;
   }
   .android .tab-icon { display: block; width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
   .android .tab:focus-visible { outline: 2px solid var(--amber); outline-offset: -2px; }
@@ -1868,17 +1946,17 @@
     backdrop-filter: none;
     overflow: visible;
   }
-  .android #pane-player .orbwrap { grid-column: 1; grid-row: 1; min-height: 0; contain-intrinsic-size: auto 150px; }
+  .android #pane-player .orbwrap { grid-column: 1; grid-row: 1; min-height: 0; }
   .android #pane-player .orb { width: clamp(120px, min(46vw, 29dvh), 220px); height: clamp(120px, min(46vw, 29dvh), 220px); }
   .android #pane-player .nowplaying { grid-column: 1; grid-row: 2; width: 100%; text-align: center; }
   .android #pane-player .station { font-size: clamp(1.1875rem, .6rem + 2.8vw, 1.5rem); max-height: none; }
-  .android #pane-player .track { font-size: .8125rem; max-height: none; -webkit-line-clamp: 2; }
+  .android #pane-player .track { font-size: .8125rem; max-height: none; -webkit-line-clamp: 2; line-clamp: 2; }
   .android #pane-player .meta { max-height: 2.4em; overflow: hidden; }
   .android #pane-player .transport {
     grid-column: 1;
     grid-row: 3;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    grid-template-rows: 60px 48px;
+    grid-template-rows: minmax(60px, auto) minmax(48px, auto);
     gap: 8px 10px;
     max-width: 360px;
     justify-items: center;
@@ -1915,7 +1993,7 @@
   .android #pane-player .station-music-info { min-width: 0; }
   .android #pane-player .station-music .folderpath { white-space: normal; overflow-wrap: anywhere; }
   .android #pane-player .station-music .editor-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; gap: 8px; }
-  .android #pane-player .station-music .gel { min-width: 0; min-height: 48px; }
+  .android #pane-player .station-music .gel { min-width: 0; min-height: 48px; white-space: normal; }
   .android #android-quick-access {
     margin: 12px 2px 16px;
     padding: 10px;
@@ -1946,7 +2024,7 @@
     display: grid;
     place-items: center;
     position: relative;
-    overflow: hidden;
+    overflow: clip;
     flex: none;
     width: 44px;
     height: 44px;
@@ -1994,7 +2072,7 @@
     flex: none;
     width: 46px;
     height: 46px;
-    overflow: hidden;
+    overflow: clip;
     border-radius: 8px;
     background: radial-gradient(circle at 30% 20%, #b4f5ed, #46adbc 55%, #12556f);
     color: #093c53;
@@ -2147,8 +2225,8 @@
     font-size: 1.125rem;
     line-height: 1.2;
   }
-  .android #station-editor-title:focus,
-  .android #al-editor-title:focus { outline: none; }
+  .android #station-editor-title:focus:not(:focus-visible),
+  .android #al-editor-title:focus:not(:focus-visible) { outline: none; }
   .android .station-editor-body,
   .android .alarm-editor-body {
     display: grid;
@@ -2164,7 +2242,7 @@
     -webkit-overflow-scrolling: touch;
   }
   .android .alarm-editor-section { padding: 12px; }
-  .android .editor-test-row { position: static; z-index: auto; margin-top: 4px; }
+  .android .editor-test-row { margin-top: 4px; }
   .android .editor-test-row .gel { min-width: 128px; }
   .android .station-editor-footer { gap: 4px; padding: 8px 12px; }
   .android #st-note { max-height: 2.8em; overflow-y: auto; }
@@ -2247,7 +2325,7 @@
     overflow: hidden;
   }
   .android .alarm-name-dialog::backdrop { background: rgba(1, 10, 18, .78); backdrop-filter: blur(5px); }
-  .android .alarm-name-dialog h2 { margin: 0; font-size: 1.25rem; line-height: 1.25; }
+  .android .alarm-name-dialog h1 { margin: 0; font-size: 1.25rem; line-height: 1.25; }
   .android .alarm-name-dialog-body { min-height: 0; overflow-y: auto; }
   .android .alarm-name-dialog .lbl { gap: 7px; font-size: .8125rem; }
   .android .alarm-name-dialog-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
@@ -2271,16 +2349,16 @@
       gap: 8px 12px;
       padding: 8px 12px;
     }
-    .android #pane-player .orbwrap { grid-column: 1; grid-row: 1; min-height: 0; contain-intrinsic-size: auto 100px; }
+    .android #pane-player .orbwrap { grid-column: 1; grid-row: 1; min-height: 0; }
     .android #pane-player .orb { width: clamp(100px, 32dvh, 140px); height: clamp(100px, 32dvh, 140px); }
     .android #pane-player .nowplaying { grid-column: 1; grid-row: 2; }
     .android #pane-player .station { font-size: 1.125rem; }
-    .android #pane-player .track { font-size: .75rem; -webkit-line-clamp: 1; }
+    .android #pane-player .track { font-size: .75rem; -webkit-line-clamp: 1; line-clamp: 1; }
     .android #pane-player .transport {
       grid-column: 2;
       grid-row: 1;
       grid-template-columns: 48px 52px 48px minmax(0, 1fr);
-      grid-template-rows: 52px 48px;
+      grid-template-rows: minmax(52px, auto) minmax(48px, auto);
       gap: 6px;
       max-width: none;
       justify-items: center;
@@ -2297,6 +2375,27 @@
     .android:has(.editor :is(input, textarea, select):focus) .editor-title { display: none; }
     .android:has(.editor :is(input, textarea, select):focus) .station-editor-body,
     .android:has(.editor :is(input, textarea, select):focus) .alarm-editor-body { padding-top: 8px; }
+  }
+
+  @media (any-pointer: coarse) {
+    body:not(.android) .gel:not(.big),
+    body:not(.android) .chip,
+    body:not(.android) .tab,
+    body:not(.android) .field,
+    body:not(.android) .station-view,
+    body:not(.android) .station-link,
+    body:not(.android) .browse-filter-chip,
+    body:not(.android) .settings-category > summary,
+    body:not(.android) .settings-details summary,
+    body:not(.android) #al-options summary { min-height: 44px; }
+    body:not(.android) .stepper,
+    body:not(.android) .days button,
+    body:not(.android) #al-days button,
+    body:not(.android) .row .icon,
+    body:not(.android) #station-list .icon { min-width: 44px; min-height: 44px; }
+    body:not(.android) .slider { height: 44px; }
+    body:not(.android) .slider::-webkit-slider-thumb { width: 24px; height: 24px; margin-top: -8px; }
+    body:not(.android) .slider::-moz-range-thumb { width: 24px; height: 24px; }
   }
 
   @media (prefers-contrast: more) {
@@ -2351,7 +2450,7 @@
       border-color: Highlight;
     }
     .tab.on::after, .tab[aria-selected="true"]::after {
-      background: HighlightText;
+      border-block-end-color: HighlightText;
     }
     .field, .timefield {
       background: Field;
@@ -2360,9 +2459,12 @@
       border: 1px solid ButtonText;
       box-shadow: none;
     }
+    select.field { appearance: auto; }
     .field:focus-visible, .timefield:focus-visible, button:focus-visible, .sw:focus-visible, .slider:focus-visible, .row:focus-visible {
       outline: 2px solid Highlight;
     }
+    #station-list .station-drop-before { border-top: 2px solid Highlight; }
+    #station-list .station-drop-after { border-bottom: 2px solid Highlight; }
     .sw {
       background: Canvas;
       background-image: none;
@@ -2380,7 +2482,10 @@
     .sw:checked::after {
       background: HighlightText;
     }
-    .slider::-webkit-slider-runnable-track,
+    .slider::-webkit-slider-runnable-track {
+      background: Canvas;
+      border: 1px solid ButtonText;
+    }
     .slider::-moz-range-track {
       background: Canvas;
       border: 1px solid ButtonText;
@@ -2388,10 +2493,67 @@
     .slider::-moz-range-progress {
       background: Highlight;
     }
-    .slider::-webkit-slider-thumb,
+    .slider::-webkit-slider-thumb {
+      background: Highlight;
+      border: 1px solid HighlightText;
+    }
     .slider::-moz-range-thumb {
       background: Highlight;
       border: 1px solid HighlightText;
+    }
+  }
+
+  @supports not (scrollbar-color: auto) {
+    .stage,
+    .pane,
+    .list,
+    .station-editor-body,
+    .alarm-editor-body,
+    .settings-body,
+    .android #sleep-chips,
+    #st-note,
+    .backup-dialog,
+    .alarm-name-dialog-body {
+      scrollbar-width: auto;
+    }
+    .stage::-webkit-scrollbar,
+    .pane::-webkit-scrollbar,
+    .list::-webkit-scrollbar,
+    .station-editor-body::-webkit-scrollbar,
+    .alarm-editor-body::-webkit-scrollbar,
+    .settings-body::-webkit-scrollbar,
+    .android #sleep-chips::-webkit-scrollbar,
+    #st-note::-webkit-scrollbar,
+    .backup-dialog::-webkit-scrollbar,
+    .alarm-name-dialog-body::-webkit-scrollbar {
+      width: 10px;
+      height: 10px;
+    }
+    .stage::-webkit-scrollbar-track,
+    .pane::-webkit-scrollbar-track,
+    .list::-webkit-scrollbar-track,
+    .station-editor-body::-webkit-scrollbar-track,
+    .alarm-editor-body::-webkit-scrollbar-track,
+    .settings-body::-webkit-scrollbar-track,
+    .android #sleep-chips::-webkit-scrollbar-track,
+    #st-note::-webkit-scrollbar-track,
+    .backup-dialog::-webkit-scrollbar-track,
+    .alarm-name-dialog-body::-webkit-scrollbar-track {
+      background: var(--sb-track);
+    }
+    .stage::-webkit-scrollbar-thumb,
+    .pane::-webkit-scrollbar-thumb,
+    .list::-webkit-scrollbar-thumb,
+    .station-editor-body::-webkit-scrollbar-thumb,
+    .alarm-editor-body::-webkit-scrollbar-thumb,
+    .settings-body::-webkit-scrollbar-thumb,
+    .android #sleep-chips::-webkit-scrollbar-thumb,
+    #st-note::-webkit-scrollbar-thumb,
+    .backup-dialog::-webkit-scrollbar-thumb,
+    .alarm-name-dialog-body::-webkit-scrollbar-thumb {
+      border: 3px solid transparent;
+      border-radius: 999px;
+      background: var(--sb-thumb) padding-box;
     }
   }
 }
@@ -2399,9 +2561,9 @@
 /* ---------------------------------------------------------- utilities --- */
 
 @layer utilities {
-  [hidden] { display: none !important; }
+  [hidden],
+  .hidden { display: none !important; }
 
-  .android-only { display: none; }
   body:not(.android) .android-only { display: none !important; }
 
   /* Announced, never shown. */

@@ -12,6 +12,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
+<meta name="text-scale" content="scale">
 <title>Aerowave orb preview</title>
 <link rel="stylesheet" href="../src/styles.css">
 <style>
@@ -74,7 +75,7 @@
   .preview-heading {
     margin: 0;
     color: var(--foam);
-    font: 600 20px/1.1 var(--hud);
+    font: 600 1.25rem/1.1 var(--hud);
     letter-spacing: .01em;
   }
 
@@ -82,7 +83,7 @@
   .preview-note {
     margin: 0;
     color: rgba(220, 245, 252, .78);
-    font-size: 12px;
+    font-size: .75rem;
     line-height: 1.45;
     user-select: text;
   }
@@ -96,7 +97,7 @@
 
   .preview-label {
     color: #c8edf5;
-    font: 600 11px/1 var(--hud);
+    font: 600 .6875rem/1 var(--hud);
     letter-spacing: .08em;
     text-transform: uppercase;
   }
@@ -108,7 +109,7 @@
     border-radius: 8px;
     color: var(--foam);
     background: linear-gradient(180deg, rgba(24, 89, 107, .75), rgba(3, 31, 44, .9));
-    font: 500 13px var(--body);
+    font: 500 .8125rem var(--body);
   }
 
   .preview-select {
@@ -175,7 +176,7 @@
   <section class="preview-card" aria-labelledby="preview-title">
     <div class="preview-stage" id="preview-stage">
       <div class="orbwrap">
-        <div class="orb" id="orb" aria-label="Interactive Aerowave orb preview">
+        <div class="orb" id="orb" role="img" aria-label="Interactive Aerowave orb preview">
           <div class="orb-body"></div>
           <div class="orb-gloss"></div>
           <div class="orb-glint"></div>
@@ -190,8 +191,8 @@
       </div>
 
       <div class="preview-field">
-        <span class="preview-label">Playback state</span>
-        <div class="preview-toggle" aria-label="Playback state">
+        <span class="preview-label" id="preview-state-label">Playback state</span>
+        <div class="preview-toggle" role="group" aria-labelledby="preview-state-label">
           <button type="button" data-playing="false" aria-pressed="true">Stopped</button>
           <button type="button" data-playing="true" aria-pressed="false">Playing</button>
         </div>

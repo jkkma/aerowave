@@ -515,7 +515,6 @@ function init() {
   wireClicks(host);
   host.classList.add("gl");
   let hostInView = true;
-  let hostSkipped = false;
   if (typeof IntersectionObserver === "function") {
     const observer = new IntersectionObserver((entries) => {
       const entry = entries.at(-1);
@@ -525,17 +524,12 @@ function init() {
     }, { threshold: 0 });
     observer.observe(host);
   }
-  host.closest?.(".orbwrap")?.addEventListener?.("contentvisibilityautostatechange", (event) => {
-    hostSkipped = !!event.skipped;
-    renderLoop?.sync();
-  });
   renderLoop = createOrbRenderLoop({
     renderer: state.renderer,
     draw: () => state.renderer.render(state.scene, state.camera),
     step,
     visible: () => (window.aerowaveVisuals?.visible() ?? !document.hidden)
       && hostInView
-      && !hostSkipped
       && (typeof host.getClientRects !== "function" || host.getClientRects().length > 0),
     reducedMotion: () => reducedMotion.matches,
     now: () => performance.now(),
@@ -547,4 +541,6 @@ function init() {
   return true;
 }
 
-window.aerowaveOrb = { ok: init(), setImage, syncVisibility: () => renderLoop?.sync() };
+const ok = init();
+window.aerowaveOrb = { ok, setImage, syncVisibility: () => renderLoop?.sync() };
+if (ok && window.aerowaveOrbArt) setImage(window.aerowaveOrbArt);

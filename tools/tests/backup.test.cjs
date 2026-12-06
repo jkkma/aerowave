@@ -303,6 +303,7 @@ test("Previous setup previews the recovery copy and cancel leaves the live setup
   await h.el("#backup-cancel").dispatch("click");
   assert.equal(h.evaluate("backupRestoreContent"), null);
   assert.equal(h.el("#backup-preview").open, false);
+  assert.equal(h.document.activeElement, h.el("#backup-previous"));
   assert.equal(stateSnapshot(h), before);
   assert.equal(h.calls.some((call) => call.command === "restore_backup"), false);
 });
@@ -420,4 +421,26 @@ test("get_state reads started before or during restore cannot replace restored s
   }));
   await Promise.all([readStartedBefore, readStartedDuring]);
   assert.deepEqual(jsonClone(h.evaluate("state")), restored);
+});
+
+test("successful restore from Previous setup focuses enabled Previous button", async () => {
+  const restored = appData({ stations: [{ id: "prev", name: "Previous", url: "https://radio.test/prev" }] });
+  const h = backupHarness({ invoke: command => {
+    if (command === "read_recovery_backup") return "previous setup content";
+    if (command === "inspect_backup") return { stationCount: 1, alarmCount: 0, warnings: [] };
+    if (command === "restore_backup") return restored;
+  } });
+  const previous = h.el("#backup-previous");
+  const baseFocus = previous.focus.bind(previous);
+  let focusWhileEnabled = false;
+  previous.focus = () => {
+    focusWhileEnabled = !previous.disabled;
+    if (!previous.disabled) baseFocus();
+    else h.document.activeElement = h.document.body;
+  };
+  previous.focus();
+  await previous.dispatch("click");
+  await h.el("#backup-restore").dispatch("click");
+  assert.equal(focusWhileEnabled, true);
+  assert.equal(h.document.activeElement, previous);
 });

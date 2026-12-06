@@ -130,8 +130,9 @@
         </div>
         <search class="station-search-wrap">
           <label class="station-search" for="station-filter">
+            <span class="sr-only">Search stations</span>
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
-            <input type="search" id="station-filter" name="stationFilter" class="field" placeholder="Search by name or tag" aria-label="Search stations" enterkeyhint="search">
+            <input type="search" id="station-filter" name="stationFilter" class="field" placeholder="Search by name or tag" aria-label="Search stations" enterkeyhint="search" autocorrect="off" autocapitalize="none" spellcheck="false">
           </label>
         </search>
         <div class="station-toolbar">
@@ -150,23 +151,29 @@
           <button type="button" class="station-link" id="station-reset" hidden>Clear filters</button>
           <button type="button" class="station-link" id="btn-discover-stations">Discover stations <span aria-hidden="true">↗</span></button>
         </div>
-        <p class="sr-only" id="station-order-hint">Drag stations to change their saved order, or focus a station and press Alt + Up or Down. Your order saves automatically.</p>
+        <p class="sr-only" id="station-order-hint">Drag stations to change their saved order, focus a station and press Alt + Up or Down, or choose Saved position in Edit station. Your order saves automatically.</p>
       </div>
-      <ul class="list" id="station-list" aria-label="Saved stations"></ul>
+      <ul class="list" id="station-list" role="list" aria-label="Saved stations"></ul>
 
-      <form class="editor hidden" id="station-editor" autocomplete="off" aria-labelledby="station-editor-title">
+      <form class="editor hidden" id="station-editor" autocomplete="off" aria-labelledby="station-editor-title" hidden>
         <h2 class="editor-title" id="station-editor-title" tabindex="-1">Add station</h2>
-        <div class="station-editor-body">
+        <div class="station-editor-body" id="station-editor-body">
           <p class="editor-note">Keep a station here by adding its stream link, or find one in Browse.</p>
-          <label class="lbl" for="st-name">Name<input class="field" id="st-name" name="stationName" maxlength="60" placeholder="Station name" required></label>
-          <label class="lbl" for="st-url">Stream URL<input class="field" id="st-url" name="stationUrl" inputmode="url" placeholder="https://…" aria-describedby="st-url-hint" required></label>
-          <p class="editor-note" id="st-url-hint">Use a direct audio stream or a .pls / .m3u playlist link.</p>
+          <label class="lbl" for="st-name">Name<input class="field" id="st-name" name="stationName" maxlength="60" placeholder="Station name" aria-invalid="false" required></label>
+          <div class="lbl">
+            <label for="st-url">Stream URL</label>
+            <p class="editor-note" id="st-url-hint">Use a direct audio stream or a .pls / .m3u playlist link.</p>
+            <input class="field" id="st-url" name="stationUrl" inputmode="url" placeholder="https://…" aria-describedby="st-url-hint" aria-invalid="false" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+          </div>
           <label class="lbl" for="st-tag">Tag (optional)<input class="field" id="st-tag" name="stationTag" maxlength="24" enterkeyhint="done" placeholder="Jazz, ambient, news…"></label>
-          <div class="editor-test-row"><button type="button" class="gel" id="st-test">Test</button><button type="button" class="gel danger hidden" id="st-delete">Delete</button></div>
+          <label class="lbl desktop-only" id="st-position-row" for="st-position" hidden>Saved position
+            <select class="field" id="st-position" name="stationPosition"></select>
+          </label>
         </div>
         <div class="station-editor-footer">
           <p class="editor-note" id="st-note" role="status" aria-live="polite"></p>
           <div class="editor-actions">
+            <div class="editor-test-row" id="st-test-row"><button type="button" class="gel" id="st-test">Test</button><button type="button" class="gel danger" id="st-delete" hidden>Delete</button></div>
             <span class="flex"></span>
             <button type="button" class="gel" id="st-cancel">Cancel</button>
             <button type="submit" class="gel primary">Save</button>
@@ -196,7 +203,7 @@
         <search class="browse-search">
           <label class="lbl" for="browse-query">Search stations</label>
           <div class="browse-search-line">
-            <input type="search" id="browse-query" name="browseQuery" class="field" placeholder="Station name" enterkeyhint="search">
+            <input type="search" id="browse-query" name="browseQuery" class="field" placeholder="Station name" enterkeyhint="search" autocorrect="off" autocapitalize="none" spellcheck="false">
             <button type="button" class="gel wide" id="btn-browse">Search</button>
           </div>
         </search>
@@ -247,7 +254,7 @@
         <span id="browse-count" role="status" aria-live="polite"></span>
         <button type="button" class="gel browse-reset" id="browse-reset" hidden>Clear all</button>
       </div>
-      <ul class="list" id="browse-list" aria-label="Radio stations"></ul>
+      <ul class="list" id="browse-list" role="list" aria-label="Radio stations"></ul>
       <p class="editor-note" id="browse-note" role="status" aria-live="polite"></p>
     </div>
 
@@ -258,47 +265,48 @@
         <button type="button" class="gel" id="btn-alarm-readiness">Readiness</button>
         <button type="button" class="gel wide" id="btn-add-alarm">+ Add alarm</button>
       </div>
-      <ul class="list alarms" id="alarm-list"></ul>
+      <ul class="list alarms" id="alarm-list" role="list"></ul>
 
       <p class="android-only editor-note" id="android-alarm-hint">Checking Android alarm permissions…</p>
 
-      <form class="editor hidden" id="alarm-editor" autocomplete="off" aria-labelledby="al-editor-title">
-        <div class="editor-title"><h2 id="al-editor-title" tabindex="-1">New alarm</h2><p class="hidden" id="al-copy-note"></p></div>
-        <div class="alarm-editor-body">
+      <form class="editor hidden" id="alarm-editor" autocomplete="off" aria-labelledby="al-editor-title" hidden>
+        <div class="editor-title"><h2 id="al-editor-title" tabindex="-1">New alarm</h2><p id="al-copy-note" hidden></p></div>
+        <div class="alarm-editor-body" id="alarm-editor-body">
           <section class="alarm-editor-section" aria-labelledby="al-time-heading">
             <h3 id="al-time-heading">Time &amp; repeat</h3>
             <div class="timerow">
               <div class="timeset">
                 <button type="button" class="stepper" data-step="hour" data-dir="1" aria-label="Increase hour">▲</button>
-                <input class="timefield" id="al-hour" name="alarmHour" aria-label="Alarm hour" inputmode="numeric" maxlength="2" value="07">
+                <input class="timefield" id="al-hour" name="alarmHour" aria-label="Alarm hour" aria-invalid="false" inputmode="numeric" maxlength="2" value="07">
                 <button type="button" class="stepper" data-step="hour" data-dir="-1" aria-label="Decrease hour">▼</button>
               </div>
               <span class="timecolon">:</span>
               <div class="timeset">
                 <button type="button" class="stepper" data-step="minute" data-dir="1" aria-label="Increase minute">▲</button>
-                <input class="timefield" id="al-minute" name="alarmMinute" aria-label="Alarm minute" inputmode="numeric" maxlength="2" value="00">
+                <input class="timefield" id="al-minute" name="alarmMinute" aria-label="Alarm minute" aria-invalid="false" inputmode="numeric" maxlength="2" value="00">
                 <button type="button" class="stepper" data-step="minute" data-dir="-1" aria-label="Decrease minute">▼</button>
               </div>
-              <div class="meridiem hidden" id="al-meridiem" role="group" aria-label="Morning or afternoon">
+              <div class="meridiem" id="al-meridiem" role="group" aria-label="Morning or afternoon" hidden>
                 <button type="button" class="chip" data-ampm="am" aria-pressed="false">AM</button>
                 <button type="button" class="chip" data-ampm="pm" aria-pressed="false">PM</button>
               </div>
               <label class="lbl grow alarm-inline-label" for="al-label">Label<input class="field" id="al-label" name="alarmLabel" maxlength="40" enterkeyhint="done" placeholder="Wake up"></label>
             </div>
             <button type="button" class="alarm-name-edit android-only" id="al-name-edit" aria-haspopup="dialog" aria-controls="al-name-dialog"><span class="alarm-name-copy"><span class="hud-mini">Name</span><span id="al-name-value">Optional name</span></span><span class="alarm-name-action">Edit name</span></button>
+            <p class="editor-note bad" id="al-time-note" role="alert" hidden></p>
 
             <div class="quickrow">
-              <span class="hud-mini">Ring in</span>
-              <div class="chips" id="al-quick">
-                <button type="button" class="chip" data-mins="15">15m</button>
-                <button type="button" class="chip" data-mins="30">30m</button>
-                <button type="button" class="chip" data-mins="45">45m</button>
-                <button type="button" class="chip" data-mins="60">60m</button>
-                <button type="button" class="chip" data-mins="90">90m</button>
-                <button type="button" class="chip" data-mins="120">120m</button>
-                <button type="button" class="chip" data-mins="480">8h</button>
-                <button type="button" class="chip" data-mins="540">9h</button>
-                <button type="button" class="chip" data-mins="600">10h</button>
+              <span class="hud-mini" id="al-quick-caption">Ring in</span>
+              <div class="chips" id="al-quick" role="group" aria-labelledby="al-quick-caption">
+                <button type="button" class="chip" data-mins="15" aria-pressed="false">15m</button>
+                <button type="button" class="chip" data-mins="30" aria-pressed="false">30m</button>
+                <button type="button" class="chip" data-mins="45" aria-pressed="false">45m</button>
+                <button type="button" class="chip" data-mins="60" aria-pressed="false">60m</button>
+                <button type="button" class="chip" data-mins="90" aria-pressed="false">90m</button>
+                <button type="button" class="chip" data-mins="120" aria-pressed="false">120m</button>
+                <button type="button" class="chip" data-mins="480" aria-pressed="false">8h</button>
+                <button type="button" class="chip" data-mins="540" aria-pressed="false">9h</button>
+                <button type="button" class="chip" data-mins="600" aria-pressed="false">10h</button>
               </div>
             </div>
 
@@ -325,12 +333,12 @@
           <section class="alarm-editor-section" aria-labelledby="al-sound-heading">
             <h3 id="al-sound-heading">Sound</h3>
             <div class="sourcerow">
-              <div class="chips" id="al-kind">
-                <button type="button" class="chip on" data-kind="station">Station</button>
-                <button type="button" class="chip" data-kind="folder">Folder</button>
+              <div class="chips" id="al-kind" role="group" aria-label="Alarm source">
+                <button type="button" class="chip on" data-kind="station" aria-pressed="true">Station</button>
+                <button type="button" class="chip" data-kind="folder" aria-pressed="false">Folder</button>
               </div>
-              <select class="field" id="al-station" name="alarmStation" aria-label="Alarm station"></select>
-              <div class="folderpick hidden" id="al-folderpick">
+              <select class="field" id="al-station" name="alarmStation" aria-label="Alarm station" aria-invalid="false"></select>
+              <div class="folderpick" id="al-folderpick" hidden>
                 <span class="folderpath" id="al-folderpath">No folder chosen</span>
                 <button type="button" class="gel" id="al-folderbtn">Choose…</button>
               </div>
@@ -394,12 +402,13 @@
                   </select>
                 </label>
               </div>
+              <p class="editor-note" id="al-autosnooze-note" hidden>Choose a ring duration to use auto-snooze.</p>
             </div>
           </details>
-          <div class="editor-test-row"><button type="button" class="gel" id="al-test">Test sound</button><button type="button" class="gel danger hidden" id="al-delete">Delete</button></div>
         </div>
 
         <div class="editor-actions">
+          <div class="editor-test-row" id="al-test-row"><button type="button" class="gel" id="al-test">Test sound</button><button type="button" class="gel danger" id="al-delete" hidden>Delete</button></div>
           <span class="flex"></span>
           <button type="button" class="gel" id="al-cancel">Cancel</button>
           <button type="submit" class="gel primary" id="al-save">Save alarm</button>
@@ -414,7 +423,7 @@
         <p>Changes save automatically.</p>
       </div>
       <div class="settings-body">
-        <section class="settings-section" id="readiness-panel" aria-labelledby="readiness-heading" aria-busy="false">
+        <div class="settings-section" id="readiness-panel" aria-busy="false">
           <h3 id="readiness-heading" tabindex="-1">Alarm readiness</h3>
           <p class="editor-note">Inspect saved setup without playing sound. This is not an audible wake test.</p>
           <div class="readiness-actions">
@@ -422,10 +431,9 @@
             <button type="button" class="gel" id="readiness-check">Check now</button>
           </div>
           <p class="editor-note" id="readiness-summary" role="status">Choose Check now to inspect your alarm setup.</p>
-          <ul class="readiness-list" id="readiness-list" aria-label="Alarm readiness results"></ul>
-        </section>
-        <section class="settings-section settings-transfer" aria-labelledby="settings-transfer">
-          <h3 id="settings-transfer" class="sr-only">Backup &amp; restore</h3>
+          <ul class="readiness-list" id="readiness-list" role="list" aria-label="Alarm readiness results"></ul>
+        </div>
+        <div class="settings-section settings-transfer">
           <details class="settings-category" open>
             <summary><span class="settings-category-title">Backup &amp; restore</span></summary>
             <div class="settings-category-body">
@@ -438,14 +446,13 @@
             <p class="editor-note" id="backup-status" role="status"></p>
             </div>
           </details>
-        </section>
+        </div>
         <div class="settings-preferences">
-          <section class="settings-section" aria-labelledby="settings-display">
-            <h3 id="settings-display" class="sr-only">Display</h3>
+          <div class="settings-section">
             <details class="settings-category" open>
               <summary><span class="settings-category-title">Display</span></summary>
               <div class="settings-category-body">
-              <ul class="settings">
+              <ul class="settings" role="list">
                 <li class="row toggle" data-setting="clock24h">
                   <label for="setting-clock"><span id="setting-clock-label">24-hour clock</span><em id="setting-clock-help">Use 14:00 instead of 2:00 PM.</em></label>
                   <input type="checkbox" switch role="switch" id="setting-clock" class="sw" checked aria-labelledby="setting-clock-label" aria-describedby="setting-clock-help">
@@ -457,10 +464,10 @@
               </ul>
               </div>
             </details>
-          </section>
-          <section class="settings-section android-unavailable" aria-labelledby="settings-startup">
+          </div>
+          <div class="settings-section android-unavailable">
             <h3 id="settings-startup">Startup &amp; closing</h3>
-            <ul class="settings">
+            <ul class="settings" role="list">
               <li class="row toggle" data-setting="minimizeToTray">
                 <label for="setting-tray"><span id="setting-tray-label">Keep running when closed</span><em id="setting-tray-help">Keep alarms active in the tray.</em></label>
                 <input type="checkbox" switch role="switch" id="setting-tray" class="sw" checked aria-labelledby="setting-tray-label" aria-describedby="setting-tray-help">
@@ -470,10 +477,9 @@
                 <input type="checkbox" switch role="switch" id="setting-startup" class="sw" aria-labelledby="setting-startup-label" aria-describedby="setting-startup-help">
               </li>
             </ul>
-          </section>
+          </div>
         </div>
-        <section class="settings-section settings-backup" aria-labelledby="settings-backup">
-          <h3 id="settings-backup" class="sr-only">Backup music</h3>
+        <div class="settings-section settings-backup">
           <details class="settings-category" open>
             <summary><span class="settings-category-title">Backup music</span></summary>
             <div class="settings-category-body">
@@ -484,10 +490,10 @@
             <p class="editor-note desktop-only">If both media sources fail, alarms use a built-in offline tone. Check system volume, mute and the intended audio output.</p>
             </div>
           </details>
-        </section>
-        <section class="settings-section android-unavailable" aria-labelledby="settings-wake">
+        </div>
+        <div class="settings-section android-unavailable">
           <h3 id="settings-wake">Alarms &amp; sleep</h3>
-          <ul class="settings">
+          <ul class="settings" role="list">
             <li class="row toggle" data-setting="wakeForAlarms">
               <label for="setting-wake"><span id="setting-wake-label">Wake this PC for alarms</span><em id="setting-wake-help">Request a wake timer before alarms and snoozes.</em></label>
               <input type="checkbox" switch role="switch" id="setting-wake" class="sw" checked aria-labelledby="setting-wake-label" aria-describedby="setting-wake-help power-status">
@@ -504,15 +510,14 @@
               </div>
             </details>
           </div>
-        </section>
-        <section class="settings-section android-only android-alarm-settings" aria-labelledby="settings-android">
-          <h3 id="settings-android" class="sr-only">Permissions</h3>
+        </div>
+        <div class="settings-section android-only android-alarm-settings">
           <details class="settings-category" open>
             <summary><span class="settings-category-title">Permissions</span></summary>
             <div class="settings-category-body">
             <button class="gel" id="android-permissions-refresh" type="button">Check again</button>
             <p id="android-alarm-status" class="editor-note" role="status">Checking Android settings…</p>
-            <ul class="android-permission-list">
+            <ul class="android-permission-list" role="list">
               <li class="android-permission-row">
                 <div class="android-permission-heading"><strong>Alarms &amp; reminders</strong><span id="android-exact-status" class="android-permission-state">Checking…</span></div>
                 <p id="android-exact-help">Lets Aerowave schedule alarms at the right time.</p>
@@ -565,9 +570,8 @@
             </details>
             </div>
           </details>
-        </section>
-        <section class="settings-section android-only" aria-labelledby="settings-alarm-diagnostics">
-          <h3 id="settings-alarm-diagnostics" class="sr-only">Alarm diagnostics</h3>
+        </div>
+        <div class="settings-section android-only">
           <details class="settings-category">
             <summary><span class="settings-category-title">Alarm diagnostics</span></summary>
             <div class="settings-category-body">
@@ -577,7 +581,7 @@
               <p class="editor-note" id="android-alarm-log-status" role="status"></p>
             </div>
           </details>
-        </section>
+        </div>
         <details class="settings-details settings-storage" id="config-details">
           <summary>Settings storage</summary>
           <p class="wherefrom" id="config-where"></p>
@@ -604,9 +608,9 @@
 </main>
 
 <dialog class="alarm-name-dialog panel bevel" id="al-name-dialog" aria-labelledby="al-name-dialog-title">
-  <h2 id="al-name-dialog-title">Alarm name</h2>
+  <h1 id="al-name-dialog-title">Alarm name</h1>
   <div class="alarm-name-dialog-body">
-    <label class="lbl" for="al-name-input">Name (optional)<input class="field" id="al-name-input" name="alarmNameModal" maxlength="40" enterkeyhint="done" placeholder="Wake up"></label>
+    <label class="lbl" for="al-name-input">Name (optional)<input class="field" id="al-name-input" name="alarmNameModal" maxlength="40" enterkeyhint="done" placeholder="Wake up" autofocus></label>
   </div>
   <div class="alarm-name-dialog-actions">
     <button type="button" class="gel" id="al-name-cancel">Cancel</button>
@@ -626,7 +630,7 @@
 
 <!-- ============================ alarm overlay ========================= -->
 <dialog class="backup-dialog panel bevel" id="backup-preview" aria-labelledby="backup-title" aria-describedby="backup-summary backup-warning">
-  <h2 id="backup-title">Restore your backup</h2>
+  <h1 id="backup-title">Restore your backup</h1>
   <p id="backup-summary"></p>
   <p id="backup-warning">This replaces your saved stations, alarms, and preferences. Restored alarms start off so you can review them. A recovery copy of the current setup is kept on this device.</p>
   <p class="editor-note">Startup, PC wake, and sleep-action choices stay as they are on this device. Folder locations may need to be chosen again.</p>
@@ -637,14 +641,15 @@
   </div>
 </dialog>
 
-<dialog class="power-dialog panel bevel android-unavailable" id="power-countdown" aria-labelledby="power-title" aria-describedby="power-description power-wake-warning">
+<dialog class="power-dialog panel bevel android-unavailable" id="power-countdown" aria-labelledby="power-title" aria-describedby="power-description">
   <div class="hud-mini">Sleep timer finished</div>
-  <h2 id="power-title">PC power action</h2>
+  <h1 id="power-title">PC power action</h1>
   <div class="power-seconds" id="power-seconds" role="timer" aria-live="off"></div>
   <p id="power-description">Audio has stopped. Cancel to keep this PC on.</p>
+  <p class="sr-only" id="power-announce" role="status" aria-live="polite"></p>
   <button type="button" class="gel primary big-wide" id="power-cancel" autofocus>Cancel</button>
   <p class="editor-note bad" id="power-wake-warning" hidden>Automatic alarm wake is off or unconfirmed. This PC may not wake for an alarm. Cancel to keep this PC on.</p>
-  <p class="editor-note bad hidden" id="power-error" role="alert"></p>
+  <p class="editor-note bad" id="power-error" role="alert" hidden></p>
   <p class="editor-note">Escape also cancels.</p>
 </dialog>
 
@@ -653,13 +658,14 @@
     <div class="ringpulse"></div>
     <div class="hud-label"><span class="lamp on"></span><span id="ring-trigger">Alarm</span></div>
     <div class="ringtime" id="ring-time">07:00</div>
-    <div class="ringlabel" id="ring-label">Wake up</div>
+    <h1 class="ringlabel" id="ring-label">Wake up</h1>
     <div class="ringsource" id="ring-source"></div>
-    <p class="editor-note" id="ring-note"></p>
+    <p class="editor-note" id="ring-note" role="status" aria-live="polite"></p>
     <div class="ringactions">
       <button type="button" class="gel big-wide" id="ring-snooze">Snooze <em id="ring-snooze-mins">10 min</em></button>
       <button type="button" class="gel big-wide primary" id="ring-dismiss" autofocus>Dismiss</button>
     </div>
+    <p class="editor-note" id="ring-snooze-note" hidden>Test alarms cannot be snoozed.</p>
   </div>
 </dialog>
 

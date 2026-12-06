@@ -109,7 +109,6 @@ window.AlarmReadiness = {
     }
     async function refresh() {
       if (busy) return;
-      const context = structuredClone(getContext());
       const request = ++generation;
       inspectedKey = key();
       buttons(true);
@@ -121,6 +120,13 @@ window.AlarmReadiness = {
         return request === generation;
       };
       try {
+        const rawContext = getContext();
+        let context;
+        if (typeof structuredClone === "function") context = structuredClone(rawContext);
+        else {
+          const serialized = JSON.stringify(rawContext);
+          context = serialized === undefined ? undefined : JSON.parse(serialized);
+        }
         const [schedule, platform, config, storage] = await Promise.all([
           bounded(context.android ? readAndroid : readNext),
           context.android ? Promise.resolve({}) : bounded(readPower),

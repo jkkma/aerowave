@@ -23,6 +23,7 @@ function editorHarness(options) {
 test("repeat presets, custom days and Ring in keep the saved repeat and accessible state in sync", async () => {
   const { h, days, presets } = editorHarness({ invoke: command => command === "local_time" ? { hour: 8, minute: 15 } : undefined });
   h.evaluate("openAlarmEditor(null)");
+  h.el("#al-station").value = "radio";
   await presets[1].dispatch("click");
   assert.deepEqual(Array.from(h.evaluate("editorDays")), [0, 1, 2, 3, 4]);
   assert.equal(presets[1].getAttribute("aria-pressed"), "true");
@@ -41,6 +42,7 @@ test("a repeat choice supersedes an unresolved Ring in without resetting the cho
   const local = deferred();
   const { h, presets } = editorHarness({ invoke: command => command === "local_time" ? local.promise : undefined });
   h.evaluate("openAlarmEditor(null)");
+  h.el("#al-station").value = "radio";
   const pending = h.evaluate("setEditorTimeIn(30)");
   await presets[2].dispatch("click");
   local.resolve({ hour: 8, minute: 30 });
@@ -223,4 +225,274 @@ test("alarm controls ignore another action while their save is pending", async (
   pending.resolve();
   await saving;
   assert.equal(h.evaluate("state.alarms[0].enabled"), false);
+});
+
+test("invalid alarm time fails without clamping or misattributing to the station select", async () => {
+  const { h } = editorHarness();
+  h.evaluate("openAlarmEditor(null)");
+  h.el("#al-station").value = "radio";
+  h.el("#al-hour").value = "2x";
+  h.el("#al-minute").value = "60";
+
+  await h.el("#al-hour").dispatch("blur");
+  assert.equal(h.el("#al-hour").value, "2x");
+  assert.equal(h.el("#al-hour").getAttribute("aria-invalid"), "true");
+  assert.equal(h.el("#al-hour").getAttribute("aria-describedby"), "al-time-note");
+  assert.equal(h.el("#al-station").getAttribute("aria-invalid"), "false");
+  assert.equal(h.el("#al-time-note").hidden, false);
+  assert.match(h.el("#al-time-note").textContent, /hour from 0 to 23/i);
+
+  await h.el("#alarm-editor").dispatch("submit");
+  assert.equal(h.document.activeElement, h.el("#al-hour"));
+  assert.equal(h.el("#al-station").getAttribute("aria-invalid"), "false");
+  assert.equal(h.calls.some(c => c.command === "save_alarms"), false);
+
+  h.el("#al-hour").value = "08";
+  await h.el("#al-hour").dispatch("input");
+  assert.equal(h.el("#al-hour").getAttribute("aria-invalid"), "false");
+
+  await h.el("#alarm-editor").dispatch("submit");
+  assert.equal(h.el("#al-minute").getAttribute("aria-invalid"), "true");
+  assert.equal(h.el("#al-minute").getAttribute("aria-describedby"), "al-time-note");
+  assert.equal(h.document.activeElement, h.el("#al-minute"));
+  assert.match(h.el("#al-time-note").textContent, /minute from 00 to 59/i);
+});
+
+test("alarm switch toggle retains focus after async save completes", async () => {
+  const pending = deferred();
+  const wake = { id: "wake", label: "Wake", hour: 7, minute: 0, days: [], enabled: true,
+    source: { kind: "station", stationId: "radio" } };
+  let native = [wake];
+  const { h } = editorHarness({ invoke: (command, args) => {
+    if (command === "save_alarms") return pending.promise.then(() => { native = args.alarms; });
+    if (command === "get_state") return { alarms: native };
+  } });
+  const pane = h.el("#pane-alarms");
+  pane.id = "pane-alarms";
+  pane.classList.add("on");
+  h.context.initial = [wake];
+  h.evaluate("state.alarms = initial; renderAlarms()");
+  const sw = h.el("#alarm-list").children[0].children[1].children[1];
+  sw.focus();
+  sw.checked = false;
+  const saving = sw.dispatch("change");
+  // Simulate Chromium dropping focus from a disabled switch during save.
+  h.document.body.focus();
+  pending.resolve();
+  await saving;
+  const rebuilt = h.el("#alarm-list").children[0].children[1].children[1];
+  assert.equal(rebuilt.disabled, false);
+  assert.equal(h.document.activeElement, rebuilt);
+});
+
+test("alarm list and repeat sorting fall back safely without Array.prototype.toSorted", () => {
+  const { h } = editorHarness();
+  h.evaluate("Array.prototype.toSorted = undefined");
+  h.context.initial = [
+    { id: "late", hour: 9, minute: 30, days: [], enabled: true, source: { kind: "station", stationId: "radio" } },
+    { id: "early", hour: 6, minute: 15, days: [4, 1], enabled: true, source: { kind: "station", stationId: "radio" } },
+  ];
+  h.evaluate("state.alarms = initial; renderAlarms()");
+  assert.deepEqual(Array.from(h.el("#alarm-list").children.map(row => row.dataset.id)), ["early", "late"]);
+  h.evaluate("openAlarmEditor(state.alarms[1])");
+  h.el("#al-station").value = "radio";
+  h.evaluate("editorDays = [5, 1, 3]");
+  assert.deepEqual(Array.from(h.evaluate("readAlarmEditor().alarm.days")), [1, 3, 5]);
+});
+
+test("12-hour meridiem and stepper clicks never coerce invalid time text and time errors stay separate from source errors", async () => {
+  const h = createHarness();
+  const meridiem = ["am", "pm"].map((ampm) => {
+    const button = new Element("button");
+    button.dataset.ampm = ampm;
+    return button;
+  });
+  const steppers = [
+    Object.assign(new Element("button"), { dataset: { step: "hour", dir: "1" }, ownerDocument: h.document }),
+    Object.assign(new Element("button"), { dataset: { step: "minute", dir: "1" }, ownerDocument: h.document }),
+  ];
+  h.queries.set("#al-meridiem .chip", meridiem);
+  h.queries.set(".stepper", steppers);
+  h.queries.set("#al-days button", Array.from({ length: 7 }, (_, d) => Object.assign(new Element("button"), { dataset: { day: String(d) } })));
+  h.queries.set("#al-repeat-presets .chip", ["once", "weekdays", "weekends", "daily"].map(r => Object.assign(new Element("button"), { dataset: { repeat: r } })));
+  h.evaluate('clockNow = {hour: 6, minute: 0}; state.stations = []; state.settings.clock24h = false; wire()');
+
+  h.evaluate("openAlarmEditor(null)");
+  await h.el("#alarm-editor").dispatch("submit");
+  assert.equal(h.el("#al-station").getAttribute("aria-invalid"), "true");
+  assert.equal(h.el("#al-station").getAttribute("aria-describedby"), "al-sourcenote");
+  const stationError = h.el("#al-sourcenote").textContent;
+  assert.match(stationError, /add a station/i);
+
+  h.el("#al-hour").value = "2x";
+  await h.el("#al-hour").dispatch("blur");
+  assert.equal(h.el("#al-hour").getAttribute("aria-invalid"), "true");
+  assert.equal(h.el("#al-hour").getAttribute("aria-describedby"), "al-time-note");
+  assert.match(h.el("#al-time-note").textContent, /1 to 12/);
+  assert.equal(h.el("#al-sourcenote").textContent, stationError);
+  assert.equal(h.el("#al-station").getAttribute("aria-invalid"), "true");
+
+  await meridiem[1].dispatch("click");
+  assert.equal(h.el("#al-hour").value, "2x");
+  assert.equal(meridiem[1].getAttribute("aria-pressed"), "true");
+  await steppers[0].dispatch("click");
+  assert.equal(h.el("#al-hour").value, "2x");
+  await h.el("#alarm-editor").dispatch("submit");
+  assert.equal(h.calls.some(c => c.command === "save_alarms"), false);
+});
+
+test("clock24h toggle validates drafts in the old format before converting or revalidating", async () => {
+  const afternoon = {
+    id: "afternoon",
+    label: "Afternoon",
+    hour: 14,
+    minute: 30,
+    days: [],
+    enabled: true,
+    source: { kind: "station", stationId: "radio" },
+  };
+  let nativeAlarms = [{ ...afternoon }];
+  let nativeSettings = { clock24h: true };
+  const savedPayloads = [];
+  const { h } = editorHarness({
+    invoke: (command, args) => {
+      if (command === "save_alarms") {
+        nativeAlarms = args.alarms.map((alarm) => ({ ...alarm }));
+        savedPayloads.push(nativeAlarms);
+        return true;
+      }
+      if (command === "save_settings") {
+        nativeSettings = { ...args.settings };
+        return true;
+      }
+      if (command === "get_state") {
+        return {
+          stations: [{ id: "radio", name: "Morning radio" }],
+          alarms: nativeAlarms,
+          settings: nativeSettings,
+        };
+      }
+    },
+  });
+  const meridiem = ["am", "pm"].map((ampm) => {
+    const button = new Element("button");
+    button.dataset.ampm = ampm;
+    return button;
+  });
+  const clockRow = new Element("div");
+  clockRow.dataset.setting = "clock24h";
+  const clockLabel = new Element("span");
+  clockLabel.textContent = "24-hour clock";
+  const clockSwitch = new Element("input");
+  clockSwitch.classList.add("sw");
+  clockSwitch.checked = true;
+  clockRow.append(clockLabel, clockSwitch);
+  h.queries.set("#al-meridiem .chip", meridiem);
+  h.queries.set(".settings .row", [clockRow]);
+  h.context.initialAlarms = nativeAlarms;
+  h.evaluate("state.alarms = initialAlarms; state.settings.clock24h = true; wire()");
+
+  h.evaluate("openAlarmEditor(null)");
+  h.el("#al-station").value = "radio";
+  h.el("#al-hour").value = "2x";
+  clockSwitch.checked = false;
+  await clockSwitch.dispatch("change");
+  assert.equal(h.el("#al-hour").value, "2x");
+  assert.equal(h.el("#al-meridiem").hidden, false);
+  assert.equal(h.el("#al-hour").getAttribute("aria-invalid"), "true");
+  assert.match(h.el("#al-time-note").textContent, /1 to 12/);
+  await h.el("#alarm-editor").dispatch("submit");
+  assert.equal(savedPayloads.length, 0);
+
+  h.el("#al-hour").value = "13";
+  clockSwitch.checked = true;
+  await clockSwitch.dispatch("change");
+  assert.equal(h.el("#al-hour").value, "13");
+  assert.equal(h.el("#al-meridiem").hidden, true);
+  assert.equal(h.el("#al-hour").getAttribute("aria-invalid"), "false");
+  assert.equal(h.el("#al-time-note").textContent, "");
+
+  h.el("#al-hour").value = "14";
+  h.el("#al-minute").value = "60";
+  clockSwitch.checked = false;
+  await clockSwitch.dispatch("change");
+  assert.equal(h.el("#al-hour").value, "2");
+  assert.equal(h.el("#al-minute").value, "60");
+  assert.equal(meridiem[1].getAttribute("aria-pressed"), "true");
+  assert.equal(h.el("#al-minute").getAttribute("aria-invalid"), "true");
+  assert.equal(h.el("#al-hour").getAttribute("aria-invalid"), "false");
+
+  h.el("#al-minute").value = "05";
+  await h.el("#alarm-editor").dispatch("submit");
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0][1].hour, 14);
+  assert.equal(savedPayloads[0][1].minute, 5);
+
+  // Settings-switch path: 14:30 in 12h (2:30 PM) -> minute 60 -> switch to 24h -> fix minute 05 -> Save 14:05.
+  await h.evaluate("flushSettings()");
+  h.evaluate("openAlarmEditor(state.alarms[0])");
+  h.el("#al-station").value = "radio";
+  assert.equal(h.el("#al-hour").value, "2");
+  assert.equal(meridiem[1].getAttribute("aria-pressed"), "true");
+  h.el("#al-minute").value = "60";
+  clockSwitch.checked = true;
+  await clockSwitch.dispatch("change");
+  assert.equal(h.el("#al-hour").value, "14");
+  assert.equal(h.el("#al-minute").value, "60");
+  assert.equal(h.el("#al-minute").getAttribute("aria-invalid"), "true");
+  await h.el("#alarm-editor").dispatch("submit");
+  assert.equal(savedPayloads.length, 1);
+  h.el("#al-minute").value = "05";
+  await h.el("#alarm-editor").dispatch("submit");
+  assert.equal(savedPayloads.length, 2);
+  assert.equal(savedPayloads[1][0].id, "afternoon");
+  assert.equal(savedPayloads[1][0].hour, 14);
+  assert.equal(savedPayloads[1][0].minute, 5);
+
+  // settings-updated -> loadState() path: 14:05 in 12h -> minute 60 -> remote toggle to 24h -> fix minute 07 -> Save 14:07.
+  await h.evaluate("flushSettings()");
+  clockSwitch.checked = false;
+  await clockSwitch.dispatch("change");
+  await h.evaluate("flushSettings()");
+  h.evaluate("openAlarmEditor(state.alarms[0])");
+  h.el("#al-station").value = "radio";
+  assert.equal(h.el("#al-hour").value, "2");
+  assert.equal(meridiem[1].getAttribute("aria-pressed"), "true");
+  h.el("#al-minute").value = "60";
+  nativeSettings = { clock24h: true };
+  await h.evaluate("loadState()");
+  assert.equal(h.el("#al-hour").value, "14");
+  assert.equal(h.el("#al-minute").value, "60");
+  assert.equal(h.el("#al-minute").getAttribute("aria-invalid"), "true");
+  h.el("#al-minute").value = "07";
+  await h.el("#alarm-editor").dispatch("submit");
+  assert.equal(savedPayloads.length, 3);
+  assert.equal(savedPayloads[2][0].id, "afternoon");
+  assert.equal(savedPayloads[2][0].hour, 14);
+  assert.equal(savedPayloads[2][0].minute, 7);
+});
+
+test("invalid alarm time fields focus without preventScroll and scroll into view", async () => {
+  const { h } = editorHarness();
+  const focusCalls = [];
+  const scrollCalls = [];
+  const hour = h.el("#al-hour");
+  const baseFocus = hour.focus.bind(hour);
+  hour.focus = (options) => {
+    focusCalls.push(options ?? null);
+    baseFocus(options);
+  };
+  hour.scrollIntoView = (options) => {
+    scrollCalls.push(options ?? null);
+  };
+
+  h.evaluate("openAlarmEditor(null)");
+  h.el("#al-station").value = "radio";
+  focusCalls.length = 0;
+  scrollCalls.length = 0;
+  hour.value = "2x";
+  await h.el("#alarm-editor").dispatch("submit");
+  assert.equal(h.document.activeElement, hour);
+  assert.deepEqual(Array.from(focusCalls), [null]);
+  assert.deepEqual(JSON.parse(JSON.stringify(scrollCalls)), [{ block: "nearest" }]);
 });

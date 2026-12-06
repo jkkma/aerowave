@@ -211,3 +211,69 @@ test("quit after a failed station editor save waits for retry or explicit cancel
   await h.evaluate('handleWindowAction({requestId:"quit-after-cancel"})');
   assert.equal(h.calls.filter(call => call.command === "complete_window_action")[2].args.saved, true);
 });
+
+test("station editor rejects whitespace-only fields and updates saved position via Saved position select", async () => {
+  const second = { id: "second", name: "Second", url: "https://radio.test/two", tag: "", favorite: false };
+  let stored = [clone(original), clone(second)];
+  const h = createHarness({ invoke: (command, args) => {
+    if (command === "save_stations") stored = clone(args.stations);
+  } });
+  h.context.initial = clone(stored);
+  h.evaluate("state.stations = initial; wire(); renderStations()");
+
+  h.evaluate("openStationEditor(null)");
+  h.el("#st-name").value = "   ";
+  h.el("#st-url").value = "https://radio.test/new";
+  await h.el("#station-editor").dispatch("submit");
+  assert.equal(h.calls.some(c => c.command === "save_stations"), false);
+  assert.equal(h.el("#st-name").getAttribute("aria-invalid"), "true");
+  assert.equal(h.el("#st-name").getAttribute("aria-describedby"), "st-note");
+  assert.equal(h.document.activeElement, h.el("#st-name"));
+
+  h.el("#st-name").value = "Fixed";
+  await h.el("#st-name").dispatch("input");
+  assert.equal(h.el("#st-name").getAttribute("aria-invalid"), "false");
+  assert.equal(h.el("#st-name").getAttribute("aria-describedby"), null);
+
+  h.el("#st-url").value = "   ";
+  await h.el("#station-editor").dispatch("submit");
+  assert.equal(h.el("#st-url").getAttribute("aria-invalid"), "true");
+  assert.equal(h.el("#st-url").getAttribute("aria-describedby"), "st-url-hint st-note");
+  assert.equal(h.document.activeElement, h.el("#st-url"));
+
+  h.evaluate("closeStationEditor()");
+  h.evaluate("openStationEditor(state.stations[1])");
+  assert.equal(h.el("#st-position-row").hidden, false);
+  h.el("#st-position").value = "0";
+  await h.el("#station-editor").dispatch("submit");
+  assert.deepEqual(clone(h.evaluate("state.stations.map(s => s.id)")), ["second", "saved"]);
+  assert.deepEqual(stored.map(s => s.id), ["second", "saved"]);
+});
+
+test("editing only a station name while a reorder is pending preserves the new order", async () => {
+  const moveSave = deferred();
+  const a = { id: "a", name: "A", url: "https://radio.test/a", tag: "", favorite: false };
+  const b = { id: "b", name: "B", url: "https://radio.test/b", tag: "", favorite: false };
+  const c = { id: "c", name: "C", url: "https://radio.test/c", tag: "", favorite: false };
+  let writes = 0;
+  let stored = clone([a, b, c]);
+  const h = createHarness({ invoke: (command, args) => {
+    if (command !== "save_stations") return;
+    if (++writes === 1) return moveSave.promise.then(() => { stored = clone(args.stations); });
+    stored = clone(args.stations);
+  } });
+  h.context.initial = clone(stored);
+  h.evaluate("state.stations = initial; wire(); renderStations()");
+
+  const pendingMove = h.evaluate('moveStation("b", "c", true)');
+  await flush();
+  h.evaluate("openStationEditor(state.stations[1])");
+  h.el("#st-name").value = "B updated";
+  const pendingEdit = h.el("#station-editor").dispatch("submit");
+  moveSave.resolve();
+  await Promise.all([pendingMove, pendingEdit]);
+
+  assert.deepEqual(clone(h.evaluate("state.stations.map(s => s.id)")), ["a", "c", "b"]);
+  assert.deepEqual(stored.map(s => s.id), ["a", "c", "b"]);
+  assert.equal(stored[2].name, "B updated");
+});

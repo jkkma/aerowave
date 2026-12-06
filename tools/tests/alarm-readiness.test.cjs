@@ -235,3 +235,17 @@ test("fresh storage recovery supersedes an old startup load error", async () => 
   assert.doesNotMatch(results(h), /Recovery needed/);
   assert.match(results(h), /Backup folder · Files found/);
 });
+
+test("readiness and Android sync fall back cleanly when structuredClone is unavailable", async () => {
+  const h = harness({
+    android: true,
+    invoke: command => command.endsWith("|sync_alarms")
+      ? { revision: 2, initialized: true, alarms: [alarm], next, permissions }
+      : undefined,
+  });
+  h.evaluate("structuredClone = undefined");
+  await h.evaluate("alarmReadiness.refresh()");
+  assert.match(results(h), /Saved settings · Readable/);
+  await h.evaluate("syncAndroidAlarms(false)");
+  assert.equal(h.calls.some(c => c.command.endsWith("|sync_alarms")), true);
+});

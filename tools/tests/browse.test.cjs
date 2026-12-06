@@ -1867,3 +1867,31 @@ test("stream comparison folds only ASCII case, as the backend's stream key does"
   assert.equal(h.evaluate('sameStream("https://radio.test?station=A", "https://radio.test/?station=A")'), true);
   assert.equal(h.evaluate('sameStream("https://radio.test?station=A", "https://radio.test//?station=A")'), false);
 });
+
+test("Browse More preserves existing row nodes while loading and appending new stations", async () => {
+  const secondPage = deferred();
+  let page = 0;
+  const h = browseHarness(() => ++page === 1
+    ? { offered: 40, hasMore: true, stations: [directoryStation("Alpha", "https://alpha.test/live")] }
+    : secondPage.promise);
+  seedSelects(h);
+  await h.evaluate("browseSearch(false)");
+
+  const list = h.el("#browse-list");
+  const firstRow = list.children.find(row => row.classList.contains("browse-row"));
+  const loading = list.querySelector(".browse-more").dispatch("click");
+  await flush();
+  assert.strictEqual(list.children.find(row => row.classList.contains("browse-row")), firstRow);
+  assert.equal(list.querySelector(".browse-more").disabled, true);
+
+  secondPage.resolve({
+    offered: 1,
+    hasMore: false,
+    stations: [directoryStation("Beta", "https://beta.test/live")],
+  });
+  await loading;
+  const rows = list.children.filter(row => row.classList.contains("browse-row"));
+  assert.equal(rows.length, 2);
+  assert.strictEqual(rows[0], firstRow);
+  assert.equal(rows[1].querySelector("b").textContent, "Beta");
+});

@@ -766,3 +766,30 @@ test("Alt+Arrow moves a focused play row without starting playback", async () =>
   assert.deepEqual(savedIds(h), ["one", "two", "three"]);
   assert.equal(stationWrites(h).length, 2);
 });
+
+test("station drag ignores pointercancel and lostpointercapture from another pointerId", async () => {
+  const h = libraryHarness({ stations: [station("one", "One"), station("two", "Two")] });
+  const list = h.el("#station-list");
+  let captured = null;
+  list.setPointerCapture = (id) => { captured = id; };
+  list.hasPointerCapture = (id) => captured === id;
+  list.releasePointerCapture = () => { captured = null; };
+  list.getBoundingClientRect = () => ({ left: 0, right: 200, top: 0, bottom: 80, height: 80 });
+  rows(h).forEach((row, index) => {
+    row.getBoundingClientRect = () => ({ top: index * 40, bottom: (index + 1) * 40, height: 40 });
+  });
+  const play = rows(h)[1].querySelector(".station-play");
+  const primary = { pointerType: "mouse", button: 0, buttons: 1, pointerId: 10, clientX: 10 };
+  await play.dispatch("pointerdown", { ...primary, clientY: 60 });
+  await list.dispatch("pointermove", { ...primary, clientY: 10 });
+  assert.equal(captured, 10);
+
+  await list.dispatch("pointercancel", { pointerId: 99 });
+  await list.dispatch("lostpointercapture", { pointerId: 99 });
+  assert.equal(captured, 10);
+  assert.equal(list.classList.contains("reordering"), true);
+
+  await list.dispatch("pointerup", { ...primary, clientY: 10 });
+  await flush();
+  assert.deepEqual(savedIds(h), ["two", "one"]);
+});
