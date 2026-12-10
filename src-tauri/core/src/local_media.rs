@@ -1,9 +1,18 @@
-//! HTTP details shared by the loopback relay and its local-file responses.
+//! HTTP details shared by the loopback relay and its local media responses.
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RequestKind {
+    Station,
+    File,
+    Artwork,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Request {
     pub token: String,
-    pub file: bool,
+    pub kind: RequestKind,
     pub range: Option<String>,
 }
 
@@ -19,10 +28,12 @@ pub fn request(head: &str) -> Option<Request> {
     if !matches!(parts.next()?, "HTTP/1.0" | "HTTP/1.1") || parts.next().is_some() {
         return None;
     }
-    let (file, token) = if let Some(token) = path.strip_prefix("/f/") {
-        (true, token)
-    } else {
-        (false, path.strip_prefix("/s/")?)
+    let (prefix, token) = path.strip_prefix('/')?.split_once('/')?;
+    let kind = match prefix {
+        "s" => RequestKind::Station,
+        "f" => RequestKind::File,
+        "art" => RequestKind::Artwork,
+        _ => return None,
     };
     if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -57,9 +68,27 @@ pub fn request(head: &str) -> Option<Request> {
     }
     Some(Request {
         token: token.to_string(),
-        file,
+        kind,
         range,
     })
+}
+
+/// Bound the PNG header before letting the native decoder allocate pixels.
+/// The player has already decoded its source and encoded a small PNG thumbnail.
+pub fn artwork_png(picture: &str) -> Option<Vec<u8>> {
+    const MAX_BYTES: usize = 512 * 1024;
+    const MAX_ENCODED: usize = ((MAX_BYTES + 2) / 3) * 4;
+    let encoded = picture.strip_prefix("data:image/png;base64,")?;
+    if encoded.len() > MAX_ENCODED {
+        return None;
+    }
+    let bytes = STANDARD.decode(encoded).ok()?;
+    if bytes.len() > MAX_BYTES || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR") {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
+    let height = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
+    ((1..=256).contains(&width) && (1..=256).contains(&height)).then_some(bytes)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -148,7 +177,7 @@ mod tests {
                 request(&head),
                 Some(Request {
                     token: TOKEN.to_string(),
-                    file: true,
+                    kind: RequestKind::File,
                     range: Some("bytes=2-4".to_string())
                 })
             );
@@ -164,13 +193,41 @@ mod tests {
         ] {
             assert!(request(&head).is_none(), "{head}");
         }
-        assert!(
-            !request(&format!(
+        assert_eq!(
+            request(&format!(
                 "GET /s/{TOKEN} HTTP/1.1\r\nHost: localhost\r\n\r\n"
             ))
             .unwrap()
-            .file
+            .kind,
+            RequestKind::Station
         );
+        assert_eq!(
+            request(&format!(
+                "GET /art/{TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:4321\r\n\r\n"
+            ))
+            .unwrap()
+            .kind,
+            RequestKind::Artwork
+        );
+        assert!(request(&format!(
+            "GET /art/{TOKEN} HTTP/1.1\r\nHost: attacker.test\r\n\r\n"
+        ))
+        .is_none());
+    }
+
+    #[test]
+    fn artwork_header_requires_a_bounded_png_canvas() {
+        let png = |width: u32, height: u32| {
+            let mut header = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+            header.extend(width.to_be_bytes());
+            header.extend(height.to_be_bytes());
+            format!("data:image/png;base64,{}", STANDARD.encode(header))
+        };
+        assert!(artwork_png(&png(256, 128)).is_some());
+        assert!(artwork_png(&png(257, 1)).is_none());
+        assert!(artwork_png(&png(1, 0)).is_none());
+        assert!(artwork_png("data:image/png;base64,aW1hZ2U=").is_none());
+        assert!(artwork_png(&format!("data:image/png;base64,{}", "A".repeat(700_000))).is_none());
     }
 
     #[test]

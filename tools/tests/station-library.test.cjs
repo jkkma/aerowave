@@ -227,6 +227,96 @@ test("an unsaved case-sensitive mount keeps its playback URL through Recent and 
   assert.deepEqual(jsonClone(stationWrites(h).at(-1).args.stations).map(s => s.url), [lower.url, "https://radio.test/LIVE"]);
 });
 
+test("a new Browse preview does not inherit the saved ID for a previously retuned mount", async () => {
+  const saved = station("saved", "Retuned station", { url: "https://radio.test/mount" });
+  const old = { ...saved, name: "Old station", url: "https://radio.test/Mount" };
+  const h = libraryHarness({ stations: [saved], recentStations: [old] });
+  h.context.directoryRow = { name: "Upper mount", url: old.url };
+  h.evaluate("previewBrowse(directoryRow)");
+  await flush();
+  h.audios[0].readyState = 4;
+  h.audios[0].currentTime = 1;
+  await h.audios[0].dispatch("timeupdate");
+  await h.el("#station-recent").dispatch("click");
+  assert.deepEqual(rowNames(h), ["Upper mount", saved.name]);
+  assert.notEqual(rowIds(h)[0], saved.id);
+  assert.ok(rows(h)[0].querySelector(".station-save-recent"));
+});
+
+for (const address of ["resolvedUrl", "alias"]) {
+  test(`Browse preview uses a saved ${address} match in Recent while tuning the selected URL`, async () => {
+    const directoryRow = { name: "Directory name", url: "HTTP://Radio.test/Listen.pls",
+      resolvedUrl: "https://cdn.test/Mount?check=one", aliases: ["https://alias.test/Listen/"] };
+    const saved = station("saved", "My station", {
+      url: address === "resolvedUrl" ? directoryRow.resolvedUrl : directoryRow.aliases[0],
+    });
+    const duplicate = station("earlier", "Older discovery", { url: directoryRow.url });
+    const h = libraryHarness({ stations: [saved], recentStations: [duplicate, saved] });
+    h.context.directoryRow = directoryRow;
+    h.evaluate("browseResults = [directoryRow]; renderBrowse()");
+    const browse = h.el("#browse-list").querySelector(".browse-row");
+    assert.equal(browse.querySelector(".browse-save").textContent, "Saved");
+    await browse.querySelector(".browse-listen").dispatch("click");
+    await flush();
+    assert.equal(h.evaluate("player.source.url"), directoryRow.url);
+    assert.ok(h.calls.some(({ command, args }) => command === "probe_stream" && args.url === directoryRow.url));
+
+    h.audios[0].readyState = 4;
+    h.audios[0].currentTime = 1;
+    await h.audios[0].dispatch("timeupdate");
+    await h.el("#station-recent").dispatch("click");
+    assert.deepEqual(rowNames(h), [saved.name]);
+    assert.deepEqual(jsonClone(h.evaluate("recentStations()")), [saved]);
+    assert.equal(rows(h)[0].classList.contains("on"), true);
+    assert.equal(rows(h)[0].querySelector(".station-save-recent"), null);
+    assert.equal(stationWrites(h).length, 0);
+  });
+}
+
+test("saving from Browse links a prior unsaved alias in Recent without persisting checked URLs", async () => {
+  const old = station("earlier", "Older discovery", { url: "https://alias.test/Listen" });
+  const h = libraryHarness({ recentStations: [old] });
+  h.context.directoryRow = { name: "Directory name", url: "https://radio.test/Listen.pls",
+    resolvedUrl: "https://cdn.test/Mount?check=one", aliases: [old.url], directoryStreamId: `v2:${"a".repeat(64)}` };
+  await h.evaluate("addBrowseStation(directoryRow)");
+  const [saved] = jsonClone(stationWrites(h).at(-1).args.stations);
+  assert.equal(saved.recentId, old.id);
+  assert.equal(saved.url, h.context.directoryRow.url);
+  assert.equal(saved.directoryStreamId, h.context.directoryRow.directoryStreamId);
+  assert.equal(saved.resolvedUrl, undefined);
+  assert.equal(saved.aliases, undefined);
+
+  const reopened = libraryHarness({ stations: [saved], recentStations: [old] });
+  await reopened.el("#station-recent").dispatch("click");
+  assert.deepEqual(rowIds(reopened), [saved.id]);
+  assert.equal(rows(reopened)[0].querySelector(".station-save-recent"), null);
+});
+
+test("Recent Save links an alias saved while it waits in the station write queue", async () => {
+  const write = deferred();
+  const discovery = station("heard", "Discovery", { url: "https://radio.test/Listen.pls" });
+  const saved = station("saved", "My station", { url: "https://alias.test/Listen" });
+  const h = libraryHarness({ recentStations: [discovery], invoke(command) {
+    if (command === "save_stations") return write.promise;
+  } });
+  h.context.saved = saved;
+  h.context.directoryRow = { name: discovery.name, url: discovery.url, aliases: [saved.url] };
+  h.evaluate("browseResults = [directoryRow]");
+  const adding = h.evaluate("saveStations({ extraStation: saved })");
+  await flush();
+  await h.el("#station-recent").dispatch("click");
+  await rows(h)[0].querySelector(".station-save-recent").dispatch("click");
+  write.resolve();
+  await adding;
+  await h.evaluate("stationSaveTail");
+  await flush();
+  const [linked] = jsonClone(stationWrites(h).at(-1).args.stations);
+  assert.equal(linked.id, saved.id);
+  assert.equal(linked.recentId, discovery.id);
+  assert.equal(h.evaluate("state.stations.length"), 1);
+  assert.deepEqual(rowIds(h), [saved.id]);
+});
+
 test("saving older Recent discoveries converts an oversized genre list to an editor tag", async () => {
   const old = station("listened", "Earlier discovery", { tag: "classical,world music,jazz,ambient,live performances" });
   const h = libraryHarness({ recentStations: [old] });
@@ -497,7 +587,7 @@ test("saving an unsaved recent station waits in the station write queue and uses
   } });
   h.context.staged = staged;
   await h.el("#station-recent").dispatch("click");
-  const first = h.evaluate("saveStations({extraStation:staged,onSuccess:()=>state.stations.push(staged)})");
+  const first = h.evaluate("saveStations({extraStation:staged})");
   await flush();
   assert.equal(h.calls.filter((call) => call.command === "save_stations").length, 1);
 
@@ -570,7 +660,7 @@ test("a queued reorder uses the latest library and preserves a concurrent additi
     if (command === "save_stations" && ++writes === 1) return firstWrite.promise;
   } });
   h.context.staged = staged;
-  const queuedSave = h.evaluate("saveStations({extraStation:staged,onSuccess:()=>state.stations.push(staged)})");
+  const queuedSave = h.evaluate("saveStations({extraStation:staged})");
   await flush();
   rows(h).find((row) => row.dataset.id === "two").querySelector(".station-play").focus();
   const move = h.evaluate('moveStation("two", "one")');

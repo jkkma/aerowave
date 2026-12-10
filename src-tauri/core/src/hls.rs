@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use serde::Deserialize;
 use url::Url;
 
 mod steering;
@@ -10,6 +11,8 @@ pub use steering::{inline_steering_document, steering_identity, Steering};
 const MAX_VARIABLES: usize = 64;
 const MAX_URI_BYTES: usize = 4096;
 const MAX_RESOURCES: usize = 4096;
+pub const MAX_ASSET_LIST_BYTES: usize = 256 * 1024;
+const MAX_ASSET_LIST_ENTRIES: usize = 128;
 
 pub type Variables = HashMap<String, String>;
 
@@ -32,6 +35,7 @@ pub enum ResourceKind {
         stable_id: Option<String>,
     },
     Steering,
+    AssetList,
 }
 
 impl ResourceKind {
@@ -60,6 +64,49 @@ pub fn resource_identity(url: &Url) -> Url {
     crate::network::clear_userinfo(&mut key);
     key.set_fragment(None);
     key
+}
+
+/// hls.js adds these parameters when loading an interstitial asset or list.
+/// All parameters supplied by the broadcaster still identify the resource.
+pub fn interstitial_identity(url: &Url) -> Url {
+    identity_ignoring_query_parameters(url, |name| {
+        matches!(name, "_HLS_primary_id" | "_HLS_start_offset")
+    })
+}
+
+#[derive(Deserialize)]
+struct AssetList {
+    #[serde(rename = "ASSETS")]
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    #[serde(rename = "URI")]
+    uri: String,
+}
+
+pub fn asset_list_urls(body: &[u8], base: &Url) -> Option<Vec<Url>> {
+    if body.len() > MAX_ASSET_LIST_BYTES {
+        return None;
+    }
+    let list: AssetList = serde_json::from_slice(body).ok()?;
+    if list.assets.len() > MAX_ASSET_LIST_ENTRIES {
+        return None;
+    }
+    Some(
+        list.assets
+            .into_iter()
+            .filter_map(|asset| {
+                if asset.uri.trim().is_empty() || asset.uri.len() > MAX_URI_BYTES {
+                    return None;
+                }
+                let url = base.join(&asset.uri).ok()?;
+                crate::network::public_http_destination_allowed(url.scheme(), url.host_str()?)
+                    .then_some(url)
+            })
+            .collect(),
+    )
 }
 
 fn identity_ignoring_query_parameters(url: &Url, ignore: impl Fn(&str) -> bool) -> Url {
@@ -172,9 +219,19 @@ pub fn parse_playlist(
                 }
             }
             "#EXT-X-DATERANGE" => {
-                for (key, uri) in quoted_attributes(value)? {
-                    if matches!(key, "X-ASSET-URI" | "X-ASSET-LIST") {
-                        add_resource(&mut resources, &variables, base, uri, ResourceKind::Media)?;
+                let attributes = quoted_attributes(value)?;
+                if let Some(uri) = attribute(&attributes, "X-ASSET-URI") {
+                    add_resource(&mut resources, &variables, base, uri, ResourceKind::Media)?;
+                }
+                if attribute(&attributes, "CLASS") == Some("com.apple.hls.interstitial") {
+                    if let Some(uri) = attribute(&attributes, "X-ASSET-LIST") {
+                        add_resource(
+                            &mut resources,
+                            &variables,
+                            base,
+                            uri,
+                            ResourceKind::AssetList,
+                        )?;
                     }
                 }
             }
@@ -400,5 +457,38 @@ mod tests {
             playlist_identity(&url).as_str(),
             "https://cdn.example/media.m3u8?x=a%2fb&x=b+z"
         );
+    }
+
+    #[test]
+    fn interstitial_lists_have_a_distinct_kind_and_preserve_signed_parameters() {
+        let base = Url::parse("https://station.example/audio.m3u8").unwrap();
+        let body = "#EXTM3U\n#EXT-X-DATERANGE:ID=\"ad\",CLASS=\"com.apple.hls.interstitial\",X-ASSET-LIST=\"list?token=a%2fb\"\n#EXT-X-DATERANGE:ID=\"other\",X-ASSET-LIST=\"ignored\"\n";
+        let playlist = parse_playlist(body, &base, None, true).unwrap();
+        assert_eq!(playlist.resources.len(), 1);
+        assert!(matches!(playlist.resources[0].kind, ResourceKind::AssetList));
+        let requested = base.join("list?token=a%2fb&_HLS_primary_id=session&_HLS_start_offset=3").unwrap();
+        assert_eq!(interstitial_identity(&requested), playlist.resources[0].url);
+    }
+
+    #[test]
+    fn limits_interstitial_assets_and_ignores_nonpublic_destinations() {
+        let base = Url::parse("https://ads.example/redirected/list").unwrap();
+        let body = br#"{"ASSETS":[
+            {"URI":"https://cdn.example/ad.m3u8", "DURATION":3},
+            {"URI":"local.m3u8", "DURATION":3},
+            {"URI":"http://127.0.0.1/ad.m3u8", "DURATION":3},
+            {"URI":"file:///ad.m3u8", "DURATION":3}
+        ]}"#;
+        let assets = asset_list_urls(body, &base).unwrap();
+        assert_eq!(
+            assets.iter().map(Url::as_str).collect::<Vec<_>>(),
+            ["https://cdn.example/ad.m3u8", "https://ads.example/redirected/local.m3u8"]
+        );
+        assert!(asset_list_urls(br#"{"assets":[]}"#, &base).is_none());
+        let too_many = serde_json::json!({
+            "ASSETS": vec![serde_json::json!({"URI": "ad.m3u8"}); MAX_ASSET_LIST_ENTRIES + 1]
+        });
+        assert!(asset_list_urls(too_many.to_string().as_bytes(), &base).is_none());
+        assert!(asset_list_urls(&vec![b' '; MAX_ASSET_LIST_BYTES + 1], &base).is_none());
     }
 }

@@ -18,6 +18,7 @@ pub mod network;
 pub mod persistence;
 pub mod one_shot;
 pub mod power;
+pub mod radio_clock;
 pub mod ring;
 pub mod schedule;
 pub mod settings;

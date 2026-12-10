@@ -21,12 +21,14 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   after saving succeeds. A failed editor save keeps the draft for retry, and
   quitting waits for pending station writes. Close, Quit, export and restore
   require retrying or cancelling a failed draft. A delayed settings refresh
-  preserves station changes saved while it was waiting.
+  preserves station changes saved while it was waiting. Restoring a setup
+  closes the station editor and cancels its stream test.
 - **Recent** keeps the last 20 stations that actually started playing, newest
-  first, including stations tried in Browse. Unsaved discoveries can be saved
-  from that list. An edited station saved from Recent keeps its link to that
-  history entry. Saved stations reflect their current names and stream URLs
-  after edits. Next and Previous follow the order you started stepping through,
+  first, including stations tried in Browse. When a checked or alternate
+  address matches a saved station, Recent lists that station after the preview
+  plays. Saving a discovery from Recent preserves its history entry. Recent
+  uses a saved station's current name and stream URL after edits. Next and
+  Previous follow the order you started stepping through,
   even as each station that plays moves to the top of Recent. History survives
   restarting the app and travels with backups. A discovery keeps the stream
   path you heard, including its capitalization. Continued playback retries a
@@ -128,9 +130,13 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   whose reader decodes every text frame as UTF-8 whatever the encoding byte
   says and misreads ID3v2.3 frame sizes as synchsafe — either of which turns an
   accented title into rubbish.
-- Now-playing titles are read out of the ICY metadata the server interleaves
-  with the audio, **by the relay, off the connection that is playing** — so a
-  title changes when the song does. The relay asks for `Icy-MetaData: 1` and
+- The relay reads ICY titles from the audio connection. On desktop each title
+  carries its position in the stripped audio, so a startup burst can buffer
+  several songs without advancing the display. MP3 and ADTS AAC use frame
+  durations, including variable-bitrate streams. Other encodings use the
+  station's declared bitrate when available. Without one, the player estimates
+  cue times at 128 kbps and adjusts the estimate from sustained decoder byte
+  progress as the playhead advances. The relay asks for `Icy-MetaData: 1` and
   takes the blocks back out as it copies. Asking for them and *not* stripping
   them is what a relay must never do: the blocks land every `icy-metaint`
   bytes, so a `StreamTitle='...'` ends up mid-MP3 and the decoder gives up —
@@ -152,13 +158,15 @@ Wake up to a radio station, or to a random track out of a folder you point it at
 - HLS text honors UTF-16 byte order and ID3 frame flags before decoding. Song
   information follows its Settings switch on every playback path, and desktop
   media controls receive the same current title and station image as the page.
-- Station artwork is decoded before its address is remembered. A failed saved
-  logo can fall back to another directory entry for the same submitted or resolved
-  stream URL; a shared station name alone is not a match. The directory's lookup
-  by URL only searches the addresses people submitted, not its own resolved
-  ones, so the fallback works for stations saved under their submitted address. Temporary lookup failures
-  retry with a bounded delay. Artwork requests validate public destinations,
-  DNS answers and redirects, using the same direct-connection rules as HLS.
+- Browse keeps alternate artwork from submissions that resolve to the same
+  stream. Artwork is decoded before it becomes the station's saved logo or
+  updates its Recent entry. Lookup can use the mount reached after a reconnect.
+  The directory's by-URL lookup searches submitted addresses, so artwork on a
+  resolved URL is discoverable there when that address was submitted too.
+  Transient thumbnail failures retry while the row stays visible, and a new
+  search cancels work for rows it replaced. Artwork requests validate public
+  destinations, DNS answers and redirects using the same direct-connection
+  rules as HLS.
 - Directory artwork lookups use public station URLs without credentials, query
   strings or fragments. They skip local addresses and check the DNS answers
   before sending a URL to the directory.
@@ -261,9 +269,11 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   differs from the submitted one beyond the scheme. The player follows the
   submitted playlist or redirect itself, so it gets a fresh address each time.
   The resolved address still identifies the stream when duplicates are compared.
-  A station saved under it by an earlier version still shows as saved. New
-  saves keep an identifier for stable directory addresses so that alternate
-  submissions also show as saved when they turn up in another search.
+  A station saved under the checked or an alternate address still shows as saved.
+  New saves keep a case-sensitive identifier for the checked address so that
+  alternate submissions can show as saved in a different search. Older
+  identifiers still match where they identify a single stream. Older hashes
+  for case-sensitive paths need a submitted, checked or alternate URL match.
 - Country, genre, format and bitrate are directly available beside the search.
   Format and bitrate use separate, side-by-side dropdowns. Applied filters can
   be removed one at a time, and Clear all starts over. The results count says how many stations
@@ -340,7 +350,7 @@ Wake up to a radio station, or to a random track out of a folder you point it at
 - Duplicate submissions are collapsed twice over: within a page as it arrives,
   and again against everything already on screen, so pressing MORE cannot bring
   back a stream you are already looking at. Matching is on the stream URL,
-  normalised for case, a trailing slash and the scheme, since the same stream
+  normalised for host case, a trailing slash and the scheme, since the same stream
   is often submitted under two names — and more often under one name with
   `http` and `https`. Of 5000 entries sampled, dropping the scheme merged 61
   pairs the whole URL kept apart and the trailing slash one more; a default
@@ -349,8 +359,10 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   pass over what is already on screen — have to read a URL the same way, or a
   row one of them collapsed reappears from another. A shared submitted or
   resolved address links duplicate entries, including submissions whose
-  checked addresses carry different temporary tokens. All three fold ASCII case in
-  the host and path while preserving case-sensitive query selectors.
+  checked addresses carry different temporary tokens. All three preserve
+  capitalization in stream paths, logins and query selectors. Hex digits in
+  path or login percent escapes are equivalent across case. `/Mount` and
+  `/mount` can serve different channels on the same host.
 - **Which duplicate survives is decided by votes**, not by whichever the
   directory sorted first. `radio.plaza.one/ogg` is filed both as "Nightwave
   Plaza" (171 votes) and as "Vaporwave" (379); ordered by name the first won,

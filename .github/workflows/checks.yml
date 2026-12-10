@@ -96,6 +96,22 @@ jobs:
       # while runnable Rust regression tests belong in aerowave-core.
       - name: Compile-check the workspace without packaging or launching the app
         run: cargo +stable check --manifest-path src-tauri/Cargo.toml --workspace --locked
+      - name: Install Linux media-session test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install --no-install-recommends -y \
+            dbus-daemon gir1.2-webkit2-4.1 gstreamer1.0-plugins-good gvfs-backends \
+            pulseaudio pulseaudio-utils python3-gi xauth xvfb
+      - name: Verify Linux MPRIS artwork on a private session bus
+        if: runner.os == 'Linux'
+        run: |
+          cargo +stable build --manifest-path src-tauri/Cargo.toml --locked --example networkcheck
+          timeout 90s dbus-run-session -- xvfb-run -a bash -eu -c '
+            pulseaudio --start --exit-idle-time=-1
+            pactl load-module module-null-sink sink_name=aerowave-ci
+            PULSE_SINK=aerowave-ci /usr/bin/python3 -B tools/checks/linux_media_artwork.py \
+              src-tauri/target/debug/examples/networkcheck
+          '
 
   prerelease-0-16-0:
     name: Publish Windows 0.16.0 prerelease

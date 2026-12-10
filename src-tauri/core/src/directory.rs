@@ -6,6 +6,7 @@
 //! `url_resolved`. None of that needs the network, so it lives here where it
 //! can be tested.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
@@ -241,6 +242,28 @@ pub fn playable_url(url: &str, resolved: &str) -> Option<String> {
     first_http_url([resolved, url])
 }
 
+pub const MAX_STATION_ARTWORK_URLS: usize = 8;
+
+pub fn is_station_artwork_url(address: &str) -> bool {
+    address.len() <= 4096 && parse_http_url(address).is_some()
+}
+
+/// Keep a small, ordered set of distinct artwork addresses for one stream.
+pub fn station_artwork_urls<'a>(addresses: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut urls = Vec::new();
+    for address in addresses {
+        let address = address.trim();
+        if is_station_artwork_url(address) && !urls.iter().any(|url| url == address)
+        {
+            urls.push(address.to_owned());
+            if urls.len() == MAX_STATION_ARTWORK_URLS {
+                break;
+            }
+        }
+    }
+    urls
+}
+
 /// The address to play and to save: the one that was submitted.
 ///
 /// `url_resolved` is wherever the directory's checker last ended up, and that
@@ -375,31 +398,41 @@ pub fn is_hostname(name: &str) -> bool {
 /// all, so neither is done - a normalisation that never fires is only a way
 /// to collapse two stations that were never the same.
 ///
-/// The path is lower-cased along with the host: the same stream is filed as
-/// `LOS40.mp3` and `Los40.mp3`. A query can contain a case-sensitive stream
-/// selector or signature, so keep it verbatim.
+/// The host folds ASCII case. The path, userinfo and query can distinguish
+/// streams on the same server, so retain their case.
 pub fn stream_key(url: &str) -> String {
     let url = url.trim();
     let (address, suffix) = url.split_at(url.find(['?', '#']).unwrap_or(url.len()));
-    let lower = address.to_ascii_lowercase();
-    let bare = match lower.strip_prefix("https://") {
-        Some(rest) => rest,
-        None => lower.strip_prefix("http://").unwrap_or(lower.as_str()),
-    };
-    if suffix.is_empty() {
-        bare.trim_end_matches('/').to_string()
+    let bare = address.split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        .map_or(address, |(_, rest)| rest);
+    let (authority, path) = bare.split_at(bare.find(['/', '\\']).unwrap_or(bare.len()));
+    let (userinfo, host) = authority.split_at(authority.rfind('@').map_or(0, |at| at + 1));
+    let path = if suffix.is_empty() {
+        path.trim_end_matches('/')
+    } else if suffix.starts_with('?') && path == "/" {
+        // HTTP sends "/" for an omitted root slash.
+        ""
     } else {
-        // HTTP sends "/" for an omitted root slash. Keep non-root paths and
-        // the query selector verbatim as they may identify another stream.
-        let bare = if suffix.starts_with('?') {
-            bare.strip_suffix('/')
-                .filter(|authority| !authority.is_empty() && !authority.contains('/'))
-                .unwrap_or(bare)
-        } else {
-            bare
-        };
-        format!("{bare}{suffix}")
+        path
+    };
+    let userinfo = fold_percent_escapes(userinfo);
+    let path = fold_percent_escapes(path);
+    format!("{userinfo}{}{path}{suffix}", host.to_ascii_lowercase())
+}
+
+fn fold_percent_escapes(component: &str) -> Cow<'_, str> {
+    if !component.contains('%') {
+        return Cow::Borrowed(component);
     }
+    let mut bytes = component.as_bytes().to_vec();
+    for start in 0..bytes.len().saturating_sub(2) {
+        let escape = &mut bytes[start..start + 3];
+        if escape[0] == b'%' && escape[1..].iter().all(u8::is_ascii_hexdigit) {
+            escape[1..].make_ascii_lowercase();
+        }
+    }
+    Cow::Owned(String::from_utf8(bytes).expect("folding ASCII hex digits preserves UTF-8"))
 }
 
 /// Both URLs can establish identity. Directory checks can add a rotating
@@ -459,7 +492,7 @@ impl<'a> DirectoryStreamGroups<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct DirectoryStreamIdentity {
     pub id: String,
-    pub legacy_id: Option<String>,
+    pub legacy_ids: Vec<String>,
 }
 
 /// The current identifier used for a new save.
@@ -486,20 +519,27 @@ pub fn directory_stream_identity(url: &str, resolved_url: &str) -> Option<Direct
         return None;
     }
     let key = stream_key(address);
-    // Before the root forms were merged, a slash before the query affected
-    // the persisted hash. Recognize that old hash even when the directory
-    // now reports the form with an omitted slash.
-    let legacy_id = key
-        .split_once('?')
-        .filter(|(authority, _)| !authority.contains('/'))
-        .map(|(authority, query)| format!("{:x}", Sha256::digest(format!("{authority}/?{query}"))));
+    // The old hash folded path case and cannot tell /Mount from /mount.
+    // It can still identify another submission when the path had no ASCII
+    // letters to fold. A root query can also have the older explicit slash.
+    let root_query = key.split_once('?');
+    let address = root_query.map_or(key.as_str(), |(address, _)| address);
+    let path = address.split_once(['/', '\\']).map_or("", |(_, path)| path);
+    let mut legacy_ids = Vec::new();
+    if !path.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+        legacy_ids.push(format!("{:x}", Sha256::digest(&key)));
+        if let Some((authority, query)) = root_query.filter(|_| !address.contains(['/', '\\'])) {
+            legacy_ids.push(format!("{:x}", Sha256::digest(format!("{authority}/?{query}"))));
+        }
+    }
     Some(DirectoryStreamIdentity {
-        id: format!("{:x}", Sha256::digest(key)),
-        legacy_id,
+        id: format!("v2:{:x}", Sha256::digest(key)),
+        legacy_ids,
     })
 }
 
 pub fn is_directory_stream_id(value: &str) -> bool {
+    let value = value.strip_prefix("v2:").unwrap_or(value);
     value.len() == 64 && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -865,7 +905,7 @@ mod tests {
     #[test]
     fn directory_stream_identity_matches_wrappers_without_storing_the_checked_address() {
         let first = directory_stream_id("http://first.example/listen?id=1", "http://cdn.example/Live");
-        let second = directory_stream_id("https://second.example/live.m3u", "https://cdn.example/live/");
+        let second = directory_stream_id("https://second.example/live.m3u", "https://CDN.example/Live/");
         assert_eq!(first, second);
         assert!(first.as_deref().is_some_and(is_directory_stream_id));
         assert_ne!(first, directory_stream_id("http://cdn.example/other", ""));
@@ -875,14 +915,15 @@ mod tests {
     fn directory_stream_identity_matches_exact_queries_and_distinguishes_selectors() {
         let plain = "https://cdn.example/live";
         let first = directory_stream_id("https://first.example/tune?id=1", "https://cdn.example/Live?station=A");
-        let duplicate = directory_stream_id("https://second.example/tune?id=2", "http://cdn.example/live?station=A");
+        let duplicate = directory_stream_id("https://second.example/tune?id=2", "http://cdn.example/Live?station=A");
         assert!(first.as_deref().is_some_and(is_directory_stream_id));
         assert_eq!(first, duplicate);
         for address in [
-            "https://cdn.example/live?station=B",
-            "https://cdn.example/live?station=a",
-            "https://cdn.example/live?Station=A",
-            "https://cdn.example/live?station=A/",
+            "https://cdn.example/Live?station=B",
+            "https://cdn.example/Live?station=a",
+            "https://cdn.example/Live?Station=A",
+            "https://cdn.example/Live?station=A/",
+            "https://cdn.example/live?station=A",
             plain,
         ] {
             assert_ne!(first, directory_stream_id(plain, address), "{address}");
@@ -900,11 +941,26 @@ mod tests {
 
         let identity = directory_stream_identity(submitted, omitted).unwrap();
         assert_eq!(Some(&identity), directory_stream_identity(submitted, explicit).as_ref());
-        assert_eq!(identity.id, format!("{:x}", Sha256::digest("cdn.example?station=A")));
+        assert_eq!(identity.id, format!("v2:{:x}", Sha256::digest("cdn.example?station=A")));
         assert_eq!(
-            identity.legacy_id,
-            Some(format!("{:x}", Sha256::digest("cdn.example/?station=A")))
+            identity.legacy_ids,
+            [
+                format!("{:x}", Sha256::digest("cdn.example?station=A")),
+                format!("{:x}", Sha256::digest("cdn.example/?station=A")),
+            ]
         );
+    }
+
+    #[test]
+    fn directory_stream_ids_do_not_offer_an_ambiguous_case_folded_legacy_match() {
+        let wrapper = "https://wrapper.example/radio.m3u";
+        let upper = directory_stream_identity(wrapper, "https://cdn.example/Mount").unwrap();
+        let lower = directory_stream_identity(wrapper, "https://cdn.example/mount").unwrap();
+        assert_ne!(upper.id, lower.id);
+        assert!(upper.legacy_ids.is_empty());
+        assert!(lower.legacy_ids.is_empty());
+        let numeric = directory_stream_identity(wrapper, "https://cdn.example/8000").unwrap();
+        assert_eq!(numeric.legacy_ids, [format!("{:x}", Sha256::digest("cdn.example/8000"))]);
     }
 
     #[test]
@@ -1005,10 +1061,23 @@ mod tests {
     }
 
     #[test]
-    fn a_trailing_slash_and_a_capital_do_not_make_a_second_station() {
-        assert_eq!(stream_key("http://a.example/live/"), stream_key("http://a.example/live"));
-        assert_eq!(stream_key("http://a.example/LOS40.mp3"), stream_key("http://a.example/los40.mp3"));
+    fn a_trailing_slash_and_a_host_capital_do_not_make_a_second_station() {
+        assert_eq!(stream_key("HTTP://A.example/Live/"), stream_key("https://a.example/Live"));
         assert_eq!(stream_key("  http://a.example/live  "), stream_key("http://a.example/live"));
+    }
+
+    #[test]
+    fn path_and_userinfo_case_keep_distinct_stream_keys() {
+        let upper = stream_key("HTTP://DJ:Pass@Radio.example/Mount");
+        assert_eq!(upper, stream_key("https://DJ:Pass@radio.example/Mount/"));
+        assert_eq!(stream_key("https://radio.example/%C3%96"), stream_key("https://radio.example/%c3%96"));
+        for url in [
+            "https://DJ:Pass@radio.example/mount",
+            "https://dj:Pass@radio.example/Mount",
+            "https://DJ:pass@radio.example/Mount",
+        ] {
+            assert_ne!(upper, stream_key(url), "{url}");
+        }
     }
 
     #[test]
@@ -1152,6 +1221,29 @@ mod tests {
         assert_eq!(tally.countries["DE"].1, 1);
         assert_eq!(tally.codecs[0], 1);
         assert_eq!(tally.bitrates[4], 1);
+    }
+
+    #[test]
+    fn facets_count_case_distinct_mounts_and_collapse_exact_aliases() {
+        let entries = [
+            ("http://first.example/playlist", "https://radio.example/Mount"),
+            ("https://second.example/playlist", "https://radio.example/mount"),
+            ("https://alias.example/playlist", "http://RADIO.example/Mount/"),
+        ];
+        let tally = tally_directory_facets(entries.map(|(url, resolved_url)| DirectoryFacetEntry {
+            url,
+            resolved_url,
+            name: "Station",
+            tags: "jazz",
+            country_code: "DE",
+            country_name: "Germany",
+            codec: "MP3",
+            bitrate: 128,
+        }));
+        assert_eq!(tally.tags["jazz"], 2);
+        assert_eq!(tally.countries["DE"].1, 2);
+        assert_eq!(tally.codecs[0], 2);
+        assert_eq!(tally.bitrates[4], 2);
     }
 
     #[test]

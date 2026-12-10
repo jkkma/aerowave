@@ -314,6 +314,10 @@ pub struct FirePayload {
     pub kind: String,
     /// Stream URL, for `kind == "station"`.
     pub url: Option<String>,
+    pub station_id: Option<String>,
+    pub logo: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artwork_urls: Vec<String>,
     /// Absolute file path, for `kind == "folder"`.
     pub path: Option<String>,
     /// The folder that path came from, when it is the alarm's own. Lets the
@@ -365,7 +369,8 @@ impl FirePayload {
             occurrence_id: occurrence_id.to_string(),
             alarm_id: alarm.id.clone(), label: alarm.label.clone(),
             hour: alarm.hour, minute: alarm.minute, trigger: trigger.into(),
-            kind: "none".into(), url: None, path: None, folder: None,
+            kind: "none".into(), url: None, station_id: None, logo: None,
+            artwork_urls: Vec::new(), path: None, folder: None,
             title: None, volume: alarm.volume, fade_secs: alarm.fade_secs,
             snooze_mins: alarm.snooze_mins, auto_stop_mins: alarm.auto_stop_mins,
             auto_stop_remaining_ms: None,
@@ -401,6 +406,9 @@ fn begin_source(app: &AppHandle, alarm: &Alarm, trigger: &str, generation: u64) 
     if let Some(station) = station {
         payload.kind = "station".into();
         payload.url = Some(station.url);
+        payload.station_id = Some(station.id);
+        payload.logo = Some(station.logo);
+        payload.artwork_urls = station.artwork_urls;
         payload.title = Some(station.name);
         return Ok(payload);
     }

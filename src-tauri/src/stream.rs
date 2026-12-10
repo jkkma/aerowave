@@ -14,13 +14,13 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use aerowave_core::icy::{
-    decode_text, error_document_prefix, head_end, is_hls, is_playable_type, looks_like_playlist,
-    metadata_interval, parse_head, playlist_prefix, playlist_urls, socket_host, Head, MetaStrip,
-    PlaylistPrefix,
+    decode_playlist, decode_text, error_document_prefix, head_end, is_hls, is_playable_type,
+    looks_like_playlist, metadata_interval, parse_head, playlist_prefix, playlist_urls, socket_host,
+    Head, MetaStrip, PlaylistPrefix,
 };
 use aerowave_core::network::{clear_userinfo, inherit_userinfo, StationNetwork};
 use aerowave_core::stream_tags::StreamTags;
-use futures_util::StreamExt;
+use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -400,7 +400,7 @@ async fn station_response(
 }
 
 /// Read a playlist body, refusing to buffer more than the cap.
-async fn read_capped(resp: reqwest::Response, mut body: Vec<u8>) -> Result<String, String> {
+async fn read_capped(resp: reqwest::Response, mut body: Vec<u8>) -> Result<Vec<u8>, String> {
     if let Some(len) = resp.content_length() {
         if len as usize > MAX_PLAYLIST_BYTES {
             return Err(format!(
@@ -423,15 +423,19 @@ async fn read_capped(resp: reqwest::Response, mut body: Vec<u8>) -> Result<Strin
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    Ok(body)
 }
 
 /// A generic URL or MIME type can still lead to a playlist. Keep every byte
 /// consumed while inspecting its prefix so an audio body can be replayed whole.
-async fn sniff_playlist(resp: &mut reqwest::Response, primed: &mut Vec<u8>) -> Result<bool, String> {
+async fn sniff_playlist(
+    resp: &mut reqwest::Response,
+    primed: &mut Vec<u8>,
+    content_type: &str,
+) -> Result<bool, String> {
     loop {
         let inspected = primed.len().min(MAX_PLAYLIST_PREFIX_BYTES);
-        match playlist_prefix(&primed[..inspected], false) {
+        match playlist_prefix(&primed[..inspected], false, content_type) {
             PlaylistPrefix::Recognized => return Ok(true),
             PlaylistPrefix::Other => return Ok(false),
             PlaylistPrefix::Incomplete if inspected == MAX_PLAYLIST_PREFIX_BYTES => {
@@ -441,7 +445,9 @@ async fn sniff_playlist(resp: &mut reqwest::Response, primed: &mut Vec<u8>) -> R
         }
         match resp.chunk().await.map_err(|e| describe(&e.without_url()))? {
             Some(chunk) => primed.extend_from_slice(&chunk),
-            None => return Ok(playlist_prefix(primed, true) == PlaylistPrefix::Recognized),
+            None => {
+                return Ok(playlist_prefix(primed, true, content_type) == PlaylistPrefix::Recognized);
+            }
         }
     }
 }
@@ -490,19 +496,25 @@ async fn open_candidate(
                 mime,
                 "" | "application/octet-stream" | "text/plain" | "application/xml" | "text/xml"
             )
-                && sniff_playlist(&mut resp, &mut primed)
+                && sniff_playlist(&mut resp, &mut primed, &content_type)
                     .await
                     .map_err(ResolveError::refused)?));
     if playlist {
-        let body = read_capped(resp, primed)
+        let bytes = read_capped(resp, primed)
             .await
             .map_err(ResolveError::refused)?;
-        if is_hls(&body) {
+        let utf8 = String::from_utf8_lossy(&bytes);
+        if is_hls(&utf8) {
             return Ok(Candidate::Source(Resolved::Hls {
                 final_url: final_url.into(),
                 content_type,
             }));
         }
+        let body = if final_url.path().to_ascii_lowercase().ends_with(".m3u8") {
+            utf8
+        } else {
+            decode_playlist(&bytes, &content_type)
+        };
         let candidates = playlist_urls(
             &body,
             final_url.as_str(),
@@ -550,65 +562,94 @@ async fn resolve(
     let root = reqwest::Url::parse(url.trim())
         .map_err(|error| ResolveError::refused(format!("invalid station URL: {error}")))?;
     let mut pending = vec![(root.to_string(), *network, 0)];
+    let mut deferred = FuturesUnordered::new();
     let mut seen = HashSet::new();
     let mut first_error = None;
     let mut attempts = 0;
-    while let Some((current, mut branch_network, depth)) = pending.pop() {
-        // A resolved leaf may get a different signed redirect on each open.
-        // Still fetch the submitted URL: its playlist can contain alternatives
-        // even if that same URL previously answered directly with audio.
-        if depth > 0 && options.skip_urls.contains(&current) {
-            first_error.get_or_insert_with(|| ResolveError::refused(EXCLUDED));
-            continue;
-        }
-        if depth > 0 && attempts == MAX_STATION_CANDIDATES {
-            break;
-        }
-        if !seen.insert((
-            current.clone(),
-            branch_network == StationNetwork::Lan,
-            depth,
-        )) {
-            continue;
-        }
-        attempts += usize::from(depth > 0);
-        let has_alternates = attempts < MAX_STATION_CANDIDATES
-            && pending.iter().any(|(url, _, _)| !options.skip_urls.contains(url));
-        let attempt = async {
-            let mut candidate = open_candidate(
-                clients,
-                &current,
-                want_metadata,
-                &mut branch_network,
-                options.skip_resolve,
-            )
-            .await?;
-            if let Candidate::Source(source) = &mut candidate {
-                if options.skip_urls.contains(&current)
-                    || options.skip_urls.contains(source.final_url())
-                {
-                    return Err(ResolveError::refused(EXCLUDED));
+    let pending_alternates = |pending: &[(String, StationNetwork, usize)], attempts| {
+        attempts < MAX_STATION_CANDIDATES
+            && pending
+                .iter()
+                .any(|(url, _, _)| !options.skip_urls.contains(url))
+    };
+    loop {
+        // Give a new candidate the first chance to finish during its window.
+        // Check parked candidates between windows so a long list of stalls
+        // cannot use up the deadline while an earlier mount has become ready.
+        let (current, branch_network, depth, result) =
+            if let Some(completed) = deferred.next().now_or_never().flatten() {
+                completed
+            } else if let Some((current, mut branch_network, depth)) = pending.pop() {
+                // Still fetch the submitted URL if excluded: it can serve a
+                // new playlist even if it answered directly before.
+                if depth > 0 && options.skip_urls.contains(&current) {
+                    first_error.get_or_insert_with(|| ResolveError::refused(EXCLUDED));
+                    continue;
                 }
-                if !options.allow_hls && matches!(source, Resolved::Hls { .. }) {
-                    return Err(ResolveError::refused("HLS uses a different player"));
+                if depth > 0 && attempts == MAX_STATION_CANDIDATES {
+                    continue;
                 }
-                source.interval().map_err(ResolveError::refused)?;
-                if has_alternates || options.confirm_audio {
-                    source.confirm_audio().await.map_err(ResolveError::refused)?;
+                if !seen.insert((
+                    current.clone(),
+                    branch_network == StationNetwork::Lan,
+                    depth,
+                )) {
+                    continue;
                 }
-            }
-            Ok(candidate)
-        };
-        let result = if !has_alternates {
-            attempt.await
-        } else {
-            tokio::time::timeout(ALTERNATE_WAIT, attempt)
-            .await
-            .unwrap_or_else(|_| {
-                Err(ResolveError::refused(
-                    "timed out talking to a playlist entry",
-                ))
-            })
+                attempts += usize::from(depth > 0);
+                let has_alternates = pending_alternates(&pending, attempts) || !deferred.is_empty();
+                let mut attempt = Box::pin(async move {
+                    let result = async {
+                        let mut candidate = open_candidate(
+                            clients,
+                            &current,
+                            want_metadata,
+                            &mut branch_network,
+                            options.skip_resolve,
+                        )
+                        .await?;
+                        if let Candidate::Source(source) = &mut candidate {
+                            if options.skip_urls.contains(&current)
+                                || options.skip_urls.contains(source.final_url())
+                            {
+                                return Err(ResolveError::refused(EXCLUDED));
+                            }
+                            if !options.allow_hls && matches!(source, Resolved::Hls { .. }) {
+                                return Err(ResolveError::refused("HLS uses a different player"));
+                            }
+                            source.interval().map_err(ResolveError::refused)?;
+                            if has_alternates || options.confirm_audio {
+                                source
+                                    .confirm_audio()
+                                    .await
+                                    .map_err(ResolveError::refused)?;
+                            }
+                        }
+                        Ok(candidate)
+                    }
+                    .await;
+                    (current, branch_network, depth, result)
+                });
+                if has_alternates {
+                    match tokio::time::timeout(ALTERNATE_WAIT, &mut attempt).await {
+                        Ok(completed) => completed,
+                        Err(_) => {
+                            // Keep the original connection and any signed redirect
+                            // if the quick alternatives turn out to be unusable.
+                            deferred.push(attempt);
+                            first_error.get_or_insert_with(|| {
+                                ResolveError::refused("timed out talking to a playlist entry")
+                            });
+                            continue;
+                        }
+                    }
+                } else {
+                    attempt.await
+                }
+            } else if let Some(completed) = deferred.next().await {
+                completed
+            } else {
+                break;
         };
 
         let error = match result {
@@ -617,7 +658,7 @@ async fn resolve(
                 return Ok(Selection {
                     source,
                     candidate_url: current,
-                    has_alternates,
+                    has_alternates: pending_alternates(&pending, attempts) || !deferred.is_empty(),
                 });
             }
             Ok(Candidate::Playlist(candidates)) if depth < MAX_PLAYLIST_DEPTH => {
@@ -642,6 +683,7 @@ async fn resolve(
         .unwrap_or_else(|| ResolveError::refused("playlist links went round in circles")))
 }
 
+#[derive(Clone, Copy)]
 struct ResolveOptions<'a> {
     skip_resolve: bool,
     skip_urls: &'a HashSet<String>,

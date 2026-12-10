@@ -1,7 +1,13 @@
 //! Reading what Icecast and Shoutcast servers hand back: playlist files and
 //! the ICY metadata blocks interleaved with the audio.
 
-use quick_xml::{events::Event, Reader};
+use std::borrow::Cow;
+
+use quick_xml::{
+    events::{BytesStart, Event},
+    Reader,
+};
+use url::Url;
 
 const MAX_STRUCTURED_TITLE_BYTES: usize = 255 * 16;
 
@@ -28,7 +34,7 @@ pub enum PlaylistPrefix {
 
 /// Recognize a playlist in the prefix of a response with no useful MIME hint.
 /// The caller stops reading at its prefix budget even if the format is unclear.
-pub fn playlist_prefix(bytes: &[u8], eof: bool) -> PlaylistPrefix {
+pub fn playlist_prefix(bytes: &[u8], eof: bool, content_type: &str) -> PlaylistPrefix {
     use PlaylistPrefix::{Incomplete, Other, Recognized};
 
     let bom = b"\xef\xbb\xbf";
@@ -36,11 +42,10 @@ pub fn playlist_prefix(bytes: &[u8], eof: bool) -> PlaylistPrefix {
     if bytes.len() < bom.len() && bom.starts_with(bytes) {
         return undecided;
     }
-    let bytes = bytes.strip_prefix(bom).unwrap_or(bytes);
-    let Some(start) = bytes.iter().position(|byte| !byte.is_ascii_whitespace()) else {
+    let mut bytes = skip_ascii_space(bytes.strip_prefix(bom).unwrap_or(bytes));
+    if bytes.is_empty() {
         return undecided;
-    };
-    let bytes = &bytes[start..];
+    }
     if bytes.starts_with(b"<") {
         let mut reader = Reader::from_reader(bytes);
         loop {
@@ -60,43 +65,74 @@ pub fn playlist_prefix(bytes: &[u8], eof: bool) -> PlaylistPrefix {
         }
     }
 
-    let line_end = bytes.iter().position(|byte| matches!(byte, b'\r' | b'\n'));
-    let line = &bytes[..line_end.unwrap_or(bytes.len())];
-    let end = line
-        .iter()
-        .rposition(|byte| !byte.is_ascii_whitespace())
-        .map_or(0, |end| end + 1);
-    let line = &line[..end];
     let markers: &[&[u8]] = &[b"#EXTM3U", b"[playlist]", b"[reference]"];
     let schemes: &[&[u8]] = &[b"http://", b"https://"];
-    let url_line = schemes.iter().any(|scheme| {
-        line.get(..scheme.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
-    });
-    if line_end.is_none() && !eof {
-        let partial_marker = markers.iter().chain(schemes).any(|marker| {
-            marker
-                .get(..line.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(line))
+    loop {
+        let line_end = bytes.iter().position(|byte| matches!(byte, b'\r' | b'\n'));
+        let line = &bytes[..line_end.unwrap_or(bytes.len())];
+        let end = line
+            .iter()
+            .rposition(|byte| !byte.is_ascii_whitespace())
+            .map_or(0, |end| end + 1);
+        let line = &line[..end];
+        let url_line = schemes.iter().any(|scheme| {
+            line.get(..scheme.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
         });
-        return if partial_marker || url_line {
-            Incomplete
-        } else {
-            Other
+        let comment = line.starts_with(b"#")
+            && line.iter().all(|byte| !byte.is_ascii_control() || *byte == b'\t');
+        if line_end.is_none() && !eof {
+            let partial_marker = markers.iter().chain(schemes).any(|marker| {
+                marker
+                    .get(..line.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(line))
+            });
+            return if comment || partial_marker || url_line {
+                Incomplete
+            } else {
+                Other
+            };
+        }
+        if markers.iter().any(|marker| line.eq_ignore_ascii_case(marker))
+            || (comment && line.starts_with(b"#EXTINF:"))
+            || (url_line
+                && !line
+                    .iter()
+                    .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+                && Url::parse(&decode_playlist(line, content_type)).is_ok_and(|url| url.has_host()))
+        {
+            return Recognized;
+        }
+        if !comment {
+            return Other;
+        }
+        let Some(end) = line_end else {
+            return Other;
         };
+        bytes = skip_ascii_space(&bytes[end..]);
     }
-    if markers.iter().any(|marker| line.eq_ignore_ascii_case(marker))
-        || (url_line
-            && !line.iter().any(u8::is_ascii_whitespace)
-            && std::str::from_utf8(line)
-                .ok()
-                .and_then(|line| url::Url::parse(line).ok())
-                .is_some_and(|url| url.has_host()))
-    {
-        Recognized
-    } else {
-        Other
+}
+
+/// Ordinary radio playlists can name mounts in a legacy Windows encoding.
+/// Give an explicit charset precedence over UTF-8 guessing, except for a BOM.
+pub fn decode_playlist<'a>(bytes: &'a [u8], content_type: &str) -> Cow<'a, str> {
+    if let Some(utf8) = bytes.strip_prefix(b"\xef\xbb\xbf") {
+        return String::from_utf8_lossy(utf8);
     }
+    let charset = content_type.split(';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| value.trim().trim_matches('"'))
+    });
+    if charset.is_some_and(|label| {
+        ["windows-1252", "cp1252", "x-cp1252"]
+            .iter()
+            .any(|name| label.eq_ignore_ascii_case(name))
+    }) {
+        return Cow::Owned(bytes.iter().copied().map(windows_1252).collect());
+    }
+    String::from_utf8_lossy(bytes)
 }
 
 fn playlist_assignment<'a>(line: &'a str, prefix: &str, numbered: bool) -> Option<&'a str> {
@@ -112,7 +148,7 @@ fn playlist_assignment<'a>(line: &'a str, prefix: &str, numbered: bool) -> Optio
 /// Pull stream candidates out of a .pls, .m3u or .asx body in document order. A playlist can
 /// name a stream relative to its final address after HTTP redirects.
 pub fn playlist_urls(body: &str, base_url: &str, content_type: &str, limit: usize) -> Vec<String> {
-    let Ok(base) = url::Url::parse(base_url) else {
+    let Ok(base) = Url::parse(base_url) else {
         return Vec::new();
     };
     let mut candidates = Vec::new();
@@ -121,17 +157,18 @@ pub fn playlist_urls(body: &str, base_url: &str, content_type: &str, limit: usiz
     }
     let lower = base.path().to_ascii_lowercase();
     let mime = content_type.to_ascii_lowercase();
-    let mut add_candidate = |candidate: &str| {
+    let mut add_candidate = |candidate: &str, reference_base: &Url| {
         let candidate = candidate.trim();
         if candidate.is_empty() {
             return false;
         }
-        let Ok(mut url) = base.join(candidate) else {
+        let Ok(mut url) = reference_base.join(candidate) else {
             return false;
         };
         if !matches!(url.scheme(), "http" | "https") {
             return false;
         }
+        crate::network::inherit_userinfo(reference_base, &mut url);
         crate::network::inherit_userinfo(&base, &mut url);
         let url = url.into();
         if !candidates.contains(&url) {
@@ -143,38 +180,7 @@ pub fn playlist_urls(body: &str, base_url: &str, content_type: &str, limit: usiz
     let first = body.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     let first_line = first.lines().next().unwrap_or("").trim();
     if first.starts_with('<') {
-        // A REF belongs to an ASX document, not to any XML body that happens
-        // to contain an address. Unknown markup is never an M3U entry.
-        let mut reader = Reader::from_str(first);
-        let mut saw_asx_root = false;
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(ref element) | Event::Empty(ref element)) if !saw_asx_root => {
-                    if !element.name().as_ref().eq_ignore_ascii_case(b"asx") {
-                        return candidates;
-                    }
-                    saw_asx_root = true;
-                }
-                Ok(Event::Start(ref element) | Event::Empty(ref element))
-                    if element.name().as_ref().eq_ignore_ascii_case(b"ref")
-                        || element.name().as_ref().eq_ignore_ascii_case(b"entryref") =>
-                {
-                    for attribute in element.attributes().flatten() {
-                        if attribute.key.as_ref().eq_ignore_ascii_case(b"href") {
-                            if let Ok(value) =
-                                attribute.decode_and_unescape_value(reader.decoder())
-                            {
-                                if add_candidate(&value) {
-                                    return candidates;
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(Event::Eof) | Err(_) => break,
-                _ => {}
-            }
-        }
+        read_asx(first, &base, &mut add_candidate);
         return candidates;
     }
 
@@ -190,7 +196,10 @@ pub fn playlist_urls(body: &str, base_url: &str, content_type: &str, limit: usiz
     if first_line.starts_with('[') && !asx_body && !pls_body {
         return candidates;
     }
-    let m3u_body = first_line.eq_ignore_ascii_case("#EXTM3U");
+    let m3u_body = lines
+        .clone()
+        .take_while(|line| line.is_empty() || line.starts_with('#'))
+        .any(|line| line.eq_ignore_ascii_case("#EXTM3U") || line.starts_with("#EXTINF:"));
     let asx_hint = lower.ends_with(".asx") || mime.contains("ms-asf") || mime.contains("x-ms-asx");
     let pls_hint = lower.ends_with(".pls") || mime.contains("scpls") || mime.contains("pls+xml");
     let asx = !m3u_body && (asx_body || (!pls_body && asx_hint));
@@ -216,11 +225,99 @@ pub fn playlist_urls(body: &str, base_url: &str, content_type: &str, limit: usiz
             }
             line
         };
-        if add_candidate(candidate) {
+        if add_candidate(candidate, &base) {
             break;
         }
     }
     candidates
+}
+
+/// BASE can appear after a reference and an ENTRY can override the document
+/// default. Collect references in document order before applying either base.
+fn read_asx(body: &str, document: &Url, add_candidate: &mut impl FnMut(&str, &Url) -> bool) {
+    let mut reader = Reader::from_str(body);
+    let mut depth = 0;
+    let mut scopes = vec![(1, 0)];
+    let mut bases = vec![None];
+    let mut references = Vec::new();
+    loop {
+        let Ok(event) = reader.read_event() else {
+            break;
+        };
+        let opens = matches!(event, Event::Start(_));
+        match event {
+            Event::Start(element) | Event::Empty(element) => {
+                let name = element.name();
+                let name = name.as_ref();
+                if depth == 0 && !name.eq_ignore_ascii_case(b"asx") {
+                    return;
+                }
+                let &(scope_depth, scope) = scopes.last().unwrap();
+                if opens && name.eq_ignore_ascii_case(b"entry") {
+                    scopes.push((depth + 1, bases.len()));
+                    bases.push(None);
+                } else if name.eq_ignore_ascii_case(b"base") && depth == scope_depth {
+                    bases[scope] = asx_href(&element, reader.decoder());
+                } else if name.eq_ignore_ascii_case(b"ref") || name.eq_ignore_ascii_case(b"entryref")
+                {
+                    if let Some(href) = asx_href(&element, reader.decoder()) {
+                        references.push((scope, href));
+                    }
+                }
+                depth += usize::from(opens);
+            }
+            Event::End(_) if depth <= 1 => break,
+            Event::End(_) => {
+                if scopes
+                    .last()
+                    .is_some_and(|(scope_depth, _)| *scope_depth == depth)
+                {
+                    scopes.pop();
+                }
+                depth -= 1;
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    let document_base = asx_base(document, bases[0].take().as_deref())
+        .unwrap_or_else(|| document.clone());
+    let entry_bases = bases
+        .into_iter()
+        .map(|href| asx_base(&document_base, href.as_deref()))
+        .collect::<Vec<_>>();
+    for (scope, href) in references {
+        let base = entry_bases[scope].as_ref().unwrap_or(&document_base);
+        if add_candidate(&href, base) {
+            break;
+        }
+    }
+}
+
+fn asx_href(element: &BytesStart<'_>, decoder: quick_xml::encoding::Decoder) -> Option<String> {
+    element
+        .attributes()
+        .flatten()
+        .find(|attribute| attribute.key.as_ref().eq_ignore_ascii_case(b"href"))?
+        .decode_and_unescape_value(decoder)
+        .ok()
+        .map(Cow::into_owned)
+}
+
+fn asx_base(document: &Url, href: Option<&str>) -> Option<Url> {
+    let href = href?.trim();
+    if href.is_empty() {
+        return None;
+    }
+    let mut base = document.join(href).ok()?;
+    if !matches!(base.scheme(), "http" | "https") {
+        return None;
+    }
+    if !base.path().ends_with('/') {
+        base.set_path(&format!("{}/", base.path()));
+    }
+    crate::network::inherit_userinfo(document, &mut base);
+    Some(base)
 }
 
 /// Is this an HLS playlist? WebView2 will not play one by itself, so these
@@ -470,9 +567,21 @@ impl MetaStrip {
     /// finished arriving inside it come back, in the order they were sent.
     pub fn push(&mut self, chunk: &[u8], audio: &mut Vec<u8>) -> Vec<String> {
         let mut titles = Vec::new();
+        self.push_with_offsets(chunk, audio, |_, title| titles.push(title));
+        titles
+    }
+
+    /// The offset counts stripped audio bytes in the output buffer. Multiple
+    /// metadata boundaries in a single network read can belong to different songs.
+    pub fn push_with_offsets(
+        &mut self,
+        chunk: &[u8],
+        audio: &mut Vec<u8>,
+        mut title_at: impl FnMut(usize, String),
+    ) {
         if self.metaint == 0 {
             audio.extend_from_slice(chunk);
-            return titles;
+            return;
         }
         let mut at = 0;
         while at < chunk.len() {
@@ -507,7 +616,7 @@ impl MetaStrip {
                     if take == left {
                         self.blocks += 1;
                         if let Some(title) = stream_title(&decode_text(&self.block)) {
-                            titles.push(title);
+                            title_at(audio.len(), title);
                         }
                         self.frame = Frame::Audio(self.metaint);
                     } else {
@@ -516,7 +625,6 @@ impl MetaStrip {
                 }
             }
         }
-        titles
     }
 }
 
@@ -981,10 +1089,13 @@ mod tests {
             let mut audio = Vec::new();
             let mut titles = Vec::new();
             for piece in wire.chunks(size) {
-                titles.extend(strip.push(piece, &mut audio));
+                strip.push_with_offsets(piece, &mut audio, |offset, title| {
+                    titles.push((offset, title));
+                });
             }
             assert_eq!(audio, want, "audio, chunked by {size}");
-            assert_eq!(titles, ["One - First", "Two - Second"], "titles by {size}");
+            assert_eq!(titles, [(64, "One - First".into()), (128, "Two - Second".into())],
+                       "title positions by {size}");
         }
     }
 
@@ -1115,6 +1226,38 @@ mod tests {
             ),
             Some("https://radio.example/live.mp3".to_string())
         );
+    }
+
+    #[test]
+    fn asx_base_applies_to_relative_refs_in_its_scope() {
+        let body = r#"<ASX>
+            <ENTRY>
+                <REF HREF="main.mp3?x=1&amp;y=2"/>
+            </ENTRY>
+            <ENTRY>
+                <REF HREF="backup.mp3"/>
+                <BASE HREF="https://cdn.example/other"/>
+            </ENTRY>
+            <ENTRYREF HREF="next.asx"/>
+            <BASE HREF="../mounts"/>
+        </ASX>"#;
+        assert_eq!(
+            playlist_urls(body, "https://u:p@radio.example/lists/live.asx", "", 8),
+            [
+                "https://u:p@radio.example/mounts/main.mp3?x=1&y=2",
+                "https://cdn.example/other/backup.mp3",
+                "https://u:p@radio.example/mounts/next.asx",
+            ]
+        );
+    }
+
+    #[test]
+    fn explicit_playlist_encoding_wins_over_utf8_guessing() {
+        let legacy = r#"text/plain; Charset = "WINDOWS-1252""#;
+        assert_eq!(decode_playlist(b"\xc3\xa9", legacy), "Ã©");
+        assert_eq!(decode_playlist(b"\xc3\xa9", "text/plain"), "é");
+        assert_eq!(decode_playlist(b"\xef\xbb\xbf\xc3\xa9", legacy), "é");
+        assert_eq!(decode_playlist(b"/caf\xe9\x92s", legacy), "/café’s");
     }
 
     #[test]
@@ -1305,17 +1448,19 @@ mod tests {
             b"[Reference]\n",
             b"<?xml version=\"1.0\"?>\n<!-- station --><aSx version=\"3.0\">",
             b"https://example.com/audio.mp3\n",
+            b"# station information\r\n\t# another comment\nhttps://example.com/audio.mp3\n",
         ] {
             for end in 0..signature.len() {
-                assert_eq!(playlist_prefix(&signature[..end], false), Incomplete);
+                assert_eq!(playlist_prefix(&signature[..end], false, ""), Incomplete);
             }
-            assert_eq!(playlist_prefix(signature, false), Recognized);
+            assert_eq!(playlist_prefix(signature, false, ""), Recognized);
         }
-        assert_eq!(playlist_prefix(b"http://example.com/song", true), Recognized);
-        assert_eq!(playlist_prefix(b"http://example.com/ is down\n", true), Other);
-        assert_eq!(playlist_prefix(b"#EXT binary\0", false), Other);
-        assert_eq!(playlist_prefix(b"<!-- offline --><html>", false), Other);
-        assert_eq!(playlist_prefix(b"<ASX-wrapper>", false), Other);
+        assert_eq!(playlist_prefix(b"http://example.com/song", true, ""), Recognized);
+        assert_eq!(playlist_prefix(b"http://example.com/ is down\n", true, ""), Other);
+        assert_eq!(playlist_prefix(b"# station info\nservice offline", true, ""), Other);
+        assert_eq!(playlist_prefix(b"#EXT binary\0", false, ""), Other);
+        assert_eq!(playlist_prefix(b"<!-- offline --><html>", false, ""), Other);
+        assert_eq!(playlist_prefix(b"<ASX-wrapper>", false, ""), Other);
     }
 
     #[test]

@@ -204,6 +204,45 @@ test("restore changes setup only after the backend returns the restored data", a
   assert.match(h.el("#backup-status").textContent, /Backup restored/);
 });
 
+test("successful Restore invalidates the old station draft and pending stream test", async () => {
+  const probe = deferred();
+  const restoreReply = deferred();
+  const before = appData().stations[0];
+  const restoredStation = { ...before, name: "Restored name", url: "https://radio.test/Restored",
+    directoryStreamId: `v2:${"a".repeat(64)}`, logo: "https://radio.test/icon.png" };
+  const restored = appData({ stations: [restoredStation] });
+  const h = backupHarness({ invoke: command => {
+    if (command === "probe_stream") return probe.promise;
+    if (command === "restore_backup") return restoreReply.promise;
+  } });
+  h.evaluate("openStationEditor(state.stations[0]); backupRestoreContent = 'validated backup'");
+  h.el("#st-tag").value = "Old draft";
+  const testing = h.el("#st-test").dispatch("click");
+  const restoring = h.evaluate("restoreSetup()");
+  await flush();
+  assert.equal(h.el("#station-editor").hidden, false);
+  restoreReply.resolve(restored);
+  await restoring;
+
+  assert.equal(h.el("#station-editor").hidden, true);
+  assert.equal(h.evaluate("editingStation"), null);
+  assert.equal(h.evaluate("stationTest"), null);
+  await h.el("#station-editor").dispatch("submit");
+  assert.equal(h.calls.some(({ command }) => command === "save_stations"), false);
+
+  h.evaluate("openStationEditor(state.stations[0])");
+  probe.resolve({ url: before.url, name: "Old probe" });
+  await testing;
+  assert.equal(h.el("#st-note").textContent, "");
+  assert.equal(h.el("#st-name").value, restoredStation.name);
+  assert.equal(h.el("#st-url").value, restoredStation.url);
+  h.el("#st-tag").value = "New tag";
+  await h.el("#station-editor").dispatch("submit");
+  const writes = h.calls.filter(({ command }) => command === "save_stations");
+  assert.equal(writes.length, 1);
+  assert.deepEqual(jsonClone(writes[0].args.stations), [{ ...restoredStation, tag: "New tag" }]);
+});
+
 test("restore reports the path of an original setup that required a raw recovery copy", async () => {
   const restored = appData({ stations: [] });
   const rawRecoveryPath = "C:/Aerowave/data/aerowave.before-restore-raw-20261111-100000-0.json";

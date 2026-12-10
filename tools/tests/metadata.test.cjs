@@ -1,5 +1,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
 const { createHarness, deferred, flush } = require("./frontend-harness.cjs");
 
 const synchsafe = n => [(n >>> 21) & 127, (n >>> 14) & 127, (n >>> 7) & 127, n & 127];
@@ -258,6 +261,7 @@ test("dead saved artwork falls back using stream identity and saves only decoded
     if (command === "station_art") return { url: "https://art.test/good.png", picture: png };
   });
   await h.evaluate("setOrbArt(player.source)");
+  await h.evaluate("stationSaveTail");
   const args = h.calls.find(c => c.command === "station_art").args;
   assert.equal(args.url, "https://radio.test/live");
   assert.equal(args.resolvedUrl, "https://radio.test/resolved");
@@ -275,10 +279,139 @@ test("a corrupt candidate is excluded before trying the next matching logo", asy
       : { url: "https://art.test/good.png", picture: png };
   });
   await h.evaluate("setOrbArt(player.source)");
+  await h.evaluate("stationSaveTail");
   assert.equal(h.evaluate("state.stations[0].logo"), "https://art.test/good.png");
   assert.equal(attempt, 2);
   const last = h.calls.filter(c => c.command === "station_art").at(-1);
   assert.deepEqual([...last.args.excludedUrls], ["https://art.test/dead.png", "https://art.test/corrupt.png"]);
+});
+
+test("late relay resolution retries artwork after a negative lookup and keeps it on the next reconnect", async () => {
+  const h = artHarness((command, args) => {
+    if (command !== "station_art") return;
+    return args.resolvedUrl === "https://cdn.test/reachable"
+      ? { url: "https://art.test/good.png", picture: png } : null;
+  });
+  await h.evaluate("play({kind:'station',url:'https://radio.test/listen',title:'Station'})");
+  await flush();
+  assert.equal(h.evaluate("player.artwork"), null);
+  assert.equal(h.evaluate("orbArtMisses.size"), 1);
+  h.evaluate(`onRelaySource({relayUrl:mediaLoad.relayUrl, connectionId:1,
+    url:'https://cdn.test/reachable', candidateUrl:'https://cdn.test/reachable'})`);
+  await flush();
+  assert.equal(h.evaluate("player.artwork"), png);
+  h.evaluate(`onRelaySource({relayUrl:mediaLoad.relayUrl, connectionId:2, url:'https://cdn.test/later'})`);
+  assert.equal(h.evaluate("player.artwork"), png);
+  assert.deepEqual(h.calls.filter(call => call.command === "station_art").map(call => call.args.resolvedUrl),
+    [null, "https://cdn.test/reachable"]);
+});
+
+test("retrying a failed route loads artwork using the newly resolved stream", async () => {
+  let probes = 0;
+  const h = artHarness((command, args) => {
+    if (command === "probe_stream" && !args.wantTitle) {
+      return { url: ++probes === 1 ? "https://cdn.test/initial" : "https://cdn.test/recovered",
+        relayUrl: "http://127.0.0.1/relay/" + probes, hasAlternates: true };
+    }
+    if (command === "station_art") return args.resolvedUrl.endsWith("/recovered")
+      ? { url: "https://art.test/good.png", picture: png } : null;
+  });
+  await h.evaluate("play({kind:'station',url:'https://radio.test/listen',title:'Station'})");
+  await flush();
+  assert.equal(h.evaluate("player.artwork"), null);
+  await h.audios[0].dispatch("ended");
+  await h.fireTimer(h.evaluate("player.retryTimer"));
+  await flush();
+  assert.equal(h.evaluate("player.resolved"), "https://cdn.test/recovered");
+  assert.equal(h.evaluate("player.artwork"), png);
+});
+
+test("late artwork rewrites the first Recent snapshot and survives saving the history row", async () => {
+  const pending = deferred();
+  const recovered = "https://art.test/recovered.png";
+  const candidate = "https://art.test/discarded.png";
+  const h = artHarness((command) => {
+    if (command === "station_logo") throw { message: "Gone", retryable: false };
+    if (command === "station_art") return pending.promise;
+  });
+  h.context.candidate = candidate;
+  h.evaluate("state.stations=[]; previewBrowse({name:'Directory Radio',url:'https://radio.test/listen',favicon:candidate})");
+  await flush();
+  h.audios[0].readyState = 3;
+  h.audios[0].currentTime = 1;
+  await h.audios[0].dispatch("timeupdate");
+  await h.evaluate("flushSettings()");
+  const firstSnapshot = h.calls.findLast(call => call.command === "save_settings");
+  assert.equal(firstSnapshot.args.settings.recentStations[0].logo, "");
+  assert.deepEqual([...firstSnapshot.args.settings.recentStations[0].artworkUrls], [candidate]);
+  const id = h.evaluate("recentStations()[0].id");
+  pending.resolve({ url: recovered, picture: png });
+  await flush();
+  await h.evaluate("flushSettings()");
+  const laterSnapshot = h.calls.findLast(call => call.command === "save_settings");
+  assert.equal(firstSnapshot.args.settings.recentStations[0].logo, "");
+  assert.equal(laterSnapshot.args.settings.recentStations[0].id, id);
+  assert.equal(laterSnapshot.args.settings.recentStations[0].logo, recovered);
+  await h.evaluate("saveRecentStation(recentStations()[0])");
+  const save = h.calls.findLast(call => call.command === "save_stations");
+  assert.equal(save.args.stations[0].logo, recovered);
+  assert.equal(save.args.stations[0].recentId, id);
+});
+
+test("art that finishes during a Recent promotion follows the accepted add into storage", async () => {
+  const pending = deferred();
+  const saving = deferred();
+  const logo = "https://art.test/late.png";
+  let writes = 0;
+  const h = artHarness((command) => {
+    if (command === "station_art") return pending.promise;
+    if (command === "save_stations" && ++writes === 1) return saving.promise;
+  });
+  await h.evaluate("state.stations=[]; play({kind:'station',url:'https://radio.test/new',title:'Station'})");
+  h.audios[0].readyState = 3;
+  h.audios[0].currentTime = 1;
+  await h.audios[0].dispatch("timeupdate");
+  const save = h.evaluate("saveRecentStation(recentStations()[0])");
+  await flush();
+  assert.equal(writes, 1);
+  assert.equal(h.calls.find(call => call.command === "save_stations").args.stations[0].logo, "");
+  pending.resolve({ url: logo, picture: png });
+  await flush();
+  saving.resolve();
+  await save;
+  await h.evaluate("stationSaveTail");
+  assert.equal(writes, 2);
+  assert.equal(h.calls.findLast(call => call.command === "save_stations").args.stations[0].logo, logo);
+  assert.equal(h.evaluate("state.stations[0].logo"), logo);
+});
+
+test("a station alarm starts with the saved station ID and logo from the fired snapshot", async () => {
+  const h = artHarness(command => command === "station_logo" ? png : undefined);
+  h.evaluate(`onAlarmFire({occurrenceId:'1', alarmId:'alarm', label:'Wake', kind:'station', trigger:'scheduled',
+    hour:8, minute:0, url:'https://radio.test/live', stationId:'saved', title:'Station',
+    logo:'https://art.test/sample.png', snoozeMins:5, volume:0.8})`);
+  await flush();
+  assert.equal(h.evaluate("player.source.stationId"), "saved");
+  assert.equal(h.evaluate("player.artwork"), png);
+  const logo = h.calls.find(call => call.command === "station_logo");
+  assert.equal(logo.args.url, "https://art.test/sample.png");
+  assert.equal(h.calls.some(call => call.command === "station_art"), false);
+});
+
+test("the orb fits the entire wide wordmark inside its square texture", () => {
+  const source = fs.readFileSync(path.join(__dirname, "../../src/orb3d.js"), "utf8");
+  const setup = source.match(/^const LOGO_(?:SIZE|BACKING) = .*;$/gm).join("\n");
+  const fixture = source.match(/^function logoCanvas\(image\) \{[\s\S]+?^\}/m)[0];
+  const calls = [];
+  const canvas = { getContext: () => ({
+    fillRect: (...args) => calls.push(args),
+    drawImage: (image, ...args) => calls.push(args),
+  }) };
+  vm.runInNewContext(setup + "\n" + fixture + "\nlogoCanvas({ width: 1024, height: 256 });",
+    { document: { createElement: () => canvas } });
+  assert.equal(canvas.width, 128);
+  assert.equal(canvas.height, 128);
+  assert.deepEqual(calls, [[0, 0, 128, 128], [0, 48, 128, 32]]);
 });
 
 test("the current shuffle track supplies orb and system media artwork", async () => {
@@ -485,4 +618,47 @@ test("Android native null titles clear old display text and preference changes a
   const call = h.calls.find(c => c.command.endsWith("|set_metadata_enabled"));
   assert.equal(call.args.payload.generation, 4);
   assert.equal(call.args.payload.enabled, false);
+});
+
+test("Linux publishes cover art through the relay and retires it on stop", async () => {
+  const url = "http://127.0.0.1:34567/art/0123456789abcdef0123456789abcdef";
+  const h = artHarness((command, args) => command === "media_artwork_url" && args.picture ? url : undefined,
+    { navigator: { userAgent: "Linux", mediaSession: {} } });
+  h.context.cover = png;
+  h.evaluate("showOrbArt(player.source, cover)");
+  await flush();
+  assert.equal(h.context.window.aerowaveOrbArt, png);
+  assert.equal(h.context.navigator.mediaSession.metadata.artwork[0].src, url);
+  h.evaluate("setTrackTitle('Next song')");
+  assert.equal(h.context.navigator.mediaSession.metadata.title, "Next song");
+  assert.equal(h.context.navigator.mediaSession.metadata.artwork[0].src, url);
+  assert.equal(h.calls.filter(call => call.command === "media_artwork_url").length, 1);
+  h.evaluate("stopPlayback(true)");
+  await flush();
+  assert.equal(h.context.navigator.mediaSession.metadata, null);
+  assert.deepEqual(h.calls.filter(call => call.command === "media_artwork_url")
+    .map(call => call.args.picture), [png, null]);
+});
+
+test("Linux ignores an old artwork reply for the same playback source", async () => {
+  const oldCover = deferred();
+  const newCover = deferred();
+  const replacement = "data:image/png;base64,bmV3";
+  const h = artHarness((command, args) => command === "media_artwork_url"
+    ? (args.picture === png ? oldCover.promise : newCover.promise) : undefined,
+    { navigator: { userAgent: "Linux", mediaSession: {} } });
+  h.context.cover = png;
+  h.context.replacement = replacement;
+  h.evaluate("showOrbArt(player.source, cover)");
+  await flush();
+  h.evaluate("showOrbArt(player.source, replacement)");
+  oldCover.resolve("http://127.0.0.1:34567/art/11111111111111111111111111111111");
+  await flush();
+  assert.equal(h.context.navigator.mediaSession.metadata.artwork.length, 0);
+  assert.deepEqual(h.calls.filter(call => call.command === "media_artwork_url")
+    .map(call => call.args.picture), [png, replacement]);
+  const url = "http://127.0.0.1:34567/art/22222222222222222222222222222222";
+  newCover.resolve(url);
+  await flush();
+  assert.equal(h.context.navigator.mediaSession.metadata.artwork[0].src, url);
 });

@@ -719,6 +719,119 @@ async fn playlists_reach_a_working_alternate_and_keep_redirected_audio_bytes() {
 }
 
 #[tokio::test]
+async fn ordinary_playlists_keep_comments_bases_and_character_encoding() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = request(&mut socket).await;
+            let path = head.split_whitespace().nth(1).unwrap();
+            let (mime, body) = match path {
+                "/commented" => (
+                    "text/plain",
+                    format!("# Station stream\r\n# Backup below\nhttp://{addr}/song").into_bytes(),
+                ),
+                "/station.asx" => (
+                    "video/x-ms-asx",
+                    b"<ASX><BASE HREF='/mounts'/><ENTRY><REF HREF='song'/></ENTRY></ASX>".to_vec(),
+                ),
+                "/legacy" => (
+                    "text/plain; charset=windows-1252",
+                    b"#EXTM3U\n/caf\xe9\x92s\n".to_vec(),
+                ),
+                "/station.m3u8" => (
+                    "text/plain; charset=windows-1252",
+                    "#EXTM3U\n/café’s\n".as_bytes().to_vec(),
+                ),
+                "/song" | "/mounts/song" | "/caf%C3%A9%E2%80%99s" => ("audio/mpeg", b"song".to_vec()),
+                _ => {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                    continue;
+                }
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+        }
+    });
+    let relay = relay::Relay::start(Arc::new(|_| {})).await.unwrap();
+    for (wrapper, mount) in [
+        ("/commented", "/song"),
+        ("/station.asx", "/mounts/song"),
+        ("/legacy", "/caf%C3%A9%E2%80%99s"),
+        ("/station.m3u8", "/caf%C3%A9%E2%80%99s"),
+    ] {
+        let station = format!("http://{addr}{wrapper}");
+        let (info, source) = stream::prepare(&station, &[]).await.unwrap();
+        assert_eq!(info.url, format!("http://{addr}{mount}"), "{wrapper}");
+        let path = relay.route_prepared(&station, false, source.unwrap(), Vec::new());
+        assert_eq!(reqwest::get(path).await.unwrap().bytes().await.unwrap(), "song");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_late_mount_survives_failover_to_a_missing_entry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let redirect_calls = Arc::new(AtomicUsize::new(0));
+    let observed_redirects = redirect_calls.clone();
+    let missing_was_tried = Arc::new(Notify::new());
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let observed_redirects = observed_redirects.clone();
+            let missing_was_tried = missing_was_tried.clone();
+            tokio::spawn(async move {
+                let head = request(&mut socket).await;
+                match head.split_whitespace().nth(1).unwrap() {
+                    "/list.m3u" => {
+                        let body = "#EXTM3U\n/signed\n/missing\n";
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                    }
+                    "/signed" => {
+                        let token = observed_redirects.fetch_add(1, Ordering::SeqCst) + 1;
+                        let redirect = format!("HTTP/1.1 302 Found\r\nLocation: /slow?token={token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        socket.write_all(redirect.as_bytes()).await.unwrap();
+                    }
+                    "/slow?token=1" => {
+                        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\n").await.unwrap();
+                        missing_was_tried.notified().await;
+                        socket.write_all(b"song").await.unwrap();
+                    }
+                    _ => {
+                        socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                        missing_was_tried.notify_one();
+                    }
+                }
+            });
+        }
+    });
+    let station = format!("http://{addr}/list.m3u");
+    let (info, source) = tokio::time::timeout(Duration::from_secs(7), stream::prepare(&station, &[]))
+        .await.unwrap().unwrap();
+    assert_eq!(info.url, format!("http://{addr}/slow?token=1"));
+    assert_eq!(info.candidate_url.as_deref(), Some(format!("http://{addr}/signed").as_str()));
+    assert!(!info.has_alternates);
+    let relay = relay::Relay::start(Arc::new(|_| {})).await.unwrap();
+    let path = relay.route_prepared(&station, false, source.unwrap(), Vec::new());
+    assert_eq!(reqwest::get(path).await.unwrap().bytes().await.unwrap(), "song");
+    assert_eq!(redirect_calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn playlists_check_for_audio_before_skipping_the_remaining_entries() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -863,7 +976,7 @@ async fn prepared_relay_uses_the_selected_connection_and_reopens_from_the_wrappe
             relay::RelayEvent::Source { relay_url, station_url, connection_id, info } => {
                 (relay_url, station_url, connection_id, "source", info.url.as_str())
             }
-            relay::RelayEvent::Title { relay_url, station_url, connection_id, title } => {
+            relay::RelayEvent::Title { relay_url, station_url, connection_id, title, .. } => {
                 (relay_url, station_url, connection_id, "title", title)
             }
         };
@@ -1070,8 +1183,47 @@ async fn downstream_disconnect_closes_a_silent_upstream() {
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn linux_artwork_fixture() -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMQa9/2HwAEXQJT+jrTQwAAAABJRU5ErkJggg==";
+    let listener = relay::Relay::reserve_listener().unwrap();
+    let asset_port = listener.local_addr().unwrap().port();
+    let relay = relay::Relay::start_reserved(listener, Arc::new(|_| {})).unwrap();
+    assert_eq!(asset_port, relay.port);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let picture = format!("data:image/png;base64,{PNG}");
+    let retired = relay.media_artwork_url(Some(&picture)).unwrap();
+    let corrupt = format!("data:image/png;base64,{}", &PNG[..32]);
+    assert!(relay.media_artwork_url(Some(&corrupt)).is_none());
+    assert_eq!(client.get(&retired).send().await.unwrap().status(), 404);
+
+    let url = relay.media_artwork_url(Some(&picture)).unwrap();
+    assert_ne!(url, retired);
+    let response = client.get(&url).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["Content-Type"], "image/png");
+    assert_eq!(response.bytes().await.unwrap().as_ref(), STANDARD.decode(PNG).unwrap());
+    assert_eq!(
+        client.get(&url).header("Host", "external.test").send().await.unwrap().status(),
+        400
+    );
+    assert_eq!(client.post(&url).send().await.unwrap().status(), 400);
+    relay.media_artwork_url(None);
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 404);
+    relay.media_artwork_url(Some(&picture)).unwrap()
+}
+
 #[tokio::main]
 async fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("--serve-media-artwork") {
+        println!("{}", linux_artwork_fixture().await);
+        tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()))
+            .await.unwrap().unwrap();
+        return;
+    }
     authenticated_station().await;
     raw_icy_refuses_non_audio().await;
     raw_icy_ip_literals().await;

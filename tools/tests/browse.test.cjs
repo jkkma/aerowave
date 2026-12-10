@@ -237,7 +237,7 @@ test("playback recovery fills a missing Browse thumbnail while preserving other 
   h.context.chosen = chosen;
   h.context.unrelated = unrelated;
   h.context.populated = populated;
-  h.evaluate(`thumbnailArt.set("https://art.test/other.png", "existing-picture");
+  h.evaluate(`stationLogoArt.set("https://art.test/other.png", { url: "https://art.test/other.png", picture: "existing-picture" });
     stationThumbnail(chosen, { url: "https://radio.test/live", logo: "https://art.test/custom.png" }, "C");
     stationThumbnail(unrelated, { url: "https://other.test/live" }, "U");
     stationThumbnail(populated, { url: "https://radio.test/live", favicon: "https://art.test/other.png" }, "P", { recoverArtwork: true })`);
@@ -287,26 +287,119 @@ for (const pending of ["favicon", "fallback"]) {
 
 test("a new Browse query disposes fallback artwork work and keeps at most four requests active", async () => {
   const primary = deferred();
+  const inflight = new Map();
   let active = 0;
   let peak = 0;
-  const { h, png } = thumbnailHarness(async (command) => {
+  const { h, png } = thumbnailHarness(async (command, { thumbnailId }) => {
+    if (command === "cancel_station_thumbnail") {
+      inflight.get(thumbnailId)?.();
+      return;
+    }
     if (command !== "station_logo" && command !== "station_art") return undefined;
     peak = Math.max(peak, ++active);
     try {
-      if (command === "station_logo") { await primary.promise; return null; }
+      if (command === "station_logo") {
+        const retired = deferred();
+        inflight.set(thumbnailId, () => {
+          if (inflight.delete(thumbnailId)) active--;
+          retired.resolve();
+        });
+        await Promise.race([primary.promise, retired.promise]);
+        return null;
+      }
       return { url: "https://art.test/new.png", picture: png };
-    } finally { active--; }
+    } finally {
+      if (command === "station_art" || inflight.delete(thumbnailId)) active--;
+    }
   });
   h.evaluate(`browseResults = Array.from({ length: 36 }, (_, n) => ({ name: "Old " + n,
     url: "https://radio.test/old/" + n, favicon: "https://art.test/old" + n + ".png" })); renderBrowse()`);
   assert.equal(active, 4);
   assert.equal(h.evaluate("thumbnailQueue.length"), 32);
   h.evaluate(`browseResults = [{ name: "New", url: "https://radio.test/new", favicon: "" }]; renderBrowse()`);
-  primary.resolve();
+  assert.equal(h.calls.filter(({ command }) => command === "cancel_station_thumbnail").length, 4);
   await flush();
   assert.ok(peak <= 4);
   assert.deepEqual(h.calls.filter(({ command }) => command === "station_art").map(({ args }) => args.url), ["https://radio.test/new"]);
   assert.equal(h.el("#browse-list").children[0].children[0].children[1].src, png);
+  primary.resolve();
+});
+
+test("a Browse logo retries after HTTP 503 while its row stays visible", async () => {
+  let calls = 0;
+  const { h, png } = thumbnailHarness(command => {
+    if (command === "station_logo") {
+      if (++calls === 1) throw { message: "the logo host answered 503", retryable: true };
+      return png;
+    }
+    if (command === "station_art") return null;
+  });
+  h.evaluate(`browseResults = [{ name: "Radio", url: "https://radio.test/live", favicon: "https://art.test/retry.png" }]; renderBrowse()`);
+  await flush();
+  const mark = h.el("#browse-list").children[0].children[0];
+  const [timer] = [...h.timers].find(([, timer]) => timer.ms === 15000);
+  assert.equal(mark.children[1].src, undefined);
+  await h.fireTimer(timer);
+  await flush();
+  assert.equal(calls, 2);
+  assert.equal(mark.children[1].src, png);
+});
+
+test("an offscreen Browse thumbnail only retries on returning to view", async () => {
+  let calls = 0;
+  let observer;
+  const { h, png } = thumbnailHarness(command => {
+    if (command === "station_art" && ++calls > 1) {
+      return { url: "https://art.test/retry.png", picture: png };
+    }
+    if (command === "station_art") throw new Error("Temporary failure");
+  });
+  h.context.IntersectionObserver = class {
+    constructor(callback) { observer = callback; }
+    observe() {}
+    unobserve() {}
+  };
+  h.evaluate(`browseResults = [{ name: "Radio", url: "https://radio.test/live" }]; renderBrowse()`);
+  const mark = h.el("#browse-list").children[0].children[0];
+  observer([{ target: mark, isIntersecting: true }]);
+  await flush();
+  const [first] = [...h.timers].find(([, timer]) => timer.ms === 15000);
+  observer([{ target: mark, isIntersecting: false }]);
+  assert.equal(h.timers.has(first), false);
+  observer([{ target: mark, isIntersecting: true }]);
+  const [second] = [...h.timers].find(([, timer]) => timer.ms === 15000);
+  await h.fireTimer(second);
+  await flush();
+  assert.equal(calls, 2);
+  assert.equal(mark.children[1].src, png);
+});
+
+test("Browse merges alias favicons across pages and retains the decoded choice on Listen and Save", async () => {
+  const failed = "https://art.test/dead.png";
+  const good = "https://art.test/retained.png";
+  const { h, png } = thumbnailHarness((command, args) => {
+    if (command === "station_logo") {
+      if (args.url === good) return png;
+      throw { message: "HTTP 404", retryable: false };
+    }
+  });
+  h.context.aliases = [
+    { name: "Popular", url: "https://radio.test/wrapper", resolvedUrl: "https://cdn.test/mount", favicon: failed, votes: 4 },
+    { name: "Alias", url: "https://radio.test/alias", resolvedUrl: "https://cdn.test/mount", favicon: good, votes: 1 },
+  ];
+  h.evaluate("mergeBrowseResults(aliases.slice(0, 1)); mergeBrowseResults(aliases.slice(1)); renderBrowse()");
+  await flush();
+  assert.equal(h.evaluate("browseResults.length"), 1);
+  assert.equal(h.el("#browse-list").children[0].children[0].children[1].src, png);
+  assert.equal(h.calls.some(call => call.command === "station_art"), false);
+  h.evaluate("previewBrowse(browseResults[0])");
+  await flush();
+  assert.equal(h.evaluate("player.source.logo"), good);
+  assert.equal(h.evaluate("player.artwork"), png);
+  await h.evaluate("addBrowseStation(browseResults[0])");
+  const save = h.calls.find(call => call.command === "save_stations");
+  assert.equal(save.args.stations[0].logo, good);
+  assert.deepEqual([...save.args.stations[0].artworkUrls], [failed, good]);
 });
 
 for (const [favicon, playbackFills, failedFavicon] of [[true, false], [false, false], [true, true], [false, true], [true, false, true]]) {
@@ -1587,6 +1680,29 @@ test("later pages collapse two submissions the directory resolved to one stream"
   assert.equal(h.evaluate("browseResults[0].name"), "Direct");
 });
 
+test("Browse retains case-distinct mounts and folds host case across pages", async () => {
+  const upper = directoryStation("Upper", "https://radio.test/Mount", 2);
+  const lower = directoryStation("Lower", "https://radio.test/mount", 1);
+  const alias = { ...directoryStation("Top submission", "https://elsewhere.test/listen.pls", 9),
+    resolvedUrl: "HTTP://RADIO.test/Mount/" };
+  const h = browseHarness(({ query }) => query.offset === 0
+    ? { offered: 40, hasMore: true, stations: [upper, lower] }
+    : { offered: 1, hasMore: false, stations: [alias] });
+  seedSelects(h);
+  await h.evaluate("browseSearch(false)");
+  const list = h.el("#browse-list");
+  await list.querySelector(".browse-more").dispatch("click");
+  const rows = list.querySelectorAll(".browse-row");
+  assert.deepEqual(rows.map(row => row.dataset.url).sort(), [alias.url, lower.url]);
+  await rows.find(row => row.dataset.url === alias.url).querySelector(".browse-save").dispatch("click");
+  assert.equal(rows.find(row => row.dataset.url === lower.url).querySelector(".browse-save").textContent, "+ Save");
+  await rows.find(row => row.dataset.url === lower.url).querySelector(".browse-save").dispatch("click");
+  assert.equal(h.evaluate("state.stations.length"), 2);
+  assert.equal(h.evaluate('sameStream("HTTP://DJ:Pass@RADIO.test/Mount/", "https://DJ:Pass@radio.test/Mount")'), true);
+  assert.equal(h.evaluate('sameStream("https://DJ:Pass@radio.test/Mount", "https://dj:Pass@radio.test/Mount")'), false);
+  assert.equal(h.evaluate('sameStream("https://DJ:Pass@radio.test/Mount", "https://DJ:pass@radio.test/Mount")'), false);
+});
+
 test("a later submission bridges changing checked URLs without trapping Next", async () => {
   const submitted = "https://radio.test/live";
   const checkedOne = "https://cdn.test/live?check=one";
@@ -1632,7 +1748,7 @@ test("a higher-voted Browse submission keeps a prior submission marked Saved", a
 });
 
 test("a directory match across separate searches survives a pending save and reopening", async () => {
-  const directoryStreamId = "a".repeat(64);
+  const directoryStreamId = `v2:${"a".repeat(64)}`;
   const resolvedUrl = "https://cdn.test/live?station=First";
   const first = { ...directoryStation("First", "https://one.test/listen.pls?channel=1"), directoryStreamId, resolvedUrl };
   const second = { ...directoryStation("Second", "https://two.test/listen.m3u"), directoryStreamId, resolvedUrl };
@@ -1680,8 +1796,8 @@ test("a Browse result recognizes a stored directory ID from before root query no
   h.evaluate(`state.stations = [{ id: "old", name: "Old", url: "https://old.test/listen",
     directoryStreamId: "${legacy}" }];
     browseResults = [{ name: "New", url: "https://new.test/listen",
-      resolvedUrl: "https://cdn.test?station=A", directoryStreamId: "${"b".repeat(64)}",
-      legacyDirectoryStreamId: "${legacy}" }];
+      resolvedUrl: "https://cdn.test?station=A", directoryStreamId: "v2:${"b".repeat(64)}",
+      legacyDirectoryStreamIds: ["${legacy}"] }];
     renderBrowse()`);
 
   const save = h.el("#browse-list").querySelector(".browse-save");
@@ -1856,12 +1972,12 @@ test("filter lists sort in the reader's alphabet, with a leading The set aside",
   assert.deepEqual(h.el("#browse-country").options.map((entry) => entry.value), expected);
 });
 
-test("stream comparison folds only ASCII case, as the backend's stream key does", () => {
+test("stream comparison normalizes host and escape case while preserving path and query selectors", () => {
   const h = createHarness();
-  assert.equal(h.evaluate('sameStream("HTTP://Radio.Test/Live/", "https://radio.test/live")'), true);
+  assert.equal(h.evaluate('sameStream("HTTP://Radio.Test/Live/", "https://radio.test/Live")'), true);
   assert.equal(h.evaluate('sameStream("https://radio.test/%C3%96", "https://radio.test/%c3%96")'), true);
   assert.equal(h.evaluate('sameStream("https://radio.test/Ö", "https://radio.test/ö")'), false);
-  assert.equal(h.evaluate('sameStream("https://radio.test/Live?station=A", "http://radio.test/live?station=A")'), true);
+  assert.equal(h.evaluate('sameStream("https://radio.test/Live?station=A", "http://radio.test/live?station=A")'), false);
   assert.equal(h.evaluate('sameStream("https://radio.test/live?station=A", "https://radio.test/live?station=a")'), false);
   assert.equal(h.evaluate('sameStream("https://radio.test/live?station=A/", "https://radio.test/live?station=A")'), false);
   assert.equal(h.evaluate('sameStream("https://radio.test?station=A", "https://radio.test/?station=A")'), true);

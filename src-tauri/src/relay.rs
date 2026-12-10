@@ -13,8 +13,8 @@
 //! Relaying also puts playlist resolution, redirects and Shoutcast v1 on the
 //! side that already knows how to do all three.
 //!
-//! Loopback only, registered tokens only, GET only. The webview is the sole
-//! intended client and none of this should be reachable from off the machine.
+//! Loopback only, registered tokens only, GET only. The webview and Linux
+//! system media controls can read their respective media from this listener.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use aerowave_core::icy::MetaStrip;
 use aerowave_core::local_media;
+use aerowave_core::radio_clock::RadioClock;
 use aerowave_core::stream_tags::StreamTags;
 use futures_util::future::{select, Either};
 use futures_util::StreamExt;
@@ -46,6 +47,8 @@ pub struct Relay {
     on_event: EventSink,
     #[cfg(target_os = "linux")]
     files: Mutex<FileRoutes>,
+    #[cfg(target_os = "linux")]
+    artwork: Mutex<Option<(String, Arc<[u8]>)>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -76,10 +79,17 @@ pub enum RelayEvent<'a> {
         station_url: &'a str,
         connection_id: u64,
         title: &'a str,
+        position: Option<TitlePosition>,
     },
 }
 
 pub type EventSink = Arc<dyn Fn(RelayEvent<'_>) + Send + Sync>;
+
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct TitlePosition {
+    pub seconds: Option<f64>,
+    pub bytes: u64,
+}
 
 #[derive(Default)]
 struct Routes {
@@ -109,10 +119,33 @@ fn token() -> String {
 impl Relay {
     /// Bind the loopback listener and start accepting. Port 0: the OS picks
     /// one, so nothing is assumed about what happens to be free.
+    #[allow(dead_code)] // Standalone transport examples also start their own relay.
     pub async fn start(on_event: EventSink) -> Result<Arc<Self>, String> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(|e| format!("could not open the local relay: {e}"))?;
+        Self::accept(listener, on_event)
+    }
+
+    /// Linux chooses its origin before Tauri creates the main webview and CSP.
+    #[cfg(target_os = "linux")]
+    pub fn reserve_listener() -> std::io::Result<std::net::TcpListener> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn start_reserved(
+        listener: std::net::TcpListener,
+        on_event: EventSink,
+    ) -> Result<Arc<Self>, String> {
+        let listener = TcpListener::from_std(listener)
+            .map_err(|e| format!("could not open the local relay: {e}"))?;
+        Self::accept(listener, on_event)
+    }
+
+    fn accept(listener: TcpListener, on_event: EventSink) -> Result<Arc<Self>, String> {
         let port = listener
             .local_addr()
             .map_err(|e| format!("the local relay has no address: {e}"))?
@@ -123,6 +156,8 @@ impl Relay {
             on_event,
             #[cfg(target_os = "linux")]
             files: Mutex::new(FileRoutes::default()),
+            #[cfg(target_os = "linux")]
+            artwork: Mutex::new(None),
         });
         let accepting = relay.clone();
         tokio::spawn(async move {
@@ -141,6 +176,37 @@ impl Relay {
             }
         });
         Ok(relay)
+    }
+
+    /// Keep the one thumbnail named by the active media session. The panel
+    /// may fetch it again while playback is paused.
+    #[cfg(target_os = "linux")]
+    pub fn media_artwork_url(&self, picture: Option<&str>) -> Option<String> {
+        let art = picture.and_then(local_media::artwork_png).and_then(|bytes| {
+            tauri::image::Image::from_bytes(&bytes).ok()?;
+            Some((token(), Arc::<[u8]>::from(bytes)))
+        });
+        let url = art.as_ref().map(|(token, _)| {
+            format!("http://127.0.0.1:{}/art/{token}", self.port)
+        });
+        *self.artwork.lock().unwrap() = art;
+        url
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn serve_artwork(&self, socket: &mut TcpStream, token: &str) -> std::io::Result<()> {
+        let bytes = self.artwork.lock().unwrap().as_ref()
+            .filter(|(current, _)| current == token)
+            .map(|(_, bytes)| bytes.clone());
+        let Some(bytes) = bytes else {
+            return reply(socket, "404 Not Found").await;
+        };
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        );
+        socket.write_all(head.as_bytes()).await?;
+        tokio::time::timeout(RELAY_READ_TIMEOUT, socket.write_all(&bytes)).await?
     }
 
     /// Give a station URL a local address. The same URL keeps the same token,
@@ -326,11 +392,16 @@ impl Relay {
         let Some(request) = read_request(&mut socket).await? else {
             return reply(&mut socket, "400 Bad Request").await;
         };
-        if request.file {
+        match request.kind {
             #[cfg(target_os = "linux")]
-            return self.serve_file(&mut socket, request).await;
+            local_media::RequestKind::File => return self.serve_file(&mut socket, request).await,
+            #[cfg(target_os = "linux")]
+            local_media::RequestKind::Artwork => {
+                return self.serve_artwork(&mut socket, &request.token).await;
+            }
+            local_media::RequestKind::Station => {}
             #[cfg(not(target_os = "linux"))]
-            return reply(&mut socket, "404 Not Found").await;
+            _ => return reply(&mut socket, "404 Not Found").await,
         }
         let Some(route) = self.upstream_for(&request.token) else {
             return reply(&mut socket, "404 Not Found").await;
@@ -370,18 +441,18 @@ impl Relay {
             }
         };
         let relay_url = self.station_url(token);
-        let emit = |title: Option<&str>| {
+        let emit = |title: Option<&str>, position: Option<TitlePosition>| {
             if route.station.quiet || route.connection_id.load(Ordering::Relaxed) != connection_id {
                 return;
             }
             let station_url = route.station.url.as_str();
             let relay_url = relay_url.as_str();
             (self.on_event)(match title {
-                Some(title) => RelayEvent::Title { relay_url, station_url, connection_id, title },
+                Some(title) => RelayEvent::Title { relay_url, station_url, connection_id, title, position },
                 None => RelayEvent::Source { relay_url, station_url, connection_id, info: &source.info },
             });
         };
-        emit(None);
+        emit(None, None);
         let content_type = source.info.content_type.as_deref().unwrap_or("audio/mpeg");
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-store\r\n\
@@ -390,8 +461,9 @@ impl Relay {
         );
         socket.write_all(head.as_bytes()).await?;
         let mut pipe = Pipe::new(
-            (!route.station.quiet).then_some(|title: &str| emit(Some(title))),
+            (!route.station.quiet).then_some(|title: &str, position| emit(Some(title), position)),
             source.metaint,
+            source.info.bitrate.as_deref().and_then(|s| s.trim().parse().ok()),
             content_type,
             &source.info.url,
         );
@@ -464,20 +536,26 @@ impl Routes {
 struct Pipe<F> {
     on_title: Option<F>,
     strip: Option<MetaStrip>,
+    clock: Option<RadioClock>,
+    kbps: Option<u32>,
     tags: Option<StreamTags>,
     audio: Vec<u8>,
     last: Option<String>,
 }
 
-impl<F: Fn(&str)> Pipe<F> {
+impl<F: Fn(&str, Option<TitlePosition>)> Pipe<F> {
     fn new(
         on_title: Option<F>,
         metaint: usize,
+        kbps: Option<u32>,
         content_type: &str,
         metadata_url: &str,
     ) -> Self {
         let tags = on_title.as_ref().and_then(|_| StreamTags::for_stream(content_type, metadata_url));
         Self {
+            clock: (!cfg!(target_os = "android") && on_title.is_some() && metaint > 0)
+                .then(RadioClock::default),
+            kbps,
             on_title,
             strip: (metaint > 0).then(|| MetaStrip::new(metaint)),
             tags,
@@ -492,24 +570,36 @@ impl<F: Fn(&str)> Pipe<F> {
         chunk: &[u8],
     ) -> std::io::Result<()> {
         self.audio.clear();
-        let mut titles = match self.strip.as_mut() {
-            Some(strip) => strip.push(chunk, &mut self.audio),
-            None => {
-                self.audio.extend_from_slice(chunk);
-                Vec::new()
+        let mut titles = Vec::new();
+        if let Some(strip) = &mut self.strip {
+            let mut boundaries = Vec::new();
+            strip.push_with_offsets(chunk, &mut self.audio, |offset, title| boundaries.push((offset, title)));
+            let mut start = 0;
+            for (offset, title) in boundaries {
+                let position = self.clock.as_mut().map(|clock| {
+                    clock.advance(&self.audio[start..offset]);
+                    TitlePosition { bytes: clock.byte_position(), seconds: clock.seconds(self.kbps) }
+                });
+                titles.push((title, position));
+                start = offset;
             }
-        };
+            if let Some(clock) = &mut self.clock {
+                clock.advance(&self.audio[start..]);
+            }
+        } else {
+            self.audio.extend_from_slice(chunk);
+        }
         if let Some(tags) = self.tags.as_mut() {
-            titles.extend(tags.push(&self.audio));
+            titles.extend(tags.push(&self.audio).into_iter().map(|title| (title, None)));
         }
         tokio::time::timeout(RELAY_READ_TIMEOUT, socket.write_all(&self.audio)).await??;
         if let Some(on_title) = &self.on_title {
-            for title in titles {
+            for (title, position) in titles {
                 // Some streams repeat the current title in every block.
                 if self.last.as_deref() == Some(title.as_str()) {
                     continue;
                 }
-                on_title(&title);
+                on_title(&title, position);
                 self.last = Some(title);
             }
         }

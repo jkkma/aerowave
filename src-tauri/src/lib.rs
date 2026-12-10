@@ -4,6 +4,7 @@
 //! and everything that has to keep working while the window is hidden. The
 //! webview owns media playback and the face; native audio owns the emergency tone.
 
+mod artwork_requests;
 mod backup;
 mod browse;
 mod emergency_tone;
@@ -599,6 +600,7 @@ async fn hls_response(
 struct IcyTitle<'a> {
     url: &'a str,
     title: &'a str,
+    position: Option<relay::TitlePosition>,
     relay_url: &'a str,
     connection_id: u64,
 }
@@ -632,6 +634,20 @@ fn relay_url(state: State<'_, AppState>, url: String, quiet: Option<bool>) -> Op
 fn relay_close(state: State<'_, AppState>, relay_url: String) {
     if let Some(relay) = state.relay.lock().unwrap().as_ref() {
         relay.close_prepared(&relay_url);
+    }
+}
+
+#[tauri::command]
+fn media_artwork_url(state: State<'_, AppState>, picture: Option<String>) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let relay = state.relay.lock().unwrap().clone()?;
+        relay.media_artwork_url(picture.as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state, picture);
+        None
     }
 }
 
@@ -747,8 +763,13 @@ async fn browse_tags() -> Result<Vec<browse::Tag>, String> {
 /// has to be same-origin or CORS-cleared, which a broadcaster's logo host
 /// will not be.
 #[tauri::command]
-async fn station_logo(url: String) -> Result<String, browse::LogoFailure> {
-    browse::logo(&url).await
+async fn station_logo(url: String, thumbnail_id: Option<String>) -> Result<String, browse::LogoFailure> {
+    let work = browse::logo(&url);
+    match thumbnail_id {
+        Some(id) => artwork_requests::thumbnails().run(id, work).await
+            .map_err(browse::LogoFailure::retryable)?,
+        None => work.await,
+    }
 }
 
 /// Look a station's artwork up in the directory, for one saved without any.
@@ -760,13 +781,23 @@ async fn station_art(
     url: String,
     resolved_url: Option<String>,
     excluded_urls: Option<Vec<String>>,
+    thumbnail_id: Option<String>,
 ) -> Result<Option<browse::Art>, String> {
-    browse::art(
+    let excluded_urls = excluded_urls.unwrap_or_default();
+    let work = browse::art(
         &url,
         resolved_url.as_deref().unwrap_or(""),
-        &excluded_urls.unwrap_or_default(),
-    )
-    .await
+        &excluded_urls,
+    );
+    match thumbnail_id {
+        Some(id) => artwork_requests::thumbnails().run(id, work).await?,
+        None => work.await,
+    }
+}
+
+#[tauri::command]
+fn cancel_station_thumbnail(thumbnail_id: String) {
+    artwork_requests::thumbnails().cancel(&thumbnail_id);
 }
 
 /// What one filter leaves available to the other: the genres in a country, or
@@ -1154,6 +1185,21 @@ const HLS_ORIGIN: &str = "http://awhls.localhost";
 #[cfg(not(any(windows, target_os = "android")))]
 const HLS_ORIGIN: &str = "awhls://localhost";
 
+#[cfg(target_os = "linux")]
+fn allow_relay_artwork(context: &mut tauri::Context<tauri::Wry>, port: u16) {
+    use tauri::utils::config::{Csp, CspDirectiveSources};
+
+    let origin = format!("http://127.0.0.1:{port}");
+    let security = &mut context.config_mut().app.security;
+    for policy in [&mut security.csp, &mut security.dev_csp].into_iter().flatten() {
+        let mut directives: HashMap<String, CspDirectiveSources> = policy.clone().into();
+        if let Some(images) = directives.get_mut("img-src") {
+            images.push(&origin);
+            *policy = Csp::from(directives);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let hls_state: Arc<hls::Hls> = Arc::new(hls::Hls::default());
@@ -1167,6 +1213,19 @@ pub fn run() {
             std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview);
         }
     }
+
+    let context = tauri::generate_context!();
+    // WebKit must decode a session image before MPRIS advertises its URL.
+    // Grant only this listener's origin to images before the window is built.
+    #[cfg(target_os = "linux")]
+    let (context, relay_listener) = {
+        let mut context = context;
+        let listener = relay::Relay::reserve_listener();
+        if let Some(address) = listener.as_ref().ok().and_then(|socket| socket.local_addr().ok()) {
+            allow_relay_artwork(&mut context, address.port());
+        }
+        (context, listener)
+    };
 
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
@@ -1207,10 +1266,8 @@ pub fn run() {
                 hls: hls_state,
             });
 
-            // The relay binds a port, so it cannot be built before the async
-            // runtime is up. Nothing waits on it: the first station is played
-            // long after this resolves, and if it never does, playback still
-            // works the old way.
+            // Start serving on the async runtime. The Linux socket already
+            // reserves the port named in the webview's image policy.
             let relay_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
                 // The relay reads now-playing titles off the connection that
@@ -1218,7 +1275,7 @@ pub fn run() {
                 // how they reach the window.
                 let emitter = relay_handle.clone();
                 let on_event: relay::EventSink = Arc::new(move |event| match event {
-                    relay::RelayEvent::Title { relay_url, station_url, connection_id, title } => {
+                    relay::RelayEvent::Title { relay_url, station_url, connection_id, title, position } => {
                         #[cfg(target_os = "android")]
                         tauri_plugin_android_audio::update_stream_title(
                             &emitter,
@@ -1227,7 +1284,7 @@ pub fn run() {
                         );
                         let _ = emitter.emit(
                             "icy-title",
-                            IcyTitle { url: station_url, title, relay_url, connection_id },
+                            IcyTitle { url: station_url, title, relay_url, connection_id, position },
                         );
                     }
                     relay::RelayEvent::Source { relay_url, station_url, connection_id, info } => {
@@ -1237,7 +1294,13 @@ pub fn run() {
                         );
                     }
                 });
-                match relay::Relay::start(on_event).await {
+                #[cfg(target_os = "linux")]
+                let started = relay_listener
+                    .map_err(|e| e.to_string())
+                    .and_then(|listener| relay::Relay::start_reserved(listener, on_event));
+                #[cfg(not(target_os = "linux"))]
+                let started = relay::Relay::start(on_event).await;
+                match started {
                     Ok(relay) => {
                         *relay_handle.state::<AppState>().relay.lock().unwrap() = Some(relay);
                     }
@@ -1335,12 +1398,14 @@ pub fn run() {
             probe_stream,
             relay_url,
             relay_close,
+            media_artwork_url,
             local_file_url,
             track_artwork,
             hls_session,
             hls_close,
             browse_stations,
             station_logo,
+            cancel_station_thumbnail,
             station_art,
             browse_countries,
             browse_tags,
@@ -1368,6 +1433,6 @@ pub fn run() {
             retry_settings_storage,
             pending_alarm,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running Aerowave");
 }

@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ use aerowave_core::directory::{
     directory_host_candidates, directory_page_window, directory_stream_identity,
     directory_stream_keys, directory_tag_buckets, exact_tag_filter, first_tag, image_kind,
     is_country_code, is_directory_host, listen_url, playable_url, resolved_directory_url,
-    select_directory_host, sort_key, stream_matches, tally_directory_facets, DirectoryFacetEntry,
+    select_directory_host, sort_key, station_artwork_urls, stream_matches, tally_directory_facets, DirectoryFacetEntry,
     DirectoryFailure, DirectoryNameSearch, DirectoryStreamGroups, BITRATE_BANDS, DIRECTORY_CODECS,
 };
 use aerowave_core::network::{public_addresses, public_http_destination_allowed};
@@ -89,6 +89,7 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
 static DIRECTORY_CLIENT: OnceLock<DirectoryClient> = OnceLock::new();
 static LOGO_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static ARTWORK_DNS_SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
 type OriginResolver = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
@@ -383,9 +384,37 @@ fn logo_client() -> Result<reqwest::Client, String> {
         return Ok(existing.clone());
     }
     let built = crate::hls::client_builder()
+        .dns_resolver(Arc::new(ArtworkDns))
         .build()
         .map_err(|e| e.to_string())?;
     Ok(LOGO_CLIENT.get_or_init(|| built).clone())
+}
+
+async fn artwork_dns(host: String) -> std::io::Result<Vec<SocketAddr>> {
+    // The OS resolver can remain blocked after a thumbnail is canceled.
+    // Keep its slot until that blocking call returns to cap real DNS work.
+    let slot = ARTWORK_DNS_SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(8)))
+        .clone().acquire_owned().await.map_err(std::io::Error::other)?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        Ok((host.as_str(), 0).to_socket_addrs()?.collect())
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+struct ArtworkDns;
+
+impl reqwest::dns::Resolve for ArtworkDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addresses = artwork_dns(name.as_str().to_owned()).await?;
+            if !public_addresses(&addresses) {
+                return Err("that hostname resolves to a non-public address".into());
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -513,9 +542,9 @@ pub struct BrowseStation {
     pub resolved_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub directory_stream_id: Option<String>,
-    /// Matches existing saves whose checked root address included a slash.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub legacy_directory_stream_id: Option<String>,
+    /// Earlier hashes that unambiguously identify this checked address.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub legacy_directory_stream_ids: Vec<String>,
     /// Other submitted or checked addresses in this group of duplicates.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
@@ -529,6 +558,9 @@ pub struct BrowseStation {
     pub bitrate: u32,
     /// The station's own artwork, if it has any that could be played back.
     pub favicon: String,
+    /// Artwork published by other submissions for the same stream.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artwork_urls: Vec<String>,
     pub votes: i64,
     /// An HLS station. Flagged, not hidden, and no longer a warning: these
     /// play, through hls.js rather than by the webview itself.
@@ -791,7 +823,7 @@ impl LogoFailure {
         }
     }
 
-    fn retryable(message: impl Into<String>) -> Self {
+    pub(crate) fn retryable(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             retryable: true,
@@ -969,9 +1001,7 @@ pub async fn art(
         let mut candidates = Vec::new();
         for query in phase {
             let found = art_candidates(directory, query, requested_url, requested_resolved,
-                &mut public_hosts, |host| async move {
-                    Ok(tokio::net::lookup_host((host, 0)).await?.collect())
-                }).await;
+                &mut public_hosts, artwork_dns).await;
             match found {
                 Ok(found) => candidates.extend(found),
                 Err(error) => {
@@ -1044,9 +1074,9 @@ fn browse_station(entry: Raw) -> Option<BrowseStation> {
         return None;
     }
     let resolved_url = resolved_directory_url(text(&entry.url_resolved)).unwrap_or_default();
-    let (directory_stream_id, legacy_directory_stream_id) =
+    let (directory_stream_id, legacy_directory_stream_ids) =
         directory_stream_identity(&url, &resolved_url)
-            .map(|identity| (Some(identity.id), identity.legacy_id))
+            .map(|identity| (Some(identity.id), identity.legacy_ids))
             .unwrap_or_default();
 
     let tags = clean_name(text(&entry.tags), 120);
@@ -1056,7 +1086,7 @@ fn browse_station(entry: Raw) -> Option<BrowseStation> {
         uuid: entry.stationuuid.unwrap_or_default(),
         name,
         directory_stream_id,
-        legacy_directory_stream_id,
+        legacy_directory_stream_ids,
         url,
         resolved_url,
         aliases: Vec::new(),
@@ -1067,6 +1097,7 @@ fn browse_station(entry: Raw) -> Option<BrowseStation> {
         // http(s) only, and by the same rule a stream URL is held to: the
         // directory carries `file:` and worse in this field.
         favicon: playable_url(text(&entry.favicon), "").unwrap_or_default(),
+        artwork_urls: Vec::new(),
         codec: clean_name(text(&entry.codec), 12),
         bitrate: number(&entry.bitrate).clamp(0, 100_000) as u32,
         votes: number(&entry.votes),
@@ -1096,11 +1127,24 @@ fn collapse_stations(stations: Vec<BrowseStation>) -> Vec<BrowseStation> {
         }
         // The highest-voted submission takes the first appearance's position.
         let winner = &mut kept[index];
-        if station.votes > winner.votes {
+        let replacing = station.votes > winner.votes;
+        if replacing {
             std::mem::swap(winner, &mut station);
             std::mem::swap(&mut winner.aliases, &mut station.aliases);
             winner.aliases.retain(|url| url != &winner.url && url != &winner.resolved_url);
         }
+        let favicon = winner.favicon.as_str();
+        let alternate = station.favicon.as_str();
+        winner.artwork_urls = station_artwork_urls(
+            std::iter::once(favicon)
+                .chain(replacing.then_some(alternate))
+                .chain(winner.artwork_urls.iter().map(String::as_str))
+                .chain(std::iter::once(alternate))
+                .chain(station.artwork_urls.iter().map(String::as_str)),
+        )
+        .into_iter()
+        .filter(|url| url != favicon)
+        .collect();
         for address in [station.url, station.resolved_url] {
             if !address.is_empty()
                 && address != winner.url

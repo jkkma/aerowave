@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+#[path = "../src/artwork_requests.rs"]
+mod artwork_requests;
 #[path = "../src/browse.rs"]
 mod browse;
 #[path = "../src/hls.rs"]
@@ -64,6 +66,82 @@ async fn reply(socket: &mut TcpStream, status: u16, body: &str) {
     let _ = socket.write_all(response.as_bytes()).await;
 }
 
+async fn check_collapsed_artwork() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let Some(request) = read_request(&mut socket).await else { continue; };
+            let body = if request.starts_with("GET /json/servers ") {
+                r#"[{"name":"good.example"}]"#
+            } else {
+                r#"[
+                    {"name":"Alias A","url":"https://radio.example/first","url_resolved":"https://cdn.example/live","favicon":"https://images.example/First.png","votes":1},
+                    {"name":"Unrelated","url":"https://radio.example/other","favicon":"https://images.example/other.png","votes":5},
+                    {"name":"Winner","url":"https://radio.example/winner","url_resolved":"https://cdn.example/live","favicon":"https://images.example/dead.png","votes":4},
+                    {"name":"Alias B","url":"https://radio.example/second","url_resolved":"https://cdn.example/live","favicon":"https://images.example/second.png","votes":2},
+                    {"name":"Bad","url":"https://radio.example/bad","url_resolved":"https://cdn.example/live","favicon":"file:///tmp/secret.png","votes":0}
+                ]"#
+            };
+            reply(&mut socket, 200, body).await;
+        }
+    });
+    let client_origin = origin.clone();
+    let client = browse::DirectoryClient::with_endpoints(
+        format!("{origin}/json/servers"), "good.example", "example", Arc::new(move |_| client_origin.clone()),
+    ).unwrap();
+    let page = browse::search_with(&client, browse::Query { limit: 40, ..Default::default() }).await.unwrap();
+    assert_eq!(page.stations.len(), 2);
+    let winner = page.stations.iter().find(|station| station.name == "Winner").unwrap();
+    assert_eq!(winner.favicon, "https://images.example/dead.png");
+    assert_eq!(winner.artwork_urls, ["https://images.example/First.png", "https://images.example/second.png"]);
+    let unrelated = page.stations.iter().find(|station| station.name == "Unrelated").unwrap();
+    assert!(unrelated.artwork_urls.is_empty());
+    task.abort();
+    println!("PASS: collapsed submissions keep alternate favicons for their stream only");
+}
+
+async fn check_thumbnail_cancellation() {
+    let requests = Arc::new(artwork_requests::ThumbnailRequests::default());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut old = Vec::new();
+    let mut sockets = Vec::new();
+    for index in 0..4 {
+        let id = format!("old{index}");
+        let request = client.get(format!("{origin}/{id}")).send();
+        let router = requests.clone();
+        old.push((id.clone(), tokio::spawn(async move { router.run(id, request).await })));
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
+        assert!(read_request(&mut socket).await.unwrap().contains(&format!("/old{index}")));
+        sockets.push(socket);
+    }
+    let new_get = client.get(format!("{origin}/replacement")).send();
+    let router = requests.clone();
+    let new = tokio::spawn(async move { router.run("new".into(), new_get).await });
+    assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    for (id, _) in &old {
+        requests.cancel(id);
+    }
+    let (mut replacement, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
+    assert!(read_request(&mut replacement).await.unwrap().contains("/replacement"));
+    reply(&mut replacement, 200, "{}").await;
+    assert!(new.await.unwrap().unwrap().unwrap().status().is_success());
+    for (_, task) in old {
+        assert!(matches!(task.await.unwrap(), Err("Thumbnail canceled")));
+    }
+    for mut socket in sockets {
+        let mut byte = [0; 1];
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(2), socket.read(&mut byte)).await, Ok(Ok(0) | Err(_))));
+    }
+    requests.cancel("early");
+    let unwanted = async { panic!("cancellation arriving before work must prevent it from running") };
+    assert!(matches!(requests.run("early".into(), unwanted).await, Err("Thumbnail canceled")));
+    println!("PASS: canceled thumbnail HTTP work releases all four admissions for a replacement");
+}
+
 async fn check_visible_names() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -97,6 +175,11 @@ async fn check_visible_names() {
                     "1002" => reply(&mut socket, 200, r#"[{"name":"Distant   Station","url":"https://distant.example/live"}]"#).await,
                     _ => reply(&mut socket, 400, "[]").await,
                 },
+                "Mounted%Station" => reply(&mut socket, 200, r#"[
+                    {"name":"Mounted Station Upper","url":"https://upper.example/listen","url_resolved":"https://cdn.example/Mount","codec":"MP3","votes":1},
+                    {"name":"Mounted Station Lower","url":"https://lower.example/listen","url_resolved":"https://cdn.example/mount","codec":"MP3","votes":2},
+                    {"name":"Mounted Station Alias","url":"https://alias.example/listen","url_resolved":"HTTP://CDN.example/Mount/","codec":"MP3","votes":9}
+                ]"#).await,
                 r"100\%" => reply(&mut socket, 200, r#"[{"name":"100% Radio","url":"https://real.example/live"}]"#).await,
                 _ => reply(&mut socket, 400, "[]").await,
             }
@@ -120,6 +203,18 @@ async fn check_visible_names() {
     let facets = browse::facets_with(&client, query(0)).await.unwrap();
     assert_eq!(facets.codecs.iter().find(|entry| entry.key == "MP3").unwrap().stations, 2);
     assert_eq!(facets.codecs.iter().find(|entry| entry.key == "FLAC").unwrap().stations, 0);
+    let mounted = || browse::Query { name: "Mounted Station".into(), limit: 40, ..Default::default() };
+    let page = browse::search_with(&client, mounted()).await.unwrap();
+    assert_eq!(page.stations.len(), 2);
+    let upper = &page.stations[0];
+    let lower = &page.stations[1];
+    assert_eq!(upper.url, "https://alias.example/listen");
+    assert!(upper.aliases.contains(&"https://upper.example/listen".to_string()));
+    assert_eq!(lower.url, "https://lower.example/listen");
+    assert_ne!(upper.directory_stream_id, lower.directory_stream_id);
+    assert!(upper.legacy_directory_stream_ids.is_empty() && lower.legacy_directory_stream_ids.is_empty());
+    let facets = browse::facets_with(&client, mounted()).await.unwrap();
+    assert_eq!(facets.codecs.iter().find(|entry| entry.key == "MP3").unwrap().stations, 2);
     let percent = browse::search_with(&client, browse::Query {
         name: "100%".into(), limit: 40, ..Default::default()
     }).await.unwrap();
@@ -325,6 +420,8 @@ async fn check_artwork_does_not_share_private_dns_names() {
 #[tokio::main]
 async fn main() {
     check_artwork_does_not_share_private_dns_names().await;
+    check_collapsed_artwork().await;
+    check_thumbnail_cancellation().await;
     check_case(
         "closed connection retries the sole mirror",
         Failure::Closed,

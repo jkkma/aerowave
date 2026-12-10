@@ -332,12 +332,12 @@ function logoCanvas(image) {
   const ctx = canvas.getContext("2d");
   ctx.imageSmoothingEnabled = false;
 
-  // Fill the whole texture first so transparent parts of the source stay
-  // white after the artwork is cropped to cover the ball.
+  // The backing extends the transparent art to the square texture while
+  // keeping the entire wordmark visible.
   ctx.fillStyle = LOGO_BACKING;
   ctx.fillRect(0, 0, size, size);
 
-  const scale = Math.max(size / image.width, size / image.height);
+  const scale = Math.min(size / image.width, size / image.height);
   const w = image.width * scale;
   const h = image.height * scale;
   ctx.drawImage(image, (size - w) / 2, (size - h) / 2, w, h);

@@ -512,6 +512,145 @@ test("a direct fallback does not restart polling after three titleless polls", a
   assert.equal(h.calls.filter(({ command, args }) => command === "probe_stream" && args.wantTitle).length, 3);
 });
 
+test("direct fallback clears a relay song even if the replacement never reports a title", async () => {
+  const h = createHarness({ invoke: (command, args) => command === "probe_stream"
+    ? { url: args.url, directFallbackAllowed: true } : undefined });
+  await h.evaluate("play({kind:'station',url:'http://192.168.1.22/live',title:'Radio'})");
+  h.evaluate("onStreamTitle({relayUrl:mediaLoad.relayUrl,title:'Old relay song'})");
+  assert.equal(h.el("#np-track").textContent, "Old relay song");
+  h.audios[0].error = { code: 4 };
+  await h.audios[0].dispatch("error");
+  await flush();
+  assert.equal(h.audios[0].src, "http://192.168.1.22/live");
+  assert.equal(h.el("#np-track").textContent, "");
+  const newPoll = h.evaluate("player.metaTimer");
+  for (let i = 0; i < 2; i++) await h.fireTimer(newPoll);
+  assert.equal(h.evaluate("player.metaTimer"), null);
+  assert.equal(h.el("#np-track").textContent, "");
+});
+
+test("direct fallback transfers an active titleless poll to the new media load", async () => {
+  const h = createHarness({ invoke: (command, args) => command === "probe_stream"
+    ? { url: args.url, directFallbackAllowed: true, title: args.wantTitle ? "Now on air" : null } : undefined });
+  await h.evaluate("play({kind:'station',url:'http://192.168.1.22/live',title:'Radio'})");
+  const oldPoll = h.evaluate("player.metaTimer");
+  h.audios[0].error = { code: 4 };
+  await h.audios[0].dispatch("error");
+  await flush();
+  const currentPoll = h.evaluate("player.metaTimer");
+  assert.notEqual(currentPoll, oldPoll);
+  assert.equal(h.timers.has(oldPoll), false);
+  await h.fireTimer(currentPoll);
+  assert.equal(h.calls.filter(call => call.command === "probe_stream" && call.args.wantTitle).length, 2);
+  assert.equal(h.el("#np-track").textContent, "Now on air");
+});
+
+test("ICY titles received in a startup burst follow media time and retire with their connection", async () => {
+  const h = createHarness({ navigator: { mediaSession: {} } });
+  h.context.window.MediaMetadata = class { constructor(value) { Object.assign(this, value); } };
+  await h.evaluate("play({kind:'station',url:'https://station.example/live',title:'Radio'})");
+  h.evaluate(`const mount = { url:player.source.url, relayUrl:mediaLoad.relayUrl, connectionId:1 };
+    onRelaySource(mount);
+    onStreamTitle({...mount, title:'First', position:{seconds:1, bytes:16000}});
+    onStreamTitle({...mount, title:'Second', position:{seconds:12, bytes:192000}});
+    onStreamTitle({...mount, title:'Old clear', position:{seconds:22, bytes:352000}});`);
+  const advance = async (seconds) => {
+    h.audios[0].readyState = 4;
+    h.audios[0].currentTime = seconds;
+    await h.audios[0].dispatch("timeupdate");
+    return h.context.navigator.mediaSession.metadata.title;
+  };
+  assert.equal(await advance(0.07), "Radio");
+  assert.equal(await advance(1.1), "First");
+  assert.equal(await advance(11.8), "First");
+  assert.equal(await advance(12.05), "Second");
+  h.evaluate(`onRelaySource({...mount, connectionId:2});
+    onStreamTitle({...mount, connectionId:2, title:'Reopened', position:{seconds:1, bytes:16000}})`);
+  assert.equal(await advance(12.1), "Radio");
+  assert.equal(await advance(13.2), "Reopened");
+  assert.equal(await advance(23), "Reopened");
+});
+
+for (const decoded of [undefined, 350000]) {
+  test(`ICY startup waits for estimated playback time with ${decoded ? "predecoded bytes" : "no decoder counter or buffer"}`, async () => {
+    const h = createHarness();
+    await h.evaluate("play({kind:'station',url:'https://station.example/live',title:'Radio'})");
+    const audio = h.audios[0];
+    audio.webkitAudioDecodedByteCount = decoded;
+    h.evaluate(`const mount = {url:player.source.url,relayUrl:mediaLoad.relayUrl,connectionId:1};
+      onRelaySource(mount);
+      onStreamTitle({...mount,title:'First',position:{seconds:null,bytes:16000}});
+      onStreamTitle({...mount,title:'Future',position:{seconds:null,bytes:192000}});`);
+    const advance = async (time) => {
+      audio.readyState = 4;
+      audio.currentTime = time;
+      await audio.dispatch("timeupdate");
+      return h.el("#np-track").textContent;
+    };
+    assert.equal(h.el("#np-track").textContent, "");
+    assert.equal(await advance(0.1), "");
+    assert.equal(await advance(1.1), "First");
+    assert.equal(await advance(11.9), "First");
+    assert.equal(await advance(12.1), "Future");
+  });
+}
+
+test("sustained decoder byte progress refines only ICY cues without known timing", async () => {
+  const h = createHarness();
+  await h.evaluate("play({kind:'station',url:'https://station.example/live',title:'Radio'})");
+  const audio = h.audios[0];
+  h.evaluate(`const mount = {url:player.source.url,relayUrl:mediaLoad.relayUrl,connectionId:1};
+    onRelaySource(mount);
+    onStreamTitle({...mount,title:'Estimated',position:{seconds:null,bytes:160000}});
+    onStreamTitle({...mount,title:'Known',position:{seconds:7,bytes:800000}});`);
+  const advance = async (time, bytes) => {
+    audio.readyState = 4;
+    audio.currentTime = time;
+    audio.webkitAudioDecodedByteCount = bytes;
+    await audio.dispatch("timeupdate");
+    return h.el("#np-track").textContent;
+  };
+  assert.equal(await advance(0.2, 350000), "");
+  assert.equal(await advance(2.3, 417200), "");
+  assert.equal(await advance(4.4, 484400), "");
+  assert.equal(await advance(4.9, 500400), "");
+  assert.equal(await advance(5.1, 506800), "Estimated");
+  assert.equal(await advance(6.9, 564400), "Estimated");
+  assert.equal(await advance(7.1, 570800), "Known");
+});
+
+for (const mode of ["append", "rewind before source", "rewind after source"]) {
+  test(`ICY known and estimated timing rebase on same-token ${mode}`, async () => {
+    const h = createHarness();
+    await h.evaluate("play({kind:'station',url:'https://station.example/live',title:'Radio'})");
+    const audio = h.audios[0];
+    audio.buffered = { length: 1, end: () => 10 };
+    const advance = async (time) => {
+      audio.readyState = 4;
+      audio.currentTime = time;
+      await audio.dispatch("timeupdate");
+      return h.el("#np-track").textContent;
+    };
+    h.evaluate(`const mount = {url:player.source.url,relayUrl:mediaLoad.relayUrl,connectionId:1};
+      onRelaySource(mount);
+      onStreamTitle({...mount,title:'Old Exact',position:{seconds:2,bytes:32000}});
+      onStreamTitle({...mount,title:'Retired cue',position:{seconds:25,bytes:400000}});`);
+    assert.equal(await advance(5), "Old Exact");
+    h.evaluate("mediaLoad.relayByteRate = 32000");
+    if (mode === "rewind before source") await advance(0);
+    h.evaluate(`onRelaySource({...mount,connectionId:2});
+      onStreamTitle({...mount,connectionId:2,title:'New exact',position:{seconds:1,bytes:16000}});
+      onStreamTitle({...mount,connectionId:2,title:'New estimated',position:{seconds:null,bytes:48000}});`);
+    if (mode === "rewind after source") await advance(0);
+    const base = mode === "append" ? 10 : 0;
+    assert.equal(await advance(base + 0.9), "");
+    assert.equal(await advance(base + 1.1), "New exact");
+    assert.equal(await advance(base + 2.9), "New exact");
+    assert.equal(await advance(base + 3.1), "New estimated");
+    assert.equal(await advance(30), "New estimated");
+  });
+}
+
 for (const routed of [null, "http://127.0.0.1:1234/f/private-token"]) {
   test(`local files use ${routed ? "the scoped media route" : "the platform asset URL"}`, async () => {
     const h = createHarness({ invoke: (command) => command === "local_file_url" ? routed : undefined });

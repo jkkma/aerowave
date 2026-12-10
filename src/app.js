@@ -1116,6 +1116,25 @@ function showNowPlaying(title, sub, meta) {
   if (IS_ANDROID) renderAndroidMiniPlayer();
 }
 
+let linuxMediaArtwork = null;
+let linuxMediaArtworkTask = Promise.resolve();
+
+function publishLinuxMediaArtwork(source, picture) {
+  if (!IS_LINUX_WEBVIEW ||
+      (linuxMediaArtwork?.source === source && linuxMediaArtwork?.picture === picture)) return;
+  const artwork = { source, picture, url: null };
+  linuxMediaArtwork = artwork;
+  // Linux media controls open the URL in another process. Serialize token
+  // replacement so a delayed upload cannot retire a newer cover.
+  linuxMediaArtworkTask = linuxMediaArtworkTask.then(async () => {
+    if (linuxMediaArtwork !== artwork) return;
+    try {
+      artwork.url = await invoke("media_artwork_url", { picture });
+      if (linuxMediaArtwork === artwork && player.source === source) updateMediaMetadata();
+    } catch { /* Audio and title updates work without artwork. */ }
+  });
+}
+
 function updateMediaMetadata() {
   // Android's foreground service owns its media session even with no page.
   if (!IS_ANDROID && "mediaSession" in navigator && window.MediaMetadata) {
@@ -1124,9 +1143,12 @@ function updateMediaMetadata() {
       ? (state.settings.showMetadata === false ? "" : player.trackTitle)
       : $("#np-track").textContent;
     const track = /^[\s.…]*$/.test(sub || "") ? "" : sub;
+    const picture = IS_LINUX_WEBVIEW
+      ? (linuxMediaArtwork?.source === player.source ? linuxMediaArtwork?.url : null)
+      : player.artwork;
     navigator.mediaSession.metadata = player.source && title
       ? new window.MediaMetadata({ title: track || title, artist: track ? title : "",
-          artwork: player.artwork ? [{ src: player.artwork, type: "image/png" }] : [] })
+          artwork: picture ? [{ src: picture, type: "image/png" }] : [] })
       : null;
   }
 }
@@ -1363,6 +1385,7 @@ function applyStationRoute(source, info) {
   player.directFallbackUrl = info.directFallbackAllowed === true ? info.url : null;
   source.hls = !!info.hls;
   source.hlsUrl = source.hls ? info.url : null;
+  if (!IS_ANDROID) setOrbArt(source);
 }
 
 /**
@@ -1693,9 +1716,9 @@ async function play(source, opts = {}) {
 /*
  * The orb wears the artwork of whatever is playing.
  *
- * A station kept from BROWSE arrives with its own. The ones this app ships
- * with, and anything typed in by hand, have none - so the directory is asked
- * once what the station looks like and the answer is written back onto it.
+ * Browse supplies the candidate logos for a station. Playback can also look
+ * up artwork using the submitted or current resolved address and remember
+ * whichever picture decodes successfully.
  * A desktop folder track can carry its own embedded picture. Rust extracts it
  * from the already-granted file, then the same decoder prepares it for the orb
  * and system media controls. Android's native player owns content URIs and its
@@ -1742,87 +1765,152 @@ async function decodedOrbArt(picture, maxChars = STATION_ART_MAX_CHARS, subject 
   return canvas.toDataURL("image/png");
 }
 
+const STATION_ART_CANDIDATES = 8;
+const stationLogoArt = new Map();
 const thumbnailArt = new Map();
 const thumbnailMisses = new Map();
 const thumbnailRequests = new Map();
-const thumbnailConsumers = new Map();
 const thumbnailQueue = [];
-const thumbnailLoads = new WeakMap();
 let thumbnailObserver = null;
 let thumbnailActive = 0;
+let thumbnailSerial = 0;
+const thumbnailSession = newId();
 const THUMBNAIL_CACHE = 24;
 const THUMBNAIL_CONCURRENT = 4;
 const THUMBNAIL_QUEUED = 32;
+const THUMBNAIL_RETRY_MS = 15000;
 
-async function recoverThumbnailArt(url, logo, key) {
-  const excludedUrls = logo ? [logo] : [];
-  // Search results can keep a submission with no usable favicon even when
-  // another submission for the exact stream has one. Recover visible rows the
-  // same way playback does, without starting audio or matching station names.
-  for (let attempt = 0; attempt < 4 && thumbnailConsumers.get(key)?.size; attempt++) {
-    const found = await invoke("station_art", { url, resolvedUrl: null, excludedUrls: [...excludedUrls] });
-    if (!found || excludedUrls.includes(found.url)) return null;
-    excludedUrls.push(found.url);
-    try { return await decodedOrbArt(found.picture); }
-    catch { /* Another matching submission may have a decodable picture. */ }
+function stationArtworkUrls(...groups) {
+  const urls = new Set();
+  for (const value of groups.flat()) {
+    if (typeof value !== "string" || value.length > 4096 || /[\x00-\x1f\x7f]/.test(value)) continue;
+    const url = value.trim();
+    if (!/^https?:\/\//i.test(url)) continue;
+    try { if (!new URL(url).hostname) continue; }
+    catch { continue; }
+    urls.add(url);
+    if (urls.size === STATION_ART_CANDIDATES) break;
   }
-  return null;
+  return [...urls];
+}
+
+function stationArtworkLookup(station, resolved = station.resolvedUrl) {
+  const urls = stationArtworkUrls(station.logo, station.favicon, station.artworkUrls);
+  const url = station.url || "";
+  const resolvedUrl = resolved && resolved !== url ? resolved : null;
+  return { url, resolvedUrl, urls, key: JSON.stringify([url, resolvedUrl, urls]) };
+}
+
+function cacheArt(map, key, value, limit) {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > limit) map.delete(map.keys().next().value);
+}
+
+function knownStationArtwork(lookup) {
+  return thumbnailArt.get(lookup.key) || orbArt.get(lookup.key) || stationLogoArt.get(lookup.urls[0]);
+}
+
+async function findStationArtwork(lookup, run, current, recover = true) {
+  let retryable = false;
+  const excludedUrls = [];
+  const decode = async (url, data) => {
+    try {
+      if (data && current()) {
+        const picture = await decodedOrbArt(data);
+        if (!current()) return null;
+        const art = { url, picture };
+        cacheArt(stationLogoArt, url, art, THUMBNAIL_CACHE);
+        return art;
+      }
+    } catch { /* A failed decode can still have a matching replacement. */ }
+    return null;
+  };
+  for (const url of lookup.urls) {
+    if (!current()) break;
+    const cached = stationLogoArt.get(url);
+    if (cached) return { art: cached };
+    excludedUrls.push(url);
+    try {
+      const art = await decode(url, await run("station_logo", { url }));
+      if (art) return { art };
+    } catch (error) { retryable ||= error?.retryable !== false; }
+  }
+  for (let attempt = 0; recover && lookup.url && attempt < 4 && current(); attempt++) {
+    try {
+      const found = await run("station_art", {
+        url: lookup.url, resolvedUrl: lookup.resolvedUrl, excludedUrls: [...excludedUrls],
+      });
+      if (!found || excludedUrls.includes(found.url)) break;
+      excludedUrls.push(found.url);
+      const art = await decode(found.url, found.picture);
+      if (art) return { art };
+    } catch {
+      retryable = true;
+      break;
+    }
+  }
+  return { art: null, retryable };
+}
+
+function finishThumbnailRequest(request, result) {
+  if (thumbnailRequests.get(request.key) !== request) return false;
+  thumbnailRequests.delete(request.key);
+  if (request.active) thumbnailActive--;
+  request.resolve(result);
+  return true;
 }
 
 function pumpThumbnailQueue() {
   while (thumbnailActive < THUMBNAIL_CONCURRENT && thumbnailQueue.length) {
-    const { key, logo, url, resolve } = thumbnailQueue.shift();
-    if (!thumbnailConsumers.get(key)?.size) {
-      thumbnailRequests.delete(key);
-      thumbnailConsumers.delete(key);
-      resolve(null);
-      continue;
-    }
-    thumbnailActive += 1;
-    (async () => {
-      try {
-        const data = url ? null : await invoke("station_logo", { url: logo });
-        const picture = url ? await recoverThumbnailArt(url, logo, key) : data ? await decodedOrbArt(data) : null;
-        if (picture) {
-          thumbnailArt.set(key, picture);
-          while (thumbnailArt.size > THUMBNAIL_CACHE) thumbnailArt.delete(thumbnailArt.keys().next().value);
-          thumbnailMisses.delete(key);
-        } else if (thumbnailConsumers.get(key)?.size) thumbnailMisses.set(key, Date.now() + 60000);
-        resolve(picture);
-      } catch {
-        if (thumbnailConsumers.get(key)?.size) thumbnailMisses.set(key, Date.now() + 60000);
-        resolve(null);
-      } finally {
-        while (thumbnailMisses.size > THUMBNAIL_CACHE) thumbnailMisses.delete(thumbnailMisses.keys().next().value);
-        thumbnailRequests.delete(key);
-        thumbnailConsumers.delete(key);
-        thumbnailActive -= 1;
-        pumpThumbnailQueue();
-        admitWaitingThumbnails();
+    const request = thumbnailQueue.shift();
+    request.active = true;
+    thumbnailActive++;
+    const current = () => thumbnailRequests.get(request.key) === request;
+    const run = async (command, args) => {
+      const thumbnailId = thumbnailSession + (++thumbnailSerial).toString(36);
+      request.nativeId = thumbnailId;
+      try { return await invoke(command, { ...args, thumbnailId }); }
+      finally { request.nativeId = null; }
+    };
+    findStationArtwork(request.lookup, run, current, request.recover).then(result => {
+      if (!current()) return;
+      if (result.art) {
+        cacheArt(thumbnailArt, request.lookup.key, result.art, THUMBNAIL_CACHE);
+        thumbnailMisses.delete(request.key);
+      } else {
+        const until = Date.now() + (result.retryable ? THUMBNAIL_RETRY_MS : 60000);
+        cacheArt(thumbnailMisses, request.key, { ...result, until }, THUMBNAIL_CACHE);
       }
-    })();
+      finishThumbnailRequest(request, result);
+      pumpThumbnailQueue();
+      admitWaitingThumbnails();
+    });
   }
 }
 
-function fetchStationThumbnail(logo, mark, url = "") {
-  const key = url ? JSON.stringify([url, logo]) : logo;
-  if (thumbnailArt.has(key)) return Promise.resolve(thumbnailArt.get(key));
-  if ((thumbnailMisses.get(key) || 0) > Date.now()) return Promise.resolve(null);
-  mark._stationThumbnail.requests.add(key);
-  if (thumbnailRequests.has(key)) {
-    thumbnailConsumers.get(key).add(mark);
-    return thumbnailRequests.get(key);
+function fetchStationThumbnail(mark, retry) {
+  const thumb = mark._stationThumbnail;
+  const { lookup, key, recover } = thumb;
+  const cached = knownStationArtwork(lookup);
+  if (cached) return Promise.resolve({ art: cached });
+  const missing = thumbnailMisses.get(key);
+  if (missing?.until > Date.now() && !(retry && missing.retryable)) return Promise.resolve(missing);
+  const pending = thumbnailRequests.get(key);
+  if (pending) {
+    pending.consumers.add(mark);
+    return pending.promise;
   }
   if (thumbnailQueue.length >= THUMBNAIL_QUEUED) {
-    // A visible row keeps its own admission while the bounded request queue
-    // is full. Completion frees the slot; no new scroll event is required.
-    return new Promise(resolve => { mark._stationThumbnail.admission = { key, logo, url, resolve }; });
+    // A visible row can wait for admission without needing another scroll.
+    return new Promise(resolve => { thumb.admission = { retry, resolve }; });
   }
-  const request = new Promise(resolve => thumbnailQueue.push({ key, logo, url, resolve }));
-  thumbnailConsumers.set(key, new Set([mark]));
+  const request = { key, lookup, recover, consumers: new Set([mark]), active: false, nativeId: null };
+  request.promise = new Promise(resolve => { request.resolve = resolve; });
   thumbnailRequests.set(key, request);
+  thumbnailQueue.push(request);
   pumpThumbnailQueue();
-  return request;
+  return request.promise;
 }
 
 function admitWaitingThumbnails() {
@@ -1832,13 +1920,12 @@ function admitWaitingThumbnails() {
     if (!admission) return;
     if (mark.dataset.thumbnailDisposed === "true" || thumb.hasArtwork()) {
       thumb.admission = null;
-      admission.resolve(null);
+      admission.resolve({});
       return;
     }
-    if (thumbnailQueue.length >= THUMBNAIL_QUEUED && !thumbnailRequests.has(admission.key)
-      && !thumbnailArt.has(admission.key) && !((thumbnailMisses.get(admission.key) || 0) > Date.now())) return;
+    if (thumbnailQueue.length >= THUMBNAIL_QUEUED) return;
     thumb.admission = null;
-    fetchStationThumbnail(admission.logo, mark, admission.url).then(admission.resolve);
+    fetchStationThumbnail(mark, admission.retry).then(admission.resolve);
   });
 }
 
@@ -1846,48 +1933,39 @@ function releaseStationThumbnails(root) {
   root.querySelectorAll(".station-thumbnail-mark").forEach(mark => {
     mark.dataset.thumbnailDisposed = "true";
     const thumb = mark._stationThumbnail;
-    thumb?.requests.forEach(key => thumbnailConsumers.get(key)?.delete(mark));
-    if (thumb?.admission) {
-      thumb.admission.resolve(null);
-      thumb.admission = null;
-    }
+    if (!thumb) return;
+    thumbnailRequests.get(thumb.key)?.consumers.delete(mark);
+    if (thumb.admission) thumb.admission.resolve({});
+    thumb.admission = null;
+    clearTimeout(thumb.retryTimer);
     thumbnailObserver?.unobserve(mark);
-    thumbnailLoads.delete(mark);
   });
-  // Retired rows must free queued slots before their replacements request
-  // artwork, even while all four active requests are still waiting.
-  for (let index = thumbnailQueue.length - 1; index >= 0; index--) {
-    const { key, resolve } = thumbnailQueue[index];
-    if (thumbnailConsumers.get(key)?.size) continue;
-    thumbnailQueue.splice(index, 1);
-    thumbnailRequests.delete(key);
-    thumbnailConsumers.delete(key);
-    resolve(null);
+  for (const request of thumbnailRequests.values()) {
+    if (request.consumers.size) continue;
+    if (request.nativeId) invoke("cancel_station_thumbnail", { thumbnailId: request.nativeId }).catch(() => {});
+    finishThumbnailRequest(request, {});
   }
+  for (let index = thumbnailQueue.length - 1; index >= 0; index--) {
+    if (!thumbnailQueue[index].consumers.size) thumbnailQueue.splice(index, 1);
+  }
+  pumpThumbnailQueue();
   admitWaitingThumbnails();
 }
 
-function observeStationThumbnail(mark, fetch) {
-  if (typeof IntersectionObserver !== "function") { fetch(); return; }
+function observeStationThumbnail(mark) {
+  if (typeof IntersectionObserver !== "function") { mark._stationThumbnail.setVisible(true); return; }
   thumbnailObserver ||= new IntersectionObserver(entries => {
-    for (const entry of entries) {
-      if (!entry.isIntersecting) continue;
-      thumbnailObserver.unobserve(entry.target);
-      const load = thumbnailLoads.get(entry.target);
-      thumbnailLoads.delete(entry.target);
-      load?.();
-    }
+    for (const entry of entries) entry.target._stationThumbnail?.setVisible(entry.isIntersecting);
   }, { rootMargin: "150px" });
-  thumbnailLoads.set(mark, fetch);
   thumbnailObserver.observe(mark);
 }
 
 function stationThumbnail(mark, station, letter, { recoverArtwork = false } = {}) {
-  const url = station.url || "";
-  const logo = station.logo || station.favicon || "";
-  const key = JSON.stringify([url, logo]);
+  const lookup = stationArtworkLookup(station);
+  const { url } = lookup;
+  const logo = lookup.urls[0] || "";
+  const key = JSON.stringify([lookup.key, recoverArtwork]);
   mark.classList.add("station-thumbnail-mark");
-  mark.dataset.thumbnailKey = key;
   const fallback = document.createElement("span");
   fallback.className = "station-thumbnail-letter";
   fallback.textContent = letter;
@@ -1907,27 +1985,63 @@ function stationThumbnail(mark, station, letter, { recoverArtwork = false } = {}
     image.removeAttribute("src");
   });
   mark.append(fallback, image);
-  const show = picture => {
-    if (!picture || mark.dataset.thumbnailKey !== key || mark.dataset.thumbnailDisposed === "true") return;
-    image.src = picture;
+  let visible = false;
+  let pending = false;
+  let retries = 0;
+  let attempted = false;
+  let retryable = false;
+  const disposed = () => mark.dataset.thumbnailDisposed === "true";
+  const scheduleRetry = () => {
+    if (!retryable || retries >= 2 || pending || thumb.retryTimer != null || !visible || disposed() || image.src) return;
+    thumb.retryTimer = setTimeout(() => {
+      thumb.retryTimer = null;
+      retries++;
+      load(true);
+    }, THUMBNAIL_RETRY_MS * (retries + 1));
   };
-  mark._stationThumbnail = { url, logo, show, requests: new Set(),
-    hasArtwork: () => !!image.src, needsArtwork: () => recoverArtwork && !image.src };
+  const load = async (retry) => {
+    if (pending || image.src || disposed()) return;
+    attempted = pending = true;
+    const result = await fetchStationThumbnail(mark, retry);
+    pending = false;
+    if (disposed() || image.src) return;
+    if (result.art) {
+      thumb.show(result.art.picture);
+      const source = player.source;
+      if (source?.directoryArtworkKey === lookup.key && !player.artwork) {
+        ++orbArtRequest;
+        rememberPlayingArtwork(source, result.art, stationArtworkLookup(source, player.resolved));
+      }
+    } else {
+      retryable = result.retryable;
+      scheduleRetry();
+    }
+  };
+  const thumb = mark._stationThumbnail = {
+    url, logo, key, lookup, recover: recoverArtwork, retryTimer: null,
+    show(picture) {
+      if (!picture || disposed()) return;
+      image.src = picture;
+      clearTimeout(thumb.retryTimer);
+      thumb.retryTimer = null;
+      thumbnailObserver?.unobserve(mark);
+    },
+    hasArtwork: () => !!image.src,
+    needsArtwork: () => recoverArtwork && !image.src,
+    setVisible(on) {
+      visible = on;
+      if (!on) {
+        clearTimeout(thumb.retryTimer);
+        thumb.retryTimer = null;
+      } else if (!attempted) load(false);
+      else scheduleRetry();
+    },
+  };
   const current = player.source?.kind === "station" && sameStream(player.source.url, url)
     && (!logo || logo === (player.source.logo || "")) ? player.artwork : null;
-  const cached = current || orbArt.get(key) || (recoverArtwork && thumbnailArt.get(key)) || (logo && thumbnailArt.get(logo));
-  if (cached) show(cached);
-  else if (logo || (recoverArtwork && url)) {
-    const fetch = async () => {
-      let picture = logo ? await fetchStationThumbnail(logo, mark) : null;
-      if (!picture && !image.src && recoverArtwork && url && mark.dataset.thumbnailDisposed !== "true") {
-        picture = await fetchStationThumbnail(logo, mark, url);
-      }
-      // Playback can fill the mark while this background lookup is pending.
-      if (!image.src) show(picture);
-    };
-    observeStationThumbnail(mark, fetch);
-  }
+  const cached = current || knownStationArtwork(lookup)?.picture;
+  if (cached) thumb.show(cached);
+  else if (logo || (recoverArtwork && url)) observeStationThumbnail(mark);
 }
 
 function refreshPlayingStationThumbnails(source, picture) {
@@ -1935,8 +2049,7 @@ function refreshPlayingStationThumbnails(source, picture) {
   document.querySelectorAll(".station-thumbnail-mark").forEach(mark => {
     const thumb = mark._stationThumbnail;
     if (thumb && sameStream(thumb.url, source.url)
-      // Playback may recover a different favicon after a result's own lookup
-      // failed. Fill that empty Browse mark without replacing a chosen logo.
+      // A fallback may fill an empty result without replacing a visible logo.
       && (thumb.needsArtwork() || !thumb.logo || thumb.logo === (source.logo || ""))) thumb.show(picture);
   });
 }
@@ -1956,20 +2069,55 @@ function showOrbArt(source, picture) {
   player.artwork = picture;
   window.aerowaveOrbArt = picture;
   if (window.aerowaveOrb?.ok) window.aerowaveOrb.setImage(picture);
+  publishLinuxMediaArtwork(source, picture);
   updateMediaMetadata();
   if (IS_ANDROID) renderAndroidMiniPlayer();
   refreshPlayingStationThumbnails(source, picture);
   if (source && picture) syncAndroidArtwork(source);
 }
 
+function saveStationArtwork(saved, url) {
+  const expectedLogo = saved.logo;
+  const expectedUrl = saved.url;
+  return saveStations({ patch: {
+    id: saved.id,
+    when: station => station?.url === expectedUrl && station.logo === expectedLogo,
+    changes: { logo: url },
+  } });
+}
+
+function rememberPlayingArtwork(source, art, lookup) {
+  clearTimeout(orbArtTimer);
+  orbArtTimer = null;
+  cacheArt(orbArt, lookup.key, art, ORB_ART_CACHE);
+  orbArtMisses.delete(lookup.key);
+  if (source.directoryArtworkKey) cacheArt(thumbnailArt, source.directoryArtworkKey, art, THUMBNAIL_CACHE);
+  const previousLogo = source.logo || "";
+  source.logo = art.url;
+  const saved = stationById(source.stationId) || state.stations.find(station => station.url === source.url);
+  if (saved?.url === source.url && saved.logo !== art.url && (!saved.logo || saved.logo === previousLogo)) {
+    saveStationArtwork(saved, art.url);
+  }
+  if (!setupRestorePending && !configLoadError && source.recentEntryId) {
+    const history = recentStations();
+    const recent = history.find(item => item.id === source.recentEntryId && item.url === source.url);
+    if (recent && recent.logo !== art.url) {
+      state.settings.recentStations = history.map(item => item === recent ? { ...item, logo: art.url } : item);
+      saveSettings(null, "recentStations");
+      renderStations();
+    }
+  }
+  showOrbArt(source, art.picture);
+}
+
 async function setOrbArt(source, retry = 0) {
   const station = source && source.kind === "station" ? source : null;
   const track = source && source.kind === "folder" && typeof source.path === "string" && source.path ? source : null;
-  const stationUrl = station?.url;
   const trackPath = track?.path;
-  const savedLogo = station?.logo || "";
-  const key = station ? JSON.stringify([stationUrl, savedLogo])
-    : track ? JSON.stringify(["folder", trackPath]) : "";
+  if (station && source === orbArtSource && player.artwork) return;
+  const resolved = station && player.resolved !== station.url ? player.resolved : null;
+  const lookup = station ? stationArtworkLookup(station, resolved || station.resolvedUrl) : null;
+  const key = lookup?.key || (track ? JSON.stringify(["folder", trackPath]) : "");
   if (key && key === orbArtKey && source === orbArtSource && !retry) return;
   clearTimeout(orbArtTimer);
   orbArtTimer = null;
@@ -1977,7 +2125,7 @@ async function setOrbArt(source, retry = 0) {
   orbArtSource = source;
   const mine = ++orbArtRequest;
   const current = () => mine === orbArtRequest && player.source === source
-    && (station ? station.url === stationUrl : track ? track.path === trackPath : !source);
+    && (station ? station.url === lookup.url : track ? track.path === trackPath : !source);
   if (!key) {
     showOrbArt(null, null);
     return;
@@ -2004,67 +2152,24 @@ async function setOrbArt(source, retry = 0) {
     }
     return;
   }
-  if (orbArt.has(key)) {
-    showOrbArt(source, orbArt.get(key));
+  const known = knownStationArtwork(lookup) || thumbnailArt.get(station.directoryArtworkKey);
+  if (known) {
+    rememberPlayingArtwork(source, known, lookup);
     return;
   }
   showOrbArt(source, null);
   if ((orbArtMisses.get(key) || 0) > Date.now()) return;
-  const excludedUrls = [];
-  let picture = null;
-  let from = savedLogo;
-  let temporaryFailure = false;
-  let confirmedMissing = false;
-  try {
-    if (from) {
-      let data = null;
-      try { data = await invoke("station_logo", { url: from }); }
-      catch (error) { temporaryFailure = error?.retryable !== false; }
-      if (data) {
-        try { picture = await decodedOrbArt(data); }
-        catch { /* A permanent decode failure can still have a working replacement. */ }
-      }
-      if (!picture) excludedUrls.push(from);
-    }
-    // Failed saved URLs and images the decoder rejected can still have a
-    // working duplicate entry. Only the backend may establish that identity.
-    for (let attempt = 0; !picture && attempt < 4 && current(); attempt++) {
-      const found = await invoke("station_art", {
-        url: stationUrl, resolvedUrl: player.resolved || null, excludedUrls: [...excludedUrls],
-      });
-      if (!found) { confirmedMissing = true; break; }
-      if (excludedUrls.includes(found.url)) break;
-      excludedUrls.push(found.url);
-      try {
-        picture = await decodedOrbArt(found.picture);
-        from = found.url;
-      } catch { /* Try the next independently matched station image. */ }
-    }
-  } catch {
-    temporaryFailure = true;
-  }
+  const { art, retryable } = await findStationArtwork(lookup, invoke, current);
   if (!current()) return;
-  if (!picture) {
-    if (temporaryFailure && retry < 2) {
+  if (!art) {
+    if (retryable && retry < 2) {
       orbArtTimer = setTimeout(() => { if (current()) setOrbArt(source, retry + 1); }, ORB_ART_RETRY_MS * (retry + 1));
-    } else if (confirmedMissing && !temporaryFailure) {
-      orbArtMisses.set(key, Date.now() + ORB_ART_MISS_MS);
-      while (orbArtMisses.size > 64) orbArtMisses.delete(orbArtMisses.keys().next().value);
+    } else if (!retryable) {
+      cacheArt(orbArtMisses, key, Date.now() + ORB_ART_MISS_MS, 64);
     }
     return;
   }
-  orbArt.set(key, picture);
-  orbArt.set(JSON.stringify([stationUrl, from]), picture);
-  while (orbArt.size > ORB_ART_CACHE) orbArt.delete(orbArt.keys().next().value);
-  orbArtMisses.delete(key);
-  const saved = station.stationId ? stationById(station.stationId) : null;
-  // An edit or a newer lookup may have superseded this persisted identity.
-  if (saved && saved.url === stationUrl && (saved.logo || "") === savedLogo && saved.logo !== from) {
-    saved.logo = from;
-    saveStations();
-  }
-  station.logo = from;
-  showOrbArt(source, picture);
+  rememberPlayingArtwork(source, art, lookup);
 }
 
 function stopMetadata() {
@@ -2083,6 +2188,7 @@ function showStationDetails(source, info) {
 
 function clearStationMetadata() {
   stopMetadata();
+  if (mediaLoad) mediaLoad.relayTitles = [];
   player.metadataStarted = false;
   player.streamTitle = false;
   setTrackTitle("");
@@ -2152,11 +2258,22 @@ function onRelaySource(payload) {
       !payload?.relayUrl || payload.relayUrl !== load.relayUrl ||
       payload.connectionId < (load.connectionId ?? 0)) return;
   if (payload.connectionId !== load.connectionId || player.resolved !== payload.url) {
+    // The broadcaster's clock restarts on its new socket. A browser can
+    // append that socket to the old media timeline or start the element over.
+    if (load.connectionId != null) {
+      const ranges = audio.buffered;
+      const reset = audio.currentTime + 0.25 < (load.relayMediaTime ?? audio.currentTime);
+      load.relayTimeBase = reset ? 0 : (ranges?.length ? ranges.end(ranges.length - 1) : audio.currentTime);
+    }
+    load.relayMediaTime = audio.currentTime;
+    load.relayRateSample = null;
+    load.relayByteRate = null;
     if (load.connectionId != null || (player.resolved && player.resolved !== payload.url)) {
       clearStationMetadata();
     }
     load.connectionId = payload.connectionId;
     player.resolved = payload.url;
+    setOrbArt(source);
     player.candidateUrl = payload.candidateUrl || payload.url;
     player.hasAlternates = payload.hasAlternates === true;
     // A reopened token can resolve to a different mount. It has no separate
@@ -2167,13 +2284,49 @@ function onRelaySource(payload) {
   else showStationDetails(source, payload);
 }
 
-/**
- * A title the relay read out of the stream that is playing.
- *
- * This comes off the same connection as the audio, so it arrives when the
- * song changes rather than whenever the poll next came round - which was up
- * to a minute later, and showed the previous track until it did.
- */
+function updateRelayByteRate(load, now) {
+  const bytes = audio.webkitAudioDecodedByteCount;
+  if (!Number.isFinite(bytes) || bytes <= 0 || audio.seeking || now <= (load.relayTimeBase || 0)) return;
+  const sample = load.relayRateSample;
+  if (!sample || bytes < sample.bytes || now < sample.time) {
+    load.relayRateSample = { time: now, bytes };
+    load.relayByteRate = null;
+    return;
+  }
+  const elapsed = now - sample.time;
+  if (elapsed < 2) return;
+  // The decoder can race ahead during startup. Measure byte progress over
+  // advancing playback time, with a plausible range for internet radio.
+  const rate = (bytes - sample.bytes) / elapsed;
+  const plausible = rate >= 1000 && rate <= 192000;
+  if (plausible && rate >= sample.rate / 2 && rate <= sample.rate * 2) load.relayByteRate = (rate + sample.rate) / 2;
+  load.relayRateSample = { time: now, bytes, rate: plausible ? rate : null };
+}
+
+function showDueRelayTitles(load) {
+  if (!load || !player.relayed || player.paused || load.failed) return;
+  const now = audio.currentTime;
+  if (load.relayTimeBase && now + 0.25 < load.relayMediaTime) {
+    load.relayTimeBase = 0;
+    load.relayMediaTime = now;
+    load.relayRateSample = null;
+    load.relayByteRate = null;
+  }
+  load.relayMediaTime = Math.max(now, load.relayMediaTime ?? now);
+  if (load.relayRateSample || load.relayTitles.some(cue => cue.seconds == null)) updateRelayByteRate(load, now);
+  // 128 kbps is a provisional clock when neither frame timing nor the
+  // station's advertised bitrate is available.
+  const bytesPerSecond = load.relayByteRate || 16000;
+  const timeBase = load.relayTimeBase || 0;
+  for (let index = load.relayTitles.length - 1; index >= 0; index--) {
+    const cue = load.relayTitles[index];
+    if (now < timeBase + (cue.seconds ?? cue.bytes / bytesPerSecond)) continue;
+    load.relayTitles.splice(0, index + 1);
+    setTrackTitle(cue.title);
+    break;
+  }
+}
+
 function onStreamTitle(payload) {
   if (!payload || typeof payload.title !== "string") return;
   const source = player.source;
@@ -2192,7 +2345,22 @@ function onStreamTitle(payload) {
   }
 
   player.streamTitle = true;
-  setTrackTitle(payload.title);
+  if (!IS_ANDROID && payload.position && Number.isSafeInteger(payload.position.bytes)) {
+    const load = mediaLoad;
+    const seconds = payload.position.seconds;
+    const cue = {
+      title: payload.title,
+      seconds: Number.isFinite(seconds) ? seconds : null,
+      bytes: payload.position.bytes,
+    };
+    // Keep the imminent changes and the latest eventual state if a server
+    // sends an excessive number of title changes ahead of the audio.
+    if (load.relayTitles.length >= 256) load.relayTitles.pop();
+    load.relayTitles.push(cue);
+    showDueRelayTitles(load);
+  } else {
+    setTrackTitle(payload.title);
+  }
   // The stream is saying this for itself now. The poll opened a whole
   // connection a minute to ask the same question, and has nothing left to
   // add: the third line it fills is bitrate and genre, which do not change.
@@ -2383,15 +2551,17 @@ function fallBackToDirect(source, generation) {
   if (superseded(generation) || player.source !== source || player.paused || givingUp) return;
   const upstream = player.resolved || source.url;
   if (player.directFallbackUrl !== upstream) return;
-  const hadRelayTitle = player.relayed && player.streamTitle;
+  const resumePolling = player.relayed && (player.streamTitle || player.metaTimer != null);
   player.triedDirect = true;
   player.relayed = false;
-  if (hadRelayTitle) {
-    // The relay title stopped polling. A direct media request has no such
-    // channel, so give it one new bounded metadata poller.
+  if (resumePolling) {
+    // An active poll belongs to the outgoing load. Keep an exhausted
+    // titleless poll exhausted, but give its active replacement a fresh mount.
+    stopMetadata();
     player.streamTitle = false;
     player.metadataStarted = false;
   }
+  setTrackTitle("");
   setStatus("Trying another connection", "busy");
   setAudioSource(upstream);
   playLoadedAudio(generation).then(playing => {
@@ -2412,7 +2582,7 @@ function beginMediaLoad() {
   closePreparedRelay(mediaLoad?.preparedRelayUrl);
   switchingSource = true;
   lastMediaTime = 0;
-  mediaLoad = { failed: false, playRequest: null, progressWatchdog: null, progressedAt: 0 };
+  mediaLoad = { failed: false, playRequest: null, progressWatchdog: null, progressedAt: 0, relayTitles: [] };
   return mediaLoad;
 }
 
@@ -2532,6 +2702,7 @@ audio.addEventListener("timeupdate", () => {
   // counts from the new position, instead of waiting to pass the old one.
   lastMediaTime = now;
 
+  showDueRelayTitles(mediaLoad);
   if (!hlsTitles.length) return;
   let due = null;
   while (hlsTitles.length && hlsTitles[0].at <= now + 0.25) due = hlsTitles.shift().title;
@@ -2606,6 +2777,7 @@ function playStation(station, opts) {
       title: station.name,
       subtitle: state.settings.showMetadata === false ? displayStationUrl(station.url) : "…",
       logo: station.logo,
+      artworkUrls: station.artworkUrls,
       tag: station.tag,
       stationId: station.id,
       directoryStreamId: station.directoryStreamId,
@@ -2958,7 +3130,8 @@ function stepRecent(delta) {
 
 /** Through the browse results, in the order they are shown. */
 function stepBrowse(delta) {
-  const here = browseResults.findIndex(browsePlaying);
+  const exact = browseResults.findIndex(station => sameStream(station.url, player.source?.url));
+  const here = exact >= 0 ? exact : browseResults.findIndex(browsePlaying);
   // Nothing from this list is playing yet, so start at the end the button
   // points at rather than somewhere in the middle.
   const next =
@@ -3058,24 +3231,24 @@ const browseNarrows = new Map();
 
 /**
  * Same stream by any reasonable reading, so a station is not kept twice.
- * The scheme is dropped along with the case and a trailing slash: the
- * directory carries the same stream under http and https all the time, and
- * this has to read a URL the same way `stream_key` does in the backend, or
- * a row the search collapsed comes straight back on the next page.
+ * Match the directory's `stream_key`: the same broadcast often appears under
+ * both schemes, while path, login and query case can select different streams.
  */
 const streamKey = (u) => {
-  // ASCII case only, as `to_ascii_lowercase` folds it: `/Ö` and `/ö` are two
-  // paths to the backend, so they must be two here too.
   const url = (u || "").trim();
   const suffixAt = url.search(/[?#]/);
   const address = suffixAt < 0 ? url : url.slice(0, suffixAt);
-  const bare = address.replace(/[A-Z]+/g, (upper) => upper.toLowerCase()).replace(/^https?:\/\//, "");
-  if (suffixAt < 0) return bare.replace(/\/+$/, "");
-  const suffix = url.slice(suffixAt);
-  // An omitted root slash is sent as "/" by HTTP. A non-root path or
-  // the rest of the query can still identify a different stream.
-  const addressWithQuery = suffix.startsWith("?") ? bare.replace(/^([^/]+)\/$/, "$1") : bare;
-  return addressWithQuery + suffix;
+  const bare = address.replace(/^https?:\/\//i, "");
+  const pathAt = bare.search(/[/\\]/);
+  const authority = pathAt < 0 ? bare : bare.slice(0, pathAt);
+  let path = pathAt < 0 ? "" : bare.slice(pathAt);
+  const hostAt = authority.lastIndexOf("@") + 1;
+  const foldEscapes = (value) => value.replace(/%[0-9a-f]{2}/gi, escape => escape.toLowerCase());
+  const server = foldEscapes(authority.slice(0, hostAt)) + authority.slice(hostAt).replace(/[A-Z]+/g, upper => upper.toLowerCase());
+  const suffix = suffixAt < 0 ? "" : url.slice(suffixAt);
+  if (!suffix) path = path.replace(/\/+$/, "");
+  else if (suffix.startsWith("?") && path === "/") path = "";
+  return server + foldEscapes(path) + suffix;
 };
 
 const sameStream = (a, b) => {
@@ -3090,23 +3263,21 @@ const sameStream = (a, b) => {
 const browseStreamOf = (st) => st.resolvedUrl || st.url;
 const browseAddresses = (st) => [st.url, st.resolvedUrl, ...(st.aliases || [])].filter(Boolean);
 
-// Browse rows and previews also recognize the former hash of a root URL
-// with an explicit slash. Existing station records keep their original ID.
-const sameSavedStream = (a, b) => sameStream(a.url, b.url) ||
-  (!!a.directoryStreamId && (a.directoryStreamId === b.directoryStreamId ||
-    a.directoryStreamId === b.legacyDirectoryStreamId)) ||
-  (!!b.directoryStreamId && b.directoryStreamId === a.legacyDirectoryStreamId);
+function sameSavedStream(a, b) {
+  if (sameStream(a.url, b.url)) return true;
+  const id = a.directoryStreamId;
+  if (id?.startsWith("v2:") && id === b.directoryStreamId) return true;
+  if (b.legacyDirectoryStreamIds?.includes(id) || a.legacyDirectoryStreamIds?.includes(b.directoryStreamId)) return true;
+  if (a.resolvedUrl || a.aliases?.length) {
+    const addresses = new Set(browseAddresses(a).map(streamKey));
+    return browseAddresses(b).some(url => addresses.has(streamKey(url)));
+  }
+  return sameStream(a.url, b.resolvedUrl) || (b.aliases || []).some(url => sameStream(a.url, url));
+}
 
-/**
- * A stable directory identity survives a search whose aliases are different.
- * Older saves still match the submitted, resolved or alternate addresses.
- */
-const isBrowseRow = (source, st) => sameSavedStream(source, st) || sameStream(source.url, st.resolvedUrl) ||
-  (st.aliases || []).some(alias => sameStream(source.url, alias));
-
-const browseSaved = (st) => state.stations.some((station) => isBrowseRow(station, st));
-const browseSaving = (st) => Array.from(pendingBrowseAdds).some((station) => isBrowseRow(station, st));
-const browsePlaying = (st) => !!player.source && isBrowseRow(player.source, st);
+const browseSaved = (st) => state.stations.some((station) => sameSavedStream(station, st));
+const browseSaving = (st) => Array.from(pendingBrowseAdds).some((station) => sameSavedStream(station, st));
+const browsePlaying = (st) => player.source?.kind === "station" && sameSavedStream(player.source, st);
 
 /** A saved station's tag, held to the editor's 24 characters as `first_tag` is. */
 const stationTag = (text) => Array.from(String(text || "").trim()).slice(0, 24).join("").trimEnd();
@@ -3135,12 +3306,15 @@ function mergeBrowseResults(stations) {
     const addresses = browseAddresses(station);
     const matching = [...new Set(addresses.map(address => byStream.get(streamKey(address))).filter(Boolean))];
     matching.sort((a, b) => a.index - b.index);
-    const candidate = { index, station, winnerIndex: index, addresses: new Set() };
+    const candidate = { index, station, winnerIndex: index, addresses: new Set(),
+      artworkUrls: stationArtworkUrls(station.favicon, station.artworkUrls) };
     const group = matching[0] || candidate;
     if (!matching.length) groups.push(group);
     keepWinner(group, candidate);
+    group.artworkUrls = stationArtworkUrls(group.station.favicon, group.artworkUrls, candidate.artworkUrls);
     for (const other of matching.slice(1)) {
       keepWinner(group, other);
+      group.artworkUrls = stationArtworkUrls(group.station.favicon, group.artworkUrls, other.artworkUrls);
       addAddresses(group, other.addresses);
       other.merged = true;
     }
@@ -3151,11 +3325,11 @@ function mergeBrowseResults(stations) {
   const added = [];
   for (const group of groups) {
     if (group.merged) continue;
-    const { station, addresses } = group;
+    const { station, addresses, artworkUrls } = group;
     addresses.delete(station.url);
     addresses.delete(station.resolvedUrl);
     const target = group.index < previousCount ? previous : added;
-    target.push({ ...station, aliases: [...addresses] });
+    target.push({ ...station, aliases: [...addresses], artworkUrls: artworkUrls.filter(url => url !== station.favicon) });
   }
   browseResults = previous.concat(added.sort(byCountryThenName));
   return previous.length;
@@ -3672,6 +3846,7 @@ function setBrowseOptions(selector, entries, unpack, value, label, {
 
 /** Listen to a directory station without keeping it. */
 function previewBrowse(st) {
+  const lookup = stationArtworkLookup(st);
   play({
     kind: "station",
     url: st.url,
@@ -3681,11 +3856,17 @@ function previewBrowse(st) {
     // start. Plenty of Shoutcast servers answer `ICY 200 OK` rather than an
     // HTTP status line, and the metadata probe cannot read those at all.
     meta: [st.codec, st.bitrate ? st.bitrate + " kbps" : ""].filter(Boolean).join("  ·  "),
-    logo: st.favicon,
+    logo: knownStationArtwork(lookup)?.url || "",
+    artworkUrls: lookup.urls,
+    directoryArtworkKey: lookup.key,
     tag: browseStationTag(st),
     stationId: null,
     directoryStreamId: st.directoryStreamId,
-    legacyDirectoryStreamId: st.legacyDirectoryStreamId,
+    legacyDirectoryStreamIds: st.legacyDirectoryStreamIds,
+    // Recent uses the directory's evidence for matching. The submitted URL
+    // above is still the address to tune, and the evidence is kept in memory.
+    resolvedUrl: st.resolvedUrl,
+    aliases: st.aliases,
     // The directory's HLS flag describes the address its checker reached. It
     // can start hls.js directly only when that is also the address played;
     // behind a playlist or redirect, the probe finds a fresh manifest instead
@@ -3707,29 +3888,34 @@ function addBrowseStation(st) {
   // is what this station is to the person keeping it. That is the genre of
   // the search that found the row, not a dropdown change still settling.
   const tag = browseStationTag(st);
+  const lookup = stationArtworkLookup(st);
+  const recent = matchRecentStation(recentStations(), null, st);
   const station = {
     id: newId(),
     name: st.name,
     url: st.url,
     directoryStreamId: st.directoryStreamId,
     tag,
-    logo: st.favicon,
+    logo: knownStationArtwork(lookup)?.url || "",
+    artworkUrls: lookup.urls,
     favorite: false,
   };
-  pendingBrowseAdds.add(station);
+  if (recent && resolveRecentStation(recent) === recent) station.recentId = recent.id;
+  pendingBrowseAdds.add(st);
   refreshBrowseIndicators();
   return saveStations({
     extraStation: station,
-    onSuccess: () => {
-      pendingBrowseAdds.delete(station);
-      if (!browseSaved(station)) state.stations.push(station);
+    extraStationMatch: st,
+    artworkUrlForAdd: () => knownStationArtwork(lookup)?.url,
+    onSuccess: (added) => {
+      pendingBrowseAdds.delete(st);
       renderStations();
       renderAlarms();
       refreshBrowseIndicators();
-      say(st.name + " added to your stations", "good");
+      say(added ? st.name + " added to your stations" : "Already in your stations", "good");
     },
   }).finally(() => {
-    pendingBrowseAdds.delete(station);
+    pendingBrowseAdds.delete(st);
     refreshBrowseIndicators();
   });
 }
@@ -3771,6 +3957,7 @@ function sameBrowseRowData(a, b) {
     a.resolvedUrl === b.resolvedUrl &&
     a.name === b.name &&
     (a.favicon || "") === (b.favicon || "") &&
+    JSON.stringify(a.artworkUrls || []) === JSON.stringify(b.artworkUrls || []) &&
     (a.country || "") === (b.country || "") &&
     (a.tags || "") === (b.tags || "") &&
     (a.codec || "") === (b.codec || "") &&
@@ -4146,7 +4333,8 @@ function onAlarmFire(payload) {
 
   const opts = { volume: payload.volume, fadeSecs: payload.fadeSecs };
   if (payload.kind === "station") {
-    play({ kind: "station", url: payload.url, title: payload.title, subtitle: payload.label, stationId: null }, opts);
+    play({ kind: "station", url: payload.url, title: payload.title, subtitle: payload.label,
+      stationId: payload.stationId, logo: payload.logo, artworkUrls: payload.artworkUrls }, opts);
     // If the stream has not made a sound within twelve seconds, stop
     // waiting for it and ring something that definitely works.
     armRingWatchdog(
@@ -4458,25 +4646,12 @@ function recentStations() {
   return Array.isArray(state.settings.recentStations) ? state.settings.recentStations : [];
 }
 
-function sameRecentStream(a, b) {
-  if (a.url === b.url) return true;
-  if (!sameSavedStream(a, b)) return false;
-  // Directory aliases can link different submissions. When its case folding
-  // alone links two mounts, keep the exact path and login the listener heard.
-  try {
-    const left = new URL(a.url), right = new URL(b.url);
-    if (left.host !== right.host) return true;
-    if (left.username !== right.username || left.password !== right.password) return false;
-    const first = left.pathname.replace(/\/+$/, ""), second = right.pathname.replace(/\/+$/, "");
-    return first === second || first.toLowerCase() !== second.toLowerCase();
-  } catch { return false; }
-}
-
 function matchRecentStation(stations, id, stream) {
   return stations.find(station => station.id === id) ||
     stations.find(station => station.recentId && station.recentId === id) ||
     stations.find(station => station.url === stream.url) ||
-    stations.find(station => sameRecentStream(station, stream));
+    stations.find(station => sameStream(station.url, stream.url)) ||
+    stations.find(station => sameSavedStream(station, stream));
 }
 
 function resolveRecentStation(recent) {
@@ -4488,10 +4663,10 @@ function currentRecentStations() {
   const current = [];
   for (const recent of recentStations()) {
     const station = resolveRecentStation(recent);
-    // Two saved IDs can identify distinct mounts even when Browse considers
-    // them aliases. Exact duplicate URLs still share one place in the view.
+    // Keep separately saved entries selectable when the directory links them
+    // as aliases. Exact duplicate URLs still share one place in the view.
     if (!current.some(item => item.id === station.id || item.url === station.url ||
-        ((!savedIds.has(item.id) || !savedIds.has(station.id)) && sameRecentStream(item, station)))) {
+        ((!savedIds.has(item.id) || !savedIds.has(station.id)) && sameSavedStream(item, station)))) {
       current.push(station);
     }
   }
@@ -4567,14 +4742,21 @@ function rememberPlayedStation() {
   historyRetryAt = null;
   const previous = recentStations();
   const saved = matchRecentStation(state.stations, source.stationId, source);
-  const old = saved ? null : matchRecentStation(previous, source.stationId, source);
+  const unsaved = saved ? [] : previous.filter(station => !stationById(resolveRecentStation(station).id));
+  const old = matchRecentStation(unsaved, source.stationId, source);
   const entry = saved ? { ...saved } : {
     id: old?.id || source.stationId || newId(), name: source.title || "Live radio", url: source.url,
     tag: source.tag || old?.tag || "", logo: source.logo || old?.logo || "", favorite: false,
+    artworkUrls: stationArtworkUrls(source.artworkUrls, old?.artworkUrls),
     directoryStreamId: source.directoryStreamId || old?.directoryStreamId,
   };
-  const history = [entry, ...previous.filter(station => resolveRecentStation(station).id !== entry.id &&
-    (saved || !sameRecentStream(station, entry)))].slice(0, 20);
+  source.recentEntryId = entry.id;
+  const history = [entry, ...previous.filter(station => {
+    const known = resolveRecentStation(station);
+    if (known.id === entry.id) return false;
+    if (stationById(known.id)) return true;
+    return !sameSavedStream(station, entry) && !sameSavedStream(station, source);
+  })].slice(0, 20);
   if (!retry && JSON.stringify(history) === JSON.stringify(previous)) return;
   state.settings.recentStations = history;
   saveSettings(null, "recentStations");
@@ -4588,13 +4770,21 @@ async function saveRecentStation(station) {
   const saved = { ...station, id: newId(), recentId: station.id, favorite: false };
   // Older Browse previews put the entire directory tag list into history.
   if (Array.from(saved.tag || "").length > 24) saved.tag = stationTag(saved.tag.split(",")[0]);
+  const source = player.source;
+  const details = matchRecentStation(browseResults, null, station) ||
+    (source?.kind === "station" && sameSavedStream(station, source) ? source : null);
+  if (details?.directoryStreamId?.startsWith("v2:")) saved.directoryStreamId = details.directoryStreamId;
+  const extraStationMatch = details ? { ...details, url: station.url, aliases: browseAddresses(details) } : saved;
+  const lookup = stationArtworkLookup(station);
   recentStationSaves.add(station.id);
   renderStations();
   try {
-    await saveStations({ extraStation: saved, onSuccess: () => {
-      if (!state.stations.some(item => sameRecentStream(item, saved))) state.stations.push(saved);
-      say(saved.name + " added to your stations", "good");
-    } });
+    await saveStations({
+      extraStation: saved, extraStationMatch,
+      artworkUrlForAdd: () => recentStations().find(item => item.id === station.id && item.url === station.url)?.logo
+        || knownStationArtwork(lookup)?.url,
+      onSuccess: (added) => say(added ? saved.name + " added to your stations" : "Already in your stations", "good"),
+    });
   } finally {
     recentStationSaves.delete(station.id);
     renderStations();
@@ -5347,7 +5537,10 @@ let stationStateRevision = 0;
  * queue. A failed Browse addition therefore cannot leak into a later edit,
  * while a successful one is committed to live state before that edit runs.
  */
-function saveStations({ extraStation = null, move = null, patch = null, position = null, removeId = null, onSuccess = null, onFailure = null } = {}) {
+function saveStations({
+  extraStation = null, extraStationMatch = extraStation, artworkUrlForAdd = null, move = null, patch = null, position = null,
+  removeId = null, onSuccess = null, onFailure = null,
+} = {}) {
   if (setupRestorePending) return Promise.resolve(false);
   ++stationStateRevision;
   const run = async () => {
@@ -5355,12 +5548,13 @@ function saveStations({ extraStation = null, move = null, patch = null, position
     const changes = { ...patch?.changes };
     if (patch) {
       const station = stations.find(item => item.id === patch.id);
+      if (patch.when && !patch.when(station)) return false;
       if (station) {
         // Older promotions matched Recent only by URL. Preserve that link
         // before an edit replaces the address, without changing the station ID.
         if (!station.recentId && changes.url && station.url !== changes.url) {
           const recent = recentStations().find(item => item.id !== station.id &&
-            sameRecentStream(item, station) && resolveRecentStation(item).id === station.id);
+            sameSavedStream(item, station) && resolveRecentStation(item).id === station.id);
           if (recent) changes.recentId = recent.id;
         }
         Object.assign(station, changes);
@@ -5388,12 +5582,16 @@ function saveStations({ extraStation = null, move = null, patch = null, position
       const [station] = stations.splice(index, 1);
       stations.splice(target, 0, station);
     }
+    let addedStation = null;
     let linkedStationId = null;
     if (extraStation) {
-      const matches = extraStation.recentId ? sameRecentStream : sameSavedStream;
-      const existing = stations.find(station => matches(station, extraStation));
-      if (!existing) stations.push({ ...extraStation });
-      else if (extraStation.recentId && !existing.recentId) {
+      const existing = matchRecentStation(stations, extraStation.recentId, extraStationMatch);
+      if (!existing) {
+        addedStation = { ...extraStation };
+        const logo = artworkUrlForAdd?.();
+        if (logo) addedStation.logo = logo;
+        stations.push(addedStation);
+      } else if (extraStation.recentId && !existing.recentId) {
         existing.recentId = extraStation.recentId;
         linkedStationId = existing.id;
       }
@@ -5434,11 +5632,15 @@ function saveStations({ extraStation = null, move = null, patch = null, position
         const order = new Map(stations.map((station, index) => [station.id, index]));
         state.stations.sort((a, b) => (order.get(a.id) ?? stations.length) - (order.get(b.id) ?? stations.length));
       }
+      if (addedStation) state.stations.push(addedStation);
       if (linkedStationId !== null) {
         const linked = state.stations.find(station => station.id === linkedStationId);
         if (linked) linked.recentId = extraStation.recentId;
       }
-      if (onSuccess) onSuccess();
+      if (onSuccess) onSuccess(addedStation);
+      // A picture decoded during an accepted add owns a later guarded write.
+      const logo = addedStation && artworkUrlForAdd?.();
+      if (logo && logo !== addedStation.logo) saveStationArtwork(addedStation, logo);
     } catch (error) {
       // Persistence already succeeded. Keep the queue moving even if a view
       // refresh fails rather than replaying a durable write as though it did not.
@@ -5822,6 +6024,7 @@ async function restoreSetup() {
       ++androidAlarmSourceRequest;
       setAndroidAlarmError("source", null);
     }
+    closeStationEditor();
     stopPlayback(false);
     ++settingsRevision;
     ++alarmStateRequest;
@@ -5949,7 +6152,7 @@ function validateStationUrl(url) {
 }
 
 function openStationEditor(station) {
-  if (stationEditorSaving) return;
+  if (stationEditorSaving || setupRestorePending) return;
   cancelStationTest();
   stationEditorSaveFailed = false;
   stationEditorReturnFocus = { element: document.activeElement, stationId: station?.id };
@@ -6001,6 +6204,7 @@ function closeStationEditor() {
   cancelStationTest();
   stationEditorSaveFailed = false;
   editingStation = null;
+  stationDraftId = null;
   stationEditorInitialPosition = null;
   $("#station-editor").hidden = true;
   $("#station-editor").classList.add("hidden");
@@ -6020,7 +6224,7 @@ let stationEditorSaveFailed = false;
 let stationDraftId = null;
 
 async function saveStationEditorChange(change, message) {
-  if (stationEditorSaving) return;
+  if (stationEditorSaving || setupRestorePending) return;
   cancelStationTest();
   stationEditorSaving = true;
   const editor = $("#station-editor");
@@ -7076,7 +7280,7 @@ function wire() {
 
   $("#station-editor").addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (stationEditorSaving) return;
+    if (!stationDraftId || stationEditorSaving || setupRestorePending) return;
     const name = $("#st-name").value.trim();
     const url = $("#st-url").value.trim();
     if (!name) {
@@ -7101,7 +7305,7 @@ function wire() {
     setStationFieldValidity("#st-url", false, "st-url-hint");
     const changes = { name, url, tag: $("#st-tag").value.trim() };
     if (!editingStation) changes.favorite = false;
-    else if (editingStation.url !== url) Object.assign(changes, { logo: "", hls: false, directoryStreamId: null });
+    else if (editingStation.url !== url) Object.assign(changes, { logo: "", artworkUrls: [], hls: false, directoryStreamId: null });
     const rawPos = editingStation && !IS_ANDROID && stationEditorInitialPosition !== null ? $("#st-position").value : "";
     const nextPos = rawPos && rawPos !== stationEditorInitialPosition ? parseInt(rawPos, 10) : NaN;
     const position = Number.isInteger(nextPos) && nextPos >= 0 ? nextPos : null;
@@ -7145,6 +7349,7 @@ function wire() {
     }
   });
   $("#st-test").addEventListener("click", async () => {
+    if (setupRestorePending) return;
     cancelStationTest();
     const url = $("#st-url").value.trim();
     const note = $("#st-note");

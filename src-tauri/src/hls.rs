@@ -18,16 +18,17 @@
 //! What is still true is that the webview names the URL. That is unavoidable -
 //! hls.js discovers segment URLs by parsing a playlist - so the guard is not
 //! "trust the caller" but "only fetch what this relay has itself seen": the
-//! origins a session will serve are grown from the redirects it followed and
-//! the playlist bodies it returned, never from what the caller asserts.
+//! origins a session will serve are grown from the redirects it followed,
+//! playlists it returned and the documents declared by those playlists.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use aerowave_core::hls::{
-    inline_steering_document, parse_playlist, playlist_identity, resource_identity,
-    steering_identity, ResourceKind, Steering, Variables,
+    asset_list_urls, inline_steering_document, interstitial_identity, parse_playlist,
+    playlist_identity, resource_identity, steering_identity, ResourceKind, Steering, Variables,
+    MAX_ASSET_LIST_BYTES,
 };
 use aerowave_core::network::{
     clear_userinfo, inherit_userinfo, public_addresses, public_http_destination_allowed,
@@ -45,6 +46,8 @@ const MAX_SESSIONS: usize = 8;
 const MAX_ORIGINS: usize = 4096;
 const MAX_VARIANT_URLS: usize = 4096;
 const MAX_RESOURCE_CREDENTIALS: usize = 4096;
+const MAX_ASSET_LISTS: usize = 256;
+const MAX_INTERSTITIAL_ASSETS: usize = 4096;
 /// A session nobody has fetched from in this long is finished with.
 const SESSION_IDLE: Duration = Duration::from_secs(600);
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -62,6 +65,8 @@ struct Session {
     credentials: HashMap<reqwest::Url, CredentialClaim>,
     steering: Option<Steering>,
     steered_without_userinfo: HashSet<reqwest::Url>,
+    asset_lists: HashSet<reqwest::Url>,
+    interstitial_assets: HashSet<reqwest::Url>,
     last_seen: Instant,
     bytes: u64,
     requests: u32,
@@ -71,6 +76,11 @@ struct CredentialClaim {
     // Two different credentials for the very same URL leave no inference to make.
     url: Option<reqwest::Url>,
     last_seen: Instant,
+}
+
+struct Admitted {
+    target: reqwest::Url,
+    asset_list: bool,
 }
 
 #[derive(Default)]
@@ -194,6 +204,8 @@ impl Hls {
                 credentials: HashMap::new(),
                 steering: None,
                 steered_without_userinfo: HashSet::new(),
+                asset_lists: HashSet::new(),
+                interstitial_assets: HashSet::new(),
                 last_seen: now,
                 bytes: 0,
                 requests: 0,
@@ -208,7 +220,7 @@ impl Hls {
 
     /// Admit an observed origin and use its explicit login or the station's
     /// login when the request stays on the same origin.
-    fn admit(&self, session: &str, url: &reqwest::Url) -> Result<reqwest::Url, String> {
+    fn admit(&self, session: &str, url: &reqwest::Url) -> Result<Admitted, String> {
         let origin = origin_of(url).ok_or("that URL has no origin")?;
         let mut sessions = self.sessions.lock().unwrap();
         let Some(s) = sessions.get_mut(session) else {
@@ -230,7 +242,11 @@ impl Hls {
         if s.steered_without_userinfo.contains(&playlist) {
             clear_userinfo(&mut target);
         }
-        let key = if s.is_manifest(&playlist) || s.variants.contains(&playlist) {
+        let interstitial = interstitial_identity(url);
+        let asset_list = s.asset_lists.contains(&interstitial);
+        let key = if asset_list || s.interstitial_assets.contains(&interstitial) {
+            interstitial
+        } else if s.is_manifest(&playlist) || s.variants.contains(&playlist) {
             playlist
         } else if s
             .steering
@@ -248,7 +264,7 @@ impl Hls {
             }
         }
         inherit_userinfo(&s.station, &mut target);
-        Ok(target)
+        Ok(Admitted { target, asset_list })
     }
 
     /// Record what a fetch taught us: where it ended up, and - if it handed
@@ -260,6 +276,7 @@ impl Hls {
         base: &reqwest::Url,
         body: &[u8],
         successful: bool,
+        asset_list: bool,
     ) {
         let mut sessions = self.sessions.lock().unwrap();
         let Some(s) = sessions.get_mut(session) else {
@@ -271,6 +288,23 @@ impl Hls {
             return;
         }
         s.learn_origin(base);
+        if asset_list {
+            if let Some(assets) = asset_list_urls(body, base) {
+                for mut asset in assets {
+                    let key = interstitial_identity(&asset);
+                    if s.interstitial_assets.len() >= MAX_INTERSTITIAL_ASSETS
+                        && !s.interstitial_assets.contains(&key)
+                    {
+                        continue;
+                    }
+                    s.learn_origin(&asset);
+                    s.interstitial_assets.insert(key.clone());
+                    inherit_userinfo(base, &mut asset);
+                    s.learn_credentials(key, &asset);
+                }
+            }
+            return;
+        }
         if let Some((reload, variants)) = s
             .steering
             .as_mut()
@@ -322,13 +356,27 @@ impl Hls {
         }
         s.learn_credentials(playlist_identity(base), base);
         for resource in playlist.resources {
+            let asset_list = matches!(resource.kind, ResourceKind::AssetList);
+            let asset_key = asset_list.then(|| interstitial_identity(&resource.url));
+            if let Some(key) = &asset_key {
+                if !public_http_destination_allowed(
+                    resource.url.scheme(),
+                    resource.url.host_str().unwrap_or(""),
+                ) || (s.asset_lists.len() >= MAX_ASSET_LISTS && !s.asset_lists.contains(key))
+                {
+                    continue;
+                }
+                s.asset_lists.insert(key.clone());
+            }
             s.learn_origin(&resource.url);
             if manifest && resource.kind.is_playlist() && s.variants.len() < MAX_VARIANT_URLS {
                 s.variants.insert(playlist_identity(&resource.url));
             }
             let mut url = resource.url;
             inherit_userinfo(base, &mut url);
-            let key = if resource.kind.is_playlist() {
+            let key = if let Some(key) = asset_key {
+                key
+            } else if resource.kind.is_playlist() {
                 playlist_identity(&url)
             } else if matches!(resource.kind, ResourceKind::Steering) {
                 steering_identity(&url)
@@ -379,7 +427,7 @@ impl Hls {
                     );
                 }
             }
-            self.learn(session, &parsed, &parsed, &body, true);
+            self.learn(session, &parsed, &parsed, &body, true, false);
             return Ok(Fetched {
                 status: 200,
                 content_type: "application/json".into(),
@@ -391,14 +439,22 @@ impl Hls {
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err("only http and https can be fetched".into());
         }
-        let target = self.admit(session, &parsed)?;
-        let fetched = stream::fetch_once(client, target.as_str(), range, MAX_BODY).await?;
+        let Admitted { target, asset_list } = self.admit(session, &parsed)?;
+        let cap = if asset_list {
+            MAX_ASSET_LIST_BYTES
+        } else {
+            MAX_BODY
+        };
+        let fetched = stream::fetch_once(client, target.as_str(), range, cap).await?;
+        let successful = (200..300).contains(&fetched.status)
+            && (!asset_list || (range.is_none() && fetched.status != 206));
         self.learn(
             session,
             &parsed,
             &fetched.effective_url,
             &fetched.body,
-            (200..300).contains(&fetched.status),
+            successful,
+            asset_list,
         );
         Ok(fetched)
     }
@@ -509,6 +565,78 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn a_successful_declared_asset_list_admits_a_new_interstitial_cdn() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let station = format!("http://station.test:{}", addr.port());
+        let decisions = format!("http://decisions.test:{}", addr.port());
+        let cdn = format!("http://interstitial.test:{}", addr.port());
+        let asset = format!("{cdn}/ad.m3u8?_HLS_primary_id=session");
+        let playlist = "#EXTM3U\n#EXT-X-DATERANGE:ID=\"ad\",CLASS=\"com.apple.hls.interstitial\",START-DATE=\"2026-01-01T00:00:00Z\",X-ASSET-LIST=\"/ads?token=a%2fb\"\n";
+        let request_path = "/ads?token=a%2fb&_HLS_primary_id=session&_HLS_start_offset=2";
+        let list = serde_json::json!({"ASSETS": [
+            {"URI": format!("{cdn}/ad.m3u8"), "DURATION": 4},
+            {"URI": format!("http://{addr}/private.m3u8"), "DURATION": 4}
+        ]}).to_string();
+        let server = tokio::spawn(async move {
+            let redirect = format!("Location: {decisions}/v2/ads\r\n");
+            for (path, status, headers, body, auth) in [
+                ("/live.m3u8", "200 OK", "", playlist, true),
+                ("/ads?token=wrong", "200 OK", "", &list, true),
+                (request_path, "404 Not Found", "", &list, true),
+                (request_path, "206 Partial Content", "", &list, true),
+                (request_path, "302 Found", &redirect, "", true),
+                ("/v2/ads", "200 OK", "", &list, false),
+                ("/ad.m3u8?_HLS_primary_id=session", "200 OK", "", "#EXTM3U\n#EXTINF:4,\npiece.aac\n", false),
+                ("/piece.aac", "200 OK", "", "interstitial audio", false),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let head = request_head(&mut socket).await;
+                assert_eq!(head.split_whitespace().nth(1), Some(path));
+                assert_eq!(head.to_ascii_lowercase().contains("authorization: basic dtpw"), auth);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let hls = Hls::default();
+        let manifest = format!("http://u:p@station.test:{}/live.m3u8", addr.port());
+        let session = hls.open(&manifest).unwrap();
+        let client = client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve("station.test", addr)
+            .resolve("decisions.test", addr)
+            .resolve("interstitial.test", addr)
+            .build()
+            .unwrap();
+        hls.fetch_with_client(&client, &session, &manifest, None).await.unwrap();
+        let cdn_url = reqwest::Url::parse(&asset).unwrap();
+        assert!(hls.admit(&session, &cdn_url).is_err());
+        let requested_list = format!("{station}{request_path}");
+        for (url, range, expected_status) in [
+            (format!("{station}/ads?token=wrong"), None, 200),
+            (requested_list.clone(), None, 404),
+            (requested_list.clone(), Some((0, 1024)), 206),
+        ] {
+            let response = hls.fetch_with_client(&client, &session, &url, range).await.unwrap();
+            assert_eq!(response.status, expected_status);
+            assert!(hls.admit(&session, &cdn_url).is_err());
+        }
+        let list = hls.fetch_with_client(&client, &session, &requested_list, None).await.unwrap();
+        assert_eq!(list.status, 200);
+        let private = reqwest::Url::parse(&format!("http://{addr}/private.m3u8")).unwrap();
+        assert!(hls.admit(&session, &private).is_err());
+        let manifest = hls.fetch_with_client(&client, &session, &asset, None).await.unwrap();
+        assert!(manifest.body.starts_with(b"#EXTM3U"));
+        let segment = format!("{cdn}/piece.aac");
+        let audio = hls.fetch_with_client(&client, &session, &segment, None).await.unwrap();
+        assert_eq!(audio.body, b"interstitial audio");
+        server.await.unwrap();
+    }
+
     async fn explicit_segment_credentials(host: &str) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -544,7 +672,7 @@ mod tests {
         let session = hls.open(manifest.as_str()).unwrap();
         let segment = format!("http://u:child@{host}:{}/redirect", addr.port());
         let playlist = format!("#EXTM3U\n#EXTINF:4,\n{segment}\n");
-        hls.learn(&session, &manifest, &manifest, playlist.as_bytes(), true);
+        hls.learn(&session, &manifest, &manifest, playlist.as_bytes(), true, false);
         let client = client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .resolve("station.test", addr)
@@ -601,7 +729,7 @@ mod tests {
         let first = format!("http://a:b@cdn.test:{}/first.m3u8", addr.port());
         let second = format!("http://c:d@cdn.test:{}/second.m3u8", addr.port());
         let playlist = format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\n{first}\n#EXT-X-STREAM-INF:BANDWIDTH=64000\n{second}\n");
-        hls.learn(&session, &master, &master, playlist.as_bytes(), true);
+        hls.learn(&session, &master, &master, playlist.as_bytes(), true, false);
         let client = client_builder()
             .resolve("cdn.test", addr)
             .redirect(reqwest::redirect::Policy::none())
@@ -641,24 +769,24 @@ mod tests {
         let master = reqwest::Url::parse("https://station.test/live.m3u8").unwrap();
         let session = hls.open(master.as_str()).unwrap();
         let playlist = b"#EXTM3U\n#EXT-X-DEFINE:NAME=\"cdn\",VALUE=\"https://segments.test\"\n#EXT-X-CONTENT-STEERING:SERVER-URI=\"steering.json?token=a%2fb\",PATHWAY-ID=\"original\"\n#EXT-X-STREAM-INF:BANDWIDTH=128000,PATHWAY-ID=\"original\"\nhttps://a:b@first.test/live.m3u8\n";
-        hls.learn(&session, &master, &master, playlist, true);
+        hls.learn(&session, &master, &master, playlist, true, false);
         let steering = master
             .join("steering.json?token=a%2fb&_HLS_pathway=original&_HLS_throughput=500000")
             .unwrap();
         let unobserved = master.join("steering.json?token=wrong").unwrap();
         let reply = br#"{"VERSION":1,"PATHWAY-CLONES":[{"ID":"backup","BASE-ID":"original","URI-REPLACEMENT":{"HOST":"backup.test"}}]}"#;
         let clone = reqwest::Url::parse("https://a:b@backup.test/live.m3u8").unwrap();
-        hls.learn(&session, &unobserved, &unobserved, reply, true);
+        hls.learn(&session, &unobserved, &unobserved, reply, true, false);
         assert!(hls.admit(&session, &clone).is_err());
-        hls.learn(&session, &steering, &steering, reply, false);
+        hls.learn(&session, &steering, &steering, reply, false, false);
         assert!(hls.admit(&session, &clone).is_err());
-        hls.learn(&session, &steering, &steering, reply, true);
-        let target = hls.admit(&session, &clone).unwrap();
+        hls.learn(&session, &steering, &steering, reply, true, false);
+        let target = hls.admit(&session, &clone).unwrap().target;
         assert!(target.username().is_empty());
         assert!(target.password().is_none());
 
         let child = b"#EXTM3U\n#EXT-X-DEFINE:IMPORT=\"cdn\"\n#EXTINF:4,\n{$cdn}/piece.aac\n";
-        hls.learn(&session, &clone, &target, child, true);
+        hls.learn(&session, &clone, &target, child, true, false);
         assert!(hls
             .admit(
                 &session,
@@ -680,7 +808,7 @@ mod tests {
         let clone = reqwest::Url::parse("https://backup.test/live.m3u8").unwrap();
 
         assert!(hls.fetch(&session, &uri, None).await.is_err());
-        hls.learn(&session, &master, &master, playlist.as_bytes(), true);
+        hls.learn(&session, &master, &master, playlist.as_bytes(), true, false);
         assert!(hls.admit(&session, &clone).is_err());
         let response = hls.fetch(&session, &uri, None).await.unwrap();
         assert_eq!(response.body, json);
@@ -697,7 +825,7 @@ mod tests {
         assert!(hls.admit(&session, &expanded).is_err());
 
         let playlist = b"#EXTM3U\n#EXT-X-DEFINE:NAME=\"cdn\",VALUE=\"https://cdn.example\"\n#EXT-X-STREAM-INF:BANDWIDTH=128000\n{$cdn}/audio.m3u8\n";
-        hls.learn(&session, &base, &base, playlist, true);
+        hls.learn(&session, &base, &base, playlist, true, false);
         assert!(hls.admit(&session, &expanded).is_ok());
         assert!(hls.admit(&session, &unrelated).is_err());
     }
@@ -708,23 +836,23 @@ mod tests {
         let manifest = reqwest::Url::parse("https://station.example/live.m3u8").unwrap();
         let session = hls.open(manifest.as_str()).unwrap();
         let master = b"#EXTM3U\n#EXT-X-DEFINE:NAME=\"cdn\",VALUE=\"https://cdn.example\"\n#EXT-X-DEFINE:NAME=\"keys\",VALUE=\"https://keys.example\"\n#EXT-X-STREAM-INF:BANDWIDTH=128000\n/audio.m3u8?token=a%2Fb\n";
-        hls.learn(&session, &manifest, &manifest, master, true);
+        hls.learn(&session, &manifest, &manifest, master, true, false);
 
         let unrelated = manifest.join("/audio.m3u8?token=other").unwrap();
         let child = b"#EXTM3U\n#EXT-X-DEFINE:IMPORT=\"cdn\"\n#EXTINF:4,\n{$cdn}/1.ts\n";
         let segment = reqwest::Url::parse("https://cdn.example/1.ts").unwrap();
-        hls.learn(&session, &unrelated, &unrelated, child, true);
+        hls.learn(&session, &unrelated, &unrelated, child, true, false);
         assert!(hls.admit(&session, &segment).is_err());
 
         let variant = manifest.join("/audio.m3u8?token=a%2Fb&_HLS_msn=9").unwrap();
         let redirected = reqwest::Url::parse("https://edge.example/audio.m3u8").unwrap();
-        hls.learn(&session, &variant, &redirected, child, false);
+        hls.learn(&session, &variant, &redirected, child, false, false);
         assert!(hls.admit(&session, &segment).is_err());
-        hls.learn(&session, &variant, &redirected, child, true);
+        hls.learn(&session, &variant, &redirected, child, true, false);
         assert!(hls.admit(&session, &segment).is_ok());
 
         let reload = b"#EXTM3U\n#EXT-X-DEFINE:IMPORT=\"keys\"\n#EXT-X-KEY:METHOD=AES-128,URI=\"{$keys}/key\"\n";
-        hls.learn(&session, &redirected, &redirected, reload, true);
+        hls.learn(&session, &redirected, &redirected, reload, true, false);
         assert!(hls
             .admit(
                 &session,
@@ -746,11 +874,11 @@ mod tests {
             .join("/other.m3u8?cdn=https%3A%2F%2Fcaller-chosen.example")
             .unwrap();
         assert!(hls.admit(&session, &unrelated).is_ok());
-        hls.learn(&session, &unrelated, &unrelated, body, true);
+        hls.learn(&session, &unrelated, &unrelated, body, true, false);
         let arbitrary = reqwest::Url::parse("https://caller-chosen.example/part.ts").unwrap();
         assert!(hls.admit(&session, &arbitrary).is_err());
 
-        hls.learn(&session, &manifest, &manifest, body, true);
+        hls.learn(&session, &manifest, &manifest, body, true, false);
         let expected = reqwest::Url::parse("https://expected.example/part.ts").unwrap();
         assert!(hls.admit(&session, &expected).is_ok());
     }
@@ -765,7 +893,7 @@ mod tests {
             .unwrap();
         let body =
             b"#EXTM3U\n#EXT-X-DEFINE:QUERYPARAM=\"_HLS_msn\"\n#EXTINF:4,\n{$_HLS_msn}/part.ts\n";
-        hls.learn(&session, &reload, &reload, body, true);
+        hls.learn(&session, &reload, &reload, body, true, false);
         let arbitrary = reqwest::Url::parse("https://caller-chosen.example/part.ts").unwrap();
         assert!(hls.admit(&session, &arbitrary).is_err());
     }

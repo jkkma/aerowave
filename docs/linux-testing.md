@@ -14,12 +14,13 @@ sudo apt update
 sudo apt install build-essential curl wget file libxdo-dev libssl-dev \
   libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
   gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-  gstreamer1.0-plugins-ugly gstreamer1.0-libav
+  gstreamer1.0-plugins-ugly gstreamer1.0-libav gvfs-backends
 ```
 
 WebKitGTK uses GStreamer for media playback. These plugin packages supply the
 parsers and decoders needed by the supported radio streams and local file
-formats; the `.deb` declares them as dependencies too. See the
+formats. The desktop media panel opens cover artwork through the GVfs HTTP
+backend. The `.deb` declares these runtime dependencies. See the
 [WebKit multimedia documentation](https://docs.webkit.org/Ports/WebKitGTK%20and%20WPE%20WebKit/Multimedia.html)
 and [GStreamer package instructions](https://gstreamer.freedesktop.org/documentation/installing/on-linux.html).
 
@@ -80,6 +81,9 @@ or media-key support.
   dismiss. Confirm a scheduled alarm also starts while the window is hidden.
 - Close to the tray, reopen through the tray menu and quit. Check desktop media
   keys separately; desktop environments and WebKitGTK versions can differ.
+- Play a station with a logo and a file with a cover. Check the title and
+  cover in the GNOME media panel, then stop playback. Ubuntu CI checks that
+  WebKitGTK exports one MPRIS player and Gio opens the relay artwork URL.
 - Toggle Start at login, confirm its displayed state after restarting, and test
   a fresh desktop login before relying on it for an alarm.
 

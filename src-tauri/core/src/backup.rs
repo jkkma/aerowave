@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::directory::is_directory_stream_id;
+use crate::directory::{is_directory_stream_id, is_station_artwork_url, MAX_STATION_ARTWORK_URLS};
 
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const FORMAT: &str = "aerowave-backup";
@@ -140,6 +140,18 @@ fn validate_station(station: &Value, name: &str) -> Result<(), String> {
         let field = format!("{name}.directoryStreamId");
         if !is_directory_stream_id(string(value, &field)?) {
             return Err(format!("{field} must be a directory stream identifier"));
+        }
+    }
+    if let Some(value) = station.get("artworkUrls") {
+        let field = format!("{name}.artworkUrls");
+        let urls = array(value, &field)?;
+        if urls.len() > MAX_STATION_ARTWORK_URLS {
+            return Err(format!("{field} exceeds {MAX_STATION_ARTWORK_URLS}"));
+        }
+        for url in urls {
+            if !is_station_artwork_url(string(url, &field)?) {
+                return Err(format!("{field} must contain valid HTTP(S) addresses up to 4096 bytes"));
+            }
         }
     }
     string(field(station, "name", name)?, &format!("{name}.name"))?;
@@ -427,15 +439,37 @@ mod tests {
     #[test]
     fn directory_stream_identity_round_trips_in_saved_and_recent_stations() {
         let mut data = sample();
-        let identity = Value::from("a".repeat(64));
-        data["stations"][0]["directoryStreamId"] = identity.clone();
-        data["settings"]["recentStations"][0]["directoryStreamId"] = identity.clone();
-        let restored = prepare_restore(&encode(&data).unwrap()).unwrap();
-        assert_eq!(restored["stations"][0]["directoryStreamId"], identity);
-        assert_eq!(restored["settings"]["recentStations"][0]["directoryStreamId"], identity);
+        for identity in ["a".repeat(64), format!("v2:{}", "a".repeat(64))] {
+            data["stations"][0]["directoryStreamId"] = Value::from(identity.clone());
+            data["settings"]["recentStations"][0]["directoryStreamId"] = Value::from(identity.clone());
+            let restored = prepare_restore(&encode(&data).unwrap()).unwrap();
+            assert_eq!(restored["stations"][0]["directoryStreamId"], identity);
+            assert_eq!(restored["settings"]["recentStations"][0]["directoryStreamId"], identity);
+        }
 
         data["stations"][0]["directoryStreamId"] = Value::from("https://cdn.example/live?token=secret");
         assert!(encode(&data).unwrap_err().contains("directoryStreamId must be a directory stream identifier"));
+    }
+
+    #[test]
+    fn artwork_candidates_round_trip_and_require_bounded_http_urls() {
+        let mut data = sample();
+        let urls = serde_json::json!(["https://images.example/mark.png", "http://images.example/alternate.png"]);
+        data["stations"][0]["artworkUrls"] = urls.clone();
+        data["settings"]["recentStations"][0]["artworkUrls"] = urls.clone();
+        let restored = prepare_restore(&encode(&data).unwrap()).unwrap();
+        assert_eq!(restored["stations"][0]["artworkUrls"], urls);
+        assert_eq!(restored["settings"]["recentStations"][0]["artworkUrls"], urls);
+        for invalid in [
+            serde_json::json!(["file:///tmp/secret.png"]),
+            serde_json::json!([false]),
+            serde_json::json!("https://images.example/logo.png"),
+            serde_json::json!(vec!["https://images.example/logo.png"; MAX_STATION_ARTWORK_URLS + 1]),
+            serde_json::json!([format!("https://images.example/{}.png", "p".repeat(4096))]),
+        ] {
+            data["stations"][0]["artworkUrls"] = invalid;
+            assert!(encode(&data).unwrap_err().contains("artworkUrls"));
+        }
     }
 
     #[test]
