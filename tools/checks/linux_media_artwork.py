@@ -19,26 +19,57 @@ from gi.repository import GdkPixbuf, Gio, GLib, Gtk, WebKit2
 
 TITLE = "Aerowave artwork fixture"
 PLAYER = "org.mpris.MediaPlayer2.Player"
+DOCUMENT_URL = "tauri://localhost/"
 
 
 def fixture_page(artwork_url):
     audio = io.BytesIO()
     with wave.open(audio, "wb") as wav:
         wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
-        wav.writeframes((b"\x40\x00" * 10 + b"\xc0\xff" * 10) * 400)
+        wav.writeframes((b"\x40\x00" * 10 + b"\xc0\xff" * 10) * (400 * 15))
     wav_url = "data:audio/wav;base64," + base64.b64encode(audio.getvalue()).decode()
     relay = urlsplit(artwork_url)
     assert relay.scheme == "http" and relay.hostname == "127.0.0.1" and relay.port
     return f"""<!DOCTYPE html>
 <meta http-equiv="Content-Security-Policy"
       content="default-src 'none'; script-src 'nonce-fixture'; img-src http://{relay.netloc}; media-src data:">
-<audio id="sound" src="{wav_url}" loop></audio>
+<title>{TITLE}</title>
+<audio id="sound" title="{TITLE}" src="{wav_url}" loop></audio>
 <script nonce="fixture">
-  navigator.mediaSession.metadata = new MediaMetadata({{
-    title: {json.dumps(TITLE)},
-    artwork: [{{ src: {json.dumps(artwork_url)}, type: "image/png" }}]
+  const audio = document.getElementById("sound");
+  let play = "pending", playError = null, metadataError = null;
+  function report(event) {{
+    const session = navigator.mediaSession;
+    window.webkit.messageHandlers.fixture.postMessage(JSON.stringify({{
+      event, documentURL: location.href, visibility: document.visibilityState,
+      mediaSession: !!session, playbackState: session?.playbackState,
+      metadataTitle: session?.metadata?.title, metadataError,
+      play, playError, mediaError: audio.error && {{ code: audio.error.code, message: audio.error.message }},
+      readyState: audio.readyState, networkState: audio.networkState, duration: audio.duration,
+      currentTime: audio.currentTime, paused: audio.paused, muted: audio.muted
+    }}));
+  }}
+  try {{
+    navigator.mediaSession.metadata = new MediaMetadata({{
+      title: {json.dumps(TITLE)},
+      artwork: [{{ src: {json.dumps(artwork_url)}, type: "image/png" }}]
+    }});
+  }} catch (error) {{
+    metadataError = String(error);
+  }}
+  report("script");
+  for (const event of ["loadedmetadata", "canplay", "playing", "waiting", "stalled", "error"]) {{
+    audio.addEventListener(event, () => report(event));
+  }}
+  audio.play().then(() => {{
+    play = "resolved";
+    report("play");
+  }}, error => {{
+    play = "rejected";
+    playError = String(error);
+    report("play");
   }});
-  document.getElementById("sound").play();
+  setInterval(() => report("sample"), 500);
 </script>""".encode()
 
 
@@ -64,24 +95,42 @@ def player_metadata(bus):
 
 
 def verify(artwork_url):
+    GLib.set_application_name(TITLE)
     application = Gtk.Application(application_id="com.aerowave.radio.MediaArtworkCheck")
     assert application.register(None)
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     web_context = WebKit2.WebContext.get_default()
     web_context.get_security_manager().register_uri_scheme_as_secure("tauri")
     page = fixture_page(artwork_url)
+    page_requests = []
+    load_events = []
+    load_errors = []
+    playback = {}
 
     def page_request(request, _data=None):
+        page_requests.append(request.get_uri())
         stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(page))
         request.finish(stream, len(page), "text/html")
 
+    def report(_manager, result):
+        playback.update(json.loads(result.get_js_value().to_string()))
+
+    def load_failed(_view, stage, uri, error):
+        load_errors.append(f"{stage.value_nick} {uri}: {error.message}")
+        return False
+
     web_context.register_uri_scheme("tauri", page_request)
     view = WebKit2.WebView.new_with_context(web_context)
+    messages = view.get_user_content_manager()
+    messages.connect("script-message-received::fixture", report)
+    assert messages.register_script_message_handler("fixture")
+    view.connect("load-changed", lambda _view, stage: load_events.append(stage.value_nick))
+    view.connect("load-failed", load_failed)
     view.get_settings().set_media_playback_requires_user_gesture(False)
     window = Gtk.ApplicationWindow(application=application)
     window.add(view)
     window.show_all()
-    view.load_uri("tauri://localhost/")
+    view.load_uri(DOCUMENT_URL)
 
     outcome = []
     deadline = time.monotonic() + 35
@@ -92,9 +141,22 @@ def verify(artwork_url):
             observed = next(
                 (entry for entry in players.values() if entry.get("xesam:title") == TITLE), {}
             ).get("mpris:artUrl")
-            if not observed and time.monotonic() < deadline:
+            loaded = DOCUMENT_URL in page_requests and "finished" in load_events
+            playing = (
+                playback.get("documentURL") == DOCUMENT_URL
+                and playback.get("mediaSession") is True
+                and playback.get("play") == "resolved"
+                and playback.get("readyState", 0) >= 3
+                and playback.get("currentTime", 0) > 0
+            )
+            if not load_errors and not (loaded and playing and observed) and time.monotonic() < deadline:
                 return GLib.SOURCE_CONTINUE
-            assert observed == artwork_url, f"WebKitGTK MPRIS players: {players!r}"
+            assert loaded and not load_errors and playing and observed == artwork_url, (
+                f"WebKitGTK {WebKit2.get_major_version()}.{WebKit2.get_minor_version()}."
+                f"{WebKit2.get_micro_version()} MPRIS players={players!r}, "
+                f"document requests={page_requests!r}, load events={load_events!r}, "
+                f"load errors={load_errors!r}, playback={json.dumps(playback, sort_keys=True)}"
+            )
             assert len(players) == 1, f"Expected a single MPRIS player, got {list(players)}"
             assert "http" in Gio.Vfs.get_default().get_supported_uri_schemes()
             icon = Gio.FileIcon.new(Gio.File.new_for_uri(observed))
