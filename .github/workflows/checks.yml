@@ -102,7 +102,7 @@ jobs:
           sudo apt-get install --no-install-recommends -y \
             dbus-daemon gir1.2-webkit2-4.1 gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-pulseaudio gstreamer1.0-tools gvfs-backends \
-            pulseaudio pulseaudio-utils python3-gi xauth xvfb
+            pulseaudio pulseaudio-utils python3-gi xauth xdotool xvfb
           for element in fakevideosink webvttenc pulsesink wavparse; do
             gst-inspect-1.0 "$element" > /dev/null
           done

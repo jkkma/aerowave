@@ -12,9 +12,10 @@ from urllib.parse import urlsplit
 import gi
 
 gi.require_version("Gtk", "3.0")
+gi.require_version("GdkX11", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("WebKit2", "4.1")
-from gi.repository import GdkPixbuf, Gio, GLib, Gtk, WebKit2
+from gi.repository import GdkPixbuf, GdkX11, Gio, GLib, Gtk, WebKit2
 
 
 TITLE = "Aerowave artwork fixture"
@@ -34,16 +35,21 @@ def fixture_page(artwork_url):
 <meta http-equiv="Content-Security-Policy"
       content="default-src 'none'; script-src 'nonce-fixture'; img-src http://{relay.netloc}; media-src data:">
 <title>{TITLE}</title>
+<button id="play" type="button" autofocus>Play fixture audio</button>
 <audio id="sound" title="{TITLE}" src="{wav_url}" loop></audio>
 <script nonce="fixture">
   const audio = document.getElementById("sound");
-  let play = "pending", playError = null, metadataError = null;
+  const playButton = document.getElementById("play");
+  let play = "waiting for gesture", playError = null, metadataError = null, trustedGesture = null;
   function report(event) {{
     const session = navigator.mediaSession;
+    const button = playButton.getBoundingClientRect();
     window.webkit.messageHandlers.fixture.postMessage(JSON.stringify({{
       event, documentURL: location.href, visibility: document.visibilityState,
       mediaSession: !!session, playbackState: session?.playbackState,
       metadataTitle: session?.metadata?.title, metadataError,
+      buttonPoint: [button.left + button.width / 2, button.top + button.height / 2],
+      trustedGesture, userActivation: navigator.userActivation?.isActive,
       play, playError, mediaError: audio.error && {{ code: audio.error.code, message: audio.error.message }},
       readyState: audio.readyState, networkState: audio.networkState, duration: audio.duration,
       currentTime: audio.currentTime, paused: audio.paused, muted: audio.muted
@@ -61,13 +67,22 @@ def fixture_page(artwork_url):
   for (const event of ["loadedmetadata", "canplay", "playing", "waiting", "stalled", "error"]) {{
     audio.addEventListener(event, () => report(event));
   }}
-  audio.play().then(() => {{
-    play = "resolved";
-    report("play");
-  }}, error => {{
-    play = "rejected";
-    playError = String(error);
-    report("play");
+  playButton.addEventListener("click", event => {{
+    trustedGesture = event.isTrusted;
+    if (!trustedGesture) {{
+      report("untrusted gesture");
+      return;
+    }}
+    play = "pending";
+    report("gesture");
+    audio.play().then(() => {{
+      play = "resolved";
+      report("play");
+    }}, error => {{
+      play = "rejected";
+      playError = String(error);
+      report("play");
+    }});
   }});
   setInterval(() => report("sample"), 500);
 </script>""".encode()
@@ -92,6 +107,18 @@ def player_metadata(bus):
             # A name can appear before its service starts handling calls.
             continue
     return players
+
+
+def click_play(window, point):
+    xid = str(GdkX11.X11Window.get_xid(window.get_window()))
+    scale = window.get_scale_factor()
+    x, y = (str(round(position * scale)) for position in point)
+    result = subprocess.run(
+        ["xdotool", "windowfocus", "--sync", xid, "mousemove", "--window", xid, x, y, "click", "1"],
+        capture_output=True, text=True, timeout=5,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Could not send the native play click: {result.stderr.strip()}")
 
 
 def verify(artwork_url):
@@ -126,37 +153,56 @@ def verify(artwork_url):
     assert messages.register_script_message_handler("fixture")
     view.connect("load-changed", lambda _view, stage: load_events.append(stage.value_nick))
     view.connect("load-failed", load_failed)
-    view.get_settings().set_media_playback_requires_user_gesture(False)
+    view.get_settings().set_enable_write_console_messages_to_stdout(True)
     window = Gtk.ApplicationWindow(application=application)
+    window.set_decorated(False)
+    window.set_default_size(360, 160)
     window.add(view)
     window.show_all()
     view.load_uri(DOCUMENT_URL)
 
     outcome = []
     deadline = time.monotonic() + 35
+    click_sent_at = None
+
+    def diagnostics(players):
+        return (
+            f"WebKitGTK {WebKit2.get_major_version()}.{WebKit2.get_minor_version()}."
+            f"{WebKit2.get_micro_version()} MPRIS players={players!r}, "
+            f"document requests={page_requests!r}, load events={load_events!r}, "
+            f"load errors={load_errors!r}, playback={json.dumps(playback, sort_keys=True)}"
+        )
 
     def check():
+        nonlocal click_sent_at
         try:
             players = player_metadata(bus)
             observed = next(
                 (entry for entry in players.values() if entry.get("xesam:title") == TITLE), {}
             ).get("mpris:artUrl")
             loaded = DOCUMENT_URL in page_requests and "finished" in load_events
+            ready = (
+                loaded and playback.get("documentURL") == DOCUMENT_URL
+                and playback.get("buttonPoint")
+            )
+            assert not load_errors, diagnostics(players)
+            if ready and click_sent_at is None:
+                click_play(window, playback["buttonPoint"])
+                click_sent_at = time.monotonic()
+                return GLib.SOURCE_CONTINUE
+            trusted = playback.get("trustedGesture")
+            if trusted is False or (click_sent_at is not None and time.monotonic() - click_sent_at > 5):
+                assert trusted is True, f"WebKit did not receive a trusted play click. {diagnostics(players)}"
+            assert playback.get("play") != "rejected", f"Playback rejected after the click. {diagnostics(players)}"
             playing = (
-                playback.get("documentURL") == DOCUMENT_URL
-                and playback.get("mediaSession") is True
+                trusted is True and playback.get("mediaSession") is True
                 and playback.get("play") == "resolved"
                 and playback.get("readyState", 0) >= 3
                 and playback.get("currentTime", 0) > 0
             )
-            if not load_errors and not (loaded and playing and observed) and time.monotonic() < deadline:
+            if not (loaded and playing and observed) and time.monotonic() < deadline:
                 return GLib.SOURCE_CONTINUE
-            assert loaded and not load_errors and playing and observed == artwork_url, (
-                f"WebKitGTK {WebKit2.get_major_version()}.{WebKit2.get_minor_version()}."
-                f"{WebKit2.get_micro_version()} MPRIS players={players!r}, "
-                f"document requests={page_requests!r}, load events={load_events!r}, "
-                f"load errors={load_errors!r}, playback={json.dumps(playback, sort_keys=True)}"
-            )
+            assert loaded and playing and observed == artwork_url, diagnostics(players)
             assert len(players) == 1, f"Expected a single MPRIS player, got {list(players)}"
             assert "http" in Gio.Vfs.get_default().get_supported_uri_schemes()
             icon = Gio.FileIcon.new(Gio.File.new_for_uri(observed))
