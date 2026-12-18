@@ -1,7 +1,6 @@
 # Aerowave
 
-Codex project instructions. Reviewer agents live in `.codex/agents/` and
-manual checks in `tools/checks/`. Read
+Codex project instructions. Manual checks live in `tools/checks/`. Read
 `docs/windows-testing.md` before native input tests, and
 `docs/development-handoff.md` when resuming the older local work described there.
 
@@ -58,7 +57,6 @@ linked from `README.md`. When a station will not play, start with `relaycheck`.
 | `src-tauri/src/hls.rs` | HLS over a Tauri custom protocol — deliberately not the relay |
 | `src-tauri/core/` | Pure logic, no GUI deps — **the only place Rust tests can run** |
 | `tools/checks/` | Version, IPC, core-test and vendor helpers with their Python tests; `npm test` runs the aggregate locally and CI mirrors it. |
-| `.codex/agents/` | Read-only playback and core-testability reviewers; inherit the session model |
 
 ## Gotchas
 
@@ -113,8 +111,7 @@ to check that none is under `src/vendor/`.
   uncommitted work. Fetch and compare with the remote before preparing work to
   publish, especially when the local checkout is old.
 - Scout inline before delegating. Never exceed 16 spawned agents in a workflow,
-  counting nested fan-out. The two reviewers are optional tools for relevant
-  changes, not a requirement to spawn agents for every edit.
+  counting nested fan-out.
 - Deletions require a dry-run manifest of every path and the total size, followed
   by user approval. Send approved deletions to the Recycle Bin, never permanent
   deletion, and never empty it. This applies to deletion inside scripts too.

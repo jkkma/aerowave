@@ -59,10 +59,10 @@ These edits were present before the migration. They have not been ported onto
 
 ## Migration coverage
 
-The published migration moved the project instructions to [AGENTS.md](../AGENTS.md)
-and both reviewer agents to `.codex/agents/`. The instructions list the commands
-for running repository checks manually from `tools/checks/`. There was no project
-MCP server or model/API dependency to translate.
+The published migration moved the project instructions to [AGENTS.md](../AGENTS.md).
+They include the commands for running repository checks manually from
+`tools/checks/`. There was no project MCP server or model/API dependency to
+translate.
 
 The persistent window-testing note is incorporated into `windows-testing.md`;
 the older session's unfinished-work context is recorded above. Neither document
