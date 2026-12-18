@@ -8,10 +8,14 @@
 //! its URL, so a probe does not fetch the same stream twice.
 
 use std::collections::HashSet;
+#[cfg(windows)]
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+#[cfg(windows)]
+use std::{sync::Mutex, time::Instant};
 
 use aerowave_core::icy::{
     decode_playlist, decode_text, error_document_prefix, head_end, is_hls, is_playable_type,
@@ -57,6 +61,41 @@ const PREPARE_TIMEOUT: Duration = Duration::from_secs(22);
 
 static PROBE_CLIENTS: OnceLock<StationClients> = OnceLock::new();
 static RELAY_CLIENTS: OnceLock<StationClients> = OnceLock::new();
+
+#[cfg(windows)]
+static STATION_COOLDOWNS: OnceLock<Mutex<HashMap<reqwest::Url, Instant>>> = OnceLock::new();
+
+#[cfg(windows)]
+fn station_cooldown(url: &reqwest::Url, retry_after: Option<Duration>) -> bool {
+    const MAX_COOLDOWNS: usize = 1024;
+    let key = aerowave_core::hls::resource_identity(url);
+    let now = Instant::now();
+    let mut cooldowns = STATION_COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    cooldowns.retain(|_, until| *until > now);
+    if let Some(until) = retry_after.and_then(|wait| now.checked_add(wait)) {
+        if cooldowns.len() >= MAX_COOLDOWNS && !cooldowns.contains_key(&key) {
+            if let Some(oldest) = cooldowns.iter().min_by_key(|(_, until)| *until).map(|(key, _)| key.clone()) {
+                cooldowns.remove(&oldest);
+            }
+        }
+        cooldowns.entry(key.clone()).and_modify(|stored| *stored = (*stored).max(until)).or_insert(until);
+    }
+    cooldowns.get(&key).is_some_and(|until| *until > now)
+}
+
+#[cfg(windows)]
+fn station_retry_after(value: Option<&str>) -> Duration {
+    let delay = value.and_then(|value| {
+        let value = value.trim();
+        if let Ok(seconds) = value.parse::<u64>() {
+            return Some(Duration::from_secs(seconds.min(i32::MAX as u64)));
+        }
+        chrono::DateTime::parse_from_rfc2822(value).ok().map(|date| {
+            (date.with_timezone(&chrono::Utc) - chrono::Utc::now()).to_std().unwrap_or_default()
+        })
+    });
+    delay.unwrap_or(RELAY_READ_TIMEOUT)
+}
 
 struct StationClients {
     public: reqwest::Client,
@@ -199,6 +238,9 @@ pub struct StreamInfo {
     pub has_alternates: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hls_base: Option<String>,
 }
 
 /// What `resolve` arrived at. The stream arm carries the open response, so the
@@ -219,6 +261,8 @@ enum Resolved {
     Hls {
         final_url: String,
         content_type: String,
+        #[cfg(windows)]
+        manifest: Option<crate::hls::Fetched>,
     },
 }
 
@@ -324,6 +368,33 @@ impl Selection {
         }
         info
     }
+
+    fn into_prepared(self, network: StationNetwork) -> Result<PreparedStation, String> {
+        let info = self.info(network);
+        let metaint = self.source.interval()?;
+        let body = match self.source {
+            Resolved::Stream { resp, primed, .. } => RelayBody::Http { response: resp, primed },
+            Resolved::Icy { socket, primed, .. } => RelayBody::Icy { socket, primed },
+            Resolved::Hls {
+                #[cfg(windows)]
+                manifest,
+                ..
+            } => {
+                return Ok(PreparedStation {
+                    info,
+                    relay: None,
+                    #[cfg(windows)]
+                    manifest,
+                });
+            }
+        };
+        Ok(PreparedStation {
+            info: info.clone(),
+            relay: Some(RelaySource { info, body, metaint }),
+            #[cfg(windows)]
+            manifest: None,
+        })
+    }
 }
 
 /// An HTTP attempt that may still have reached a plaintext Shoutcast-v1
@@ -360,29 +431,48 @@ async fn station_response(
         .map_err(|error| ResolveError::refused(format!("invalid station URL: {error}")))?;
     for redirects in 0..=MAX_REDIRECTS {
         network.admit(&current).map_err(ResolveError::refused)?;
+        #[cfg(windows)]
+        if station_cooldown(&current, None) {
+            return Err(ResolveError::refused(format!(
+                "HTTP 429 Too Many Requests from {} (waiting to retry)",
+                without_userinfo(&current)
+            )));
+        }
         let mut request = clients.get(*network).get(current.clone());
         if want_metadata {
             request = request.header("Icy-MetaData", "1");
         }
         let response = request.send().await.map_err(|error| {
-            ResolveError::new(
-                format!(
-                    "{}: {}",
-                    without_userinfo(&current),
-                    describe(&error.without_url())
-                ),
-                current.as_str(),
-            )
+            #[cfg(windows)]
+            let try_icy = current.scheme() == "http" && error.is_request()
+                && !error.is_connect() && !error.is_timeout();
+            #[cfg(not(windows))]
+            let try_icy = true;
+            let message = format!("{}: {}", without_userinfo(&current), describe(&error.without_url()));
+            if try_icy {
+                ResolveError::new(message, current.as_str())
+            } else {
+                ResolveError::refused(message)
+            }
         })?;
         let status = response.status();
         if status.is_success() {
             return Ok((response, current));
         }
         if !is_redirect(status) {
-            return Err(ResolveError::new(
-                format!("HTTP {status} from {}", without_userinfo(&current)),
-                current.as_str(),
-            ));
+            let message = format!("HTTP {status} from {}", without_userinfo(&current));
+            #[cfg(windows)]
+            {
+                // A parsed HTTP response has no legacy ICY status line to recover.
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    let retry_after = response.headers().get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok());
+                    station_cooldown(&current, Some(station_retry_after(retry_after)));
+                }
+                return Err(ResolveError::refused(message));
+            }
+            #[cfg(not(windows))]
+            return Err(ResolveError::new(message, current.as_str()));
         }
         if redirects == MAX_REDIRECTS {
             return Err(ResolveError::refused("too many station redirects"));
@@ -500,13 +590,25 @@ async fn open_candidate(
                     .await
                     .map_err(ResolveError::refused)?));
     if playlist {
+        #[cfg(windows)]
+        let status = resp.status().as_u16();
         let bytes = read_capped(resp, primed)
             .await
             .map_err(ResolveError::refused)?;
         let utf8 = String::from_utf8_lossy(&bytes);
         if is_hls(&utf8) {
             return Ok(Candidate::Source(Resolved::Hls {
-                final_url: final_url.into(),
+                final_url: final_url.to_string(),
+                // The prepared response has already crossed the public HLS
+                // network boundary only if the station used the public client.
+                #[cfg(windows)]
+                manifest: (*network == StationNetwork::Public).then(|| crate::hls::Fetched {
+                    status,
+                    content_type: content_type.clone(),
+                    final_url: without_userinfo(&final_url),
+                    effective_url: final_url,
+                    body: bytes,
+                }),
                 content_type,
             }));
         }
@@ -796,6 +898,10 @@ async fn icy_connect_once(
         return Err(unproven("only a plaintext URL can be read this way"));
     }
     network.admit(&parsed).map_err(unproven)?;
+    #[cfg(windows)]
+    if station_cooldown(&parsed, None) {
+        return Err(unproven("the station is waiting to retry after HTTP 429"));
+    }
     let host = parsed
         .host_str()
         .ok_or_else(|| unproven("that URL has no host in it"))?;
@@ -881,6 +987,11 @@ async fn icy_connect_once(
         let text = decode_text(&buf[..head_len]);
         parse_head(&text).ok_or_else(|| unproven(format!("{host} sent no status line")))?
     };
+    #[cfg(windows)]
+    if !head.icy && head.code == 429 {
+        station_cooldown(&parsed, Some(station_retry_after(head.get("retry-after"))));
+        return Err(IcyFailure { proven: true, message: format!("HTTP 429 Too Many Requests from {host}") });
+    }
     // Whatever audio arrived alongside the head belongs to the caller.
     let body = buf.split_off(body_at);
     Ok((socket, head, body))
@@ -1115,16 +1226,20 @@ pub struct RelaySource {
 /// breaks hls.js's own URI resolution. HLS goes through `hls.rs` instead,
 /// which hands back one file at a time.
 pub async fn open_for_relay(url: &str, skip_urls: &[String]) -> Result<RelaySource, String> {
-    let (_, source) = prepare_inner(url, skip_urls, false, RELAY_READ_TIMEOUT).await?;
-    source.ok_or_else(|| "HLS uses a different player".into())
+    let prepared = prepare_inner(url, skip_urls, false, RELAY_READ_TIMEOUT).await?;
+    prepared.relay.ok_or_else(|| "HLS uses a different player".into())
+}
+
+pub struct PreparedStation {
+    pub info: StreamInfo,
+    pub relay: Option<RelaySource>,
+    #[cfg(windows)]
+    pub manifest: Option<crate::hls::Fetched>,
 }
 
 /// Select a decoder and, for ordinary radio, retain the exact audio response
 /// that supplied the headers. The media request can claim it from the relay.
-pub async fn prepare(
-    url: &str,
-    skip_urls: &[String],
-) -> Result<(StreamInfo, Option<RelaySource>), String> {
+pub async fn prepare(url: &str, skip_urls: &[String]) -> Result<PreparedStation, String> {
     prepare_inner(url, skip_urls, true, PREPARE_TIMEOUT).await
 }
 
@@ -1133,7 +1248,7 @@ async fn prepare_inner(
     skip_urls: &[String],
     allow_hls: bool,
     deadline: Duration,
-) -> Result<(StreamInfo, Option<RelaySource>), String> {
+) -> Result<PreparedStation, String> {
     // `Icy-MetaData: 1`, and the relay takes the blocks out again on the way
     // past. Asking for metadata and *copying* it was what broke: the blocks
     // land every `icy-metaint` bytes, so a `StreamTitle='...'` ends up in the
@@ -1170,14 +1285,7 @@ async fn prepare_inner(
     .await
     .map_err(|_| "timed out opening the station".to_string())?
     .map_err(|error| error.message)?;
-    let info = selected.info(network);
-    let metaint = selected.source.interval()?;
-    let body = match selected.source {
-        Resolved::Stream { resp, primed, .. } => RelayBody::Http { response: resp, primed },
-        Resolved::Icy { socket, primed, .. } => RelayBody::Icy { socket, primed },
-        Resolved::Hls { .. } => return Ok((info, None)),
-    };
-    Ok((info.clone(), Some(RelaySource { info, body, metaint })))
+    selected.into_prepared(network)
 }
 
 /// Fetch one public HLS resource with a hard size cap and deadline. The
@@ -1272,6 +1380,80 @@ pub async fn probe(url: &str, want_title: bool, skip_resolve: bool) -> Result<St
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn prepared_hls_master_is_served_once_with_its_redirect_base() {
+        const MASTER: &str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=96000,CODECS=\"mp4a.40.2\"\naudio/live.m3u8\n";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut hits = Vec::new();
+            while hits.len() < 6 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while head_end(&request).is_none() {
+                    let mut buf = [0; 1024];
+                    let read = socket.read(&mut buf).await.unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buf[..read]);
+                }
+                let line = String::from_utf8(request).unwrap();
+                let target = line.split_ascii_whitespace().nth(1).unwrap();
+                let reply = match target {
+                    "/listen" => format!("HTTP/1.1 302 Found\r\nLocation: http://cdn.test:{}/signed/master.m3u8?token=one-use\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", addr.port()),
+                    "/signed/master.m3u8?token=one-use" if !hits.iter().any(|hit| hit == target) => {
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{MASTER}", MASTER.len())
+                    }
+                    "/signed/master.m3u8?token=one-use" => "HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                    "/signed/audio/live.m3u8" | "/signed/audio/live.m3u8?_HLS_msn=8" => {
+                        let sequence = if target.contains('?') { 8 } else { 7 };
+                        let media = format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n#EXTINF:4,\nsegment.aac\n");
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{media}", media.len())
+                    }
+                    "/signed/audio/segment.aac" => "HTTP/1.1 200 OK\r\nContent-Type: audio/aac\r\nContent-Length: 4\r\nConnection: close\r\n\r\nsong".into(),
+                    _ => panic!("unexpected fixture request: {target}"),
+                };
+                hits.push(target.to_owned());
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            hits
+        });
+        let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+            .resolve("station.test", addr).resolve("cdn.test", addr).build().unwrap();
+        let clients = StationClients { public: client.clone(), lan: client.clone() };
+        let mut network = StationNetwork::Public;
+        let start = format!("http://station.test:{}/listen", addr.port());
+        let prepared = resolve(&clients, &start, false, &mut network, ResolveOptions {
+            skip_resolve: false, skip_urls: &HashSet::new(), allow_hls: true, confirm_audio: true,
+        }).await.map_err(|error| error.message).unwrap().into_prepared(network).unwrap();
+        let upstream = prepared.info.url;
+        let hls = crate::hls::Hls::default();
+        let id = hls.open_prepared(prepared.manifest.unwrap()).unwrap();
+        let first = hls.fetch_with_client(&client, &id, &upstream, None).await.unwrap();
+        assert_eq!(first.status, 200);
+        assert_eq!(first.body, MASTER.as_bytes());
+        assert_eq!(first.final_url, upstream);
+        assert!(first.final_url.starts_with("http://cdn.test:"));
+
+        let variant = reqwest::Url::parse(&first.final_url).unwrap().join("audio/live.m3u8").unwrap();
+        let initial = hls.fetch_with_client(&client, &id, variant.as_str(), None).await.unwrap();
+        assert!(String::from_utf8(initial.body).unwrap().contains("SEQUENCE:7"));
+        let mut reload = variant.clone();
+        reload.set_query(Some("_HLS_msn=8"));
+        let refreshed = hls.fetch_with_client(&client, &id, reload.as_str(), None).await.unwrap();
+        assert!(String::from_utf8(refreshed.body).unwrap().contains("SEQUENCE:8"));
+        let segment = variant.join("segment.aac").unwrap();
+        assert_eq!(hls.fetch_with_client(&client, &id, segment.as_str(), None).await.unwrap().body, b"song");
+        assert_eq!(hls.fetch_with_client(&client, &id, &upstream, None).await.unwrap().status, 410);
+        assert!(hls.fetch_with_client(&client, &id, "http://127.0.0.1/blocked", None).await.is_err());
+        hls.close(&id);
+        assert!(hls.fetch_with_client(&client, &id, &upstream, None).await.is_err());
+        assert_eq!(server.await.unwrap(), [
+            "/listen", "/signed/master.m3u8?token=one-use", "/signed/audio/live.m3u8",
+            "/signed/audio/live.m3u8?_HLS_msn=8", "/signed/audio/segment.aac", "/signed/master.m3u8?token=one-use",
+        ]);
+    }
 
     async fn public_wrapper_cannot_reach_loopback(redirect: bool) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

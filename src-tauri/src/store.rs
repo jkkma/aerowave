@@ -39,11 +39,19 @@ pub struct Station {
     /// replacing the submitted URL or keeping the checker's resolved URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_stream_id: Option<String>,
+    /// Radio Browser's listing UUIDs corroborated by exact stream endpoints.
+    #[serde(default, deserialize_with = "read_directory_uuids", skip_serializing_if = "Vec::is_empty")]
+    pub directory_uuids: Vec<String>,
 }
 
 fn read_artwork_urls<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     let urls = Vec::<String>::deserialize(deserializer)?;
     Ok(aerowave_core::directory::station_artwork_urls(urls.iter().map(String::as_str)))
+}
+
+fn read_directory_uuids<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let values = Vec::<String>::deserialize(deserializer)?;
+    Ok(aerowave_core::directory::directory_station_uuids(values.iter().map(String::as_str)))
 }
 
 /// Where an alarm gets its sound from. When a station will not play, the

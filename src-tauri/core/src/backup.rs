@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::directory::{is_directory_stream_id, is_station_artwork_url, MAX_STATION_ARTWORK_URLS};
+use crate::directory::{directory_station_uuid, is_directory_stream_id, is_station_artwork_url, MAX_DIRECTORY_UUIDS, MAX_STATION_ARTWORK_URLS};
 
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const FORMAT: &str = "aerowave-backup";
@@ -140,6 +140,18 @@ fn validate_station(station: &Value, name: &str) -> Result<(), String> {
         let field = format!("{name}.directoryStreamId");
         if !is_directory_stream_id(string(value, &field)?) {
             return Err(format!("{field} must be a directory stream identifier"));
+        }
+    }
+    if let Some(value) = station.get("directoryUuids") {
+        let field = format!("{name}.directoryUuids");
+        let uuids = array(value, &field)?;
+        if uuids.len() > MAX_DIRECTORY_UUIDS {
+            return Err(format!("{field} exceeds {MAX_DIRECTORY_UUIDS}"));
+        }
+        for uuid in uuids {
+            if directory_station_uuid(string(uuid, &field)?).is_none() {
+                return Err(format!("{field} must contain Radio Browser station UUIDs"));
+            }
         }
     }
     if let Some(value) = station.get("artworkUrls") {
@@ -434,6 +446,23 @@ mod tests {
         assert_eq!(restored["alarms"][0]["source"]["stationId"], "news");
         data["stations"][0]["recentId"] = Value::from(42);
         assert!(encode(&data).unwrap_err().contains("recentId must be text"));
+    }
+
+    #[test]
+    fn radio_browser_uuids_round_trip_for_stations_and_recent_history() {
+        let mut data = sample();
+        let uuids = serde_json::json!([
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-000000000002"
+        ]);
+        data["stations"][0]["directoryUuids"] = uuids.clone();
+        data["settings"]["recentStations"][0]["directoryUuids"] = uuids.clone();
+        let restored = prepare_restore(&encode(&data).unwrap()).unwrap();
+        assert_eq!(restored["stations"][0]["directoryUuids"], uuids);
+        assert_eq!(restored["settings"]["recentStations"][0]["directoryUuids"], uuids);
+
+        data["stations"][0]["directoryUuids"] = serde_json::json!(["https://radio.example/stream?token=secret"]);
+        assert!(encode(&data).unwrap_err().contains("directoryUuids must contain Radio Browser station UUIDs"));
     }
 
     #[test]

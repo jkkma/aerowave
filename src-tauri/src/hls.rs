@@ -58,6 +58,7 @@ struct Session {
     origins: HashSet<String>,
     manifest: reqwest::Url,
     manifest_final: Option<reqwest::Url>,
+    prepared_manifest: Option<Fetched>,
     /// This URL's userinfo belongs to the station origin only.
     station: reqwest::Url,
     variables: Variables,
@@ -81,6 +82,7 @@ struct CredentialClaim {
 struct Admitted {
     target: reqwest::Url,
     asset_list: bool,
+    prepared_manifest: Option<Fetched>,
 }
 
 #[derive(Default)]
@@ -176,6 +178,10 @@ impl Hls {
     /// origin is the only one trusted to start with.
     pub fn open(&self, url: &str) -> Option<String> {
         let parsed = reqwest::Url::parse(url.trim()).ok()?;
+        self.open_session(parsed, None)
+    }
+
+    fn open_session(&self, parsed: reqwest::Url, prepared_manifest: Option<Fetched>) -> Option<String> {
         let origin = origin_of(&parsed)?;
         let mut sessions = self.sessions.lock().unwrap();
         let now = Instant::now();
@@ -198,6 +204,7 @@ impl Hls {
                 origins: HashSet::from([origin]),
                 manifest: playlist_identity(&parsed),
                 manifest_final: None,
+                prepared_manifest,
                 station: parsed,
                 variables: Variables::new(),
                 variants: HashSet::new(),
@@ -214,13 +221,22 @@ impl Hls {
         Some(id)
     }
 
+    #[cfg(windows)]
+    pub fn open_prepared(&self, manifest: Fetched) -> Option<String> {
+        let url = &manifest.effective_url;
+        if !public_http_destination_allowed(url.scheme(), url.host_str()?) {
+            return None;
+        }
+        self.open_session(url.clone(), Some(manifest))
+    }
+
     pub fn close(&self, session: &str) {
         self.sessions.lock().unwrap().remove(session);
     }
 
     /// Admit an observed origin and use its explicit login or the station's
     /// login when the request stays on the same origin.
-    fn admit(&self, session: &str, url: &reqwest::Url) -> Result<Admitted, String> {
+    fn admit_request(&self, session: &str, url: &reqwest::Url, full_response: bool) -> Result<Admitted, String> {
         let origin = origin_of(url).ok_or("that URL has no origin")?;
         let mut sessions = self.sessions.lock().unwrap();
         let Some(s) = sessions.get_mut(session) else {
@@ -264,7 +280,17 @@ impl Hls {
             }
         }
         inherit_userinfo(&s.station, &mut target);
-        Ok(Admitted { target, asset_list })
+        // Only a full request for the initial manifest's exact URL can claim
+        // it. A request with live delivery directives goes to the network.
+        let prepared_manifest = if full_response && s.prepared_manifest.as_ref().is_some_and(|manifest| {
+            resource_identity(&manifest.effective_url) == resource_identity(&target)
+        }) { s.prepared_manifest.take() } else { None };
+        Ok(Admitted { target, asset_list, prepared_manifest })
+    }
+
+    #[cfg(test)]
+    fn admit(&self, session: &str, url: &reqwest::Url) -> Result<Admitted, String> {
+        self.admit_request(session, url, false)
     }
 
     /// Record what a fetch taught us: where it ended up, and - if it handed
@@ -398,7 +424,7 @@ impl Hls {
             .await
     }
 
-    async fn fetch_with_client(
+    pub(crate) async fn fetch_with_client(
         &self,
         client: &reqwest::Client,
         session: &str,
@@ -439,13 +465,16 @@ impl Hls {
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err("only http and https can be fetched".into());
         }
-        let Admitted { target, asset_list } = self.admit(session, &parsed)?;
+        let Admitted { target, asset_list, prepared_manifest } = self.admit_request(session, &parsed, range.is_none())?;
         let cap = if asset_list {
             MAX_ASSET_LIST_BYTES
         } else {
             MAX_BODY
         };
-        let fetched = stream::fetch_once(client, target.as_str(), range, cap).await?;
+        let fetched = match prepared_manifest {
+            Some(fetched) => fetched,
+            None => stream::fetch_once(client, target.as_str(), range, cap).await?,
+        };
         let successful = (200..300).contains(&fetched.status)
             && (!asset_list || (range.is_none() && fetched.status != 206));
         self.learn(

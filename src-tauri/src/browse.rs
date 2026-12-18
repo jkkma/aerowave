@@ -16,12 +16,16 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+#[cfg(windows)]
+use aerowave_core::directory::{directory_endpoint_key, windows_station_image_kind as station_image_kind};
+#[cfg(not(windows))]
+use aerowave_core::directory::{image_kind as station_image_kind, stream_matches as artwork_stream_matches};
 use aerowave_core::directory::{
     art_query_urls, bitrate_band_by_key, clean_name, directory_failure_forgets_mirror,
-    directory_host_candidates, directory_page_window, directory_stream_identity,
-    directory_stream_keys, directory_tag_buckets, exact_tag_filter, first_tag, image_kind,
+    directory_host_candidates, directory_page_window, directory_station_uuid, directory_station_uuids, directory_stream_identity,
+    directory_stream_keys, directory_tag_buckets, exact_tag_filter, first_tag,
     is_country_code, is_directory_host, listen_url, playable_url, resolved_directory_url,
-    select_directory_host, sort_key, station_artwork_urls, stream_matches, tally_directory_facets, DirectoryFacetEntry,
+    select_directory_host, sort_key, station_artwork_urls, tally_directory_facets_with_uuids, DirectoryFacetEntry,
     DirectoryFailure, DirectoryNameSearch, DirectoryStreamGroups, BITRATE_BANDS, DIRECTORY_CODECS,
 };
 use aerowave_core::network::{public_addresses, public_http_destination_allowed};
@@ -109,6 +113,8 @@ pub(crate) struct DirectoryClient {
     /// Staying with one host spreads load as requested and keeps paging
     /// coherent when mirrors are at slightly different points in their sync.
     host: Mutex<Option<String>>,
+    #[cfg(windows)]
+    mirrors: Mutex<Vec<String>>,
 }
 
 impl DirectoryClient {
@@ -154,6 +160,8 @@ impl DirectoryClient {
             domain,
             origin_for_host,
             host: Mutex::new(None),
+            #[cfg(windows)]
+            mirrors: Mutex::new(Vec::new()),
         })
     }
 
@@ -221,6 +229,30 @@ impl DirectoryClient {
             }
         }
 
+        #[cfg(windows)]
+        let discovered = {
+            let cached_alternate = failed_host.and_then(|failed| {
+                self.mirrors.lock().unwrap().iter()
+                    .find(|mirror| !mirror.eq_ignore_ascii_case(failed))
+                    .cloned()
+            });
+            if let Some(alternate) = cached_alternate {
+                vec![alternate]
+            } else {
+                let discovery_deadline = if failed_host.is_some() {
+                    let now = tokio::time::Instant::now();
+                    now + deadline.saturating_duration_since(now) / 2
+                } else {
+                    deadline
+                };
+                let discovered = self.discover(discovery_deadline).await;
+                if !discovered.is_empty() {
+                    self.mirrors.lock().unwrap().clone_from(&discovered);
+                }
+                discovered
+            }
+        };
+        #[cfg(not(windows))]
         let discovered = self.discover(deadline).await;
         let picked = select_directory_host(&discovered, failed_host, &self.fallback_host);
 
@@ -318,11 +350,19 @@ impl DirectoryClient {
 
         for attempt in 0..2 {
             let host = self.host(failed_host.as_deref(), deadline).await;
-            if tokio::time::Instant::now() >= deadline {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 return Err("radio-browser request exceeded its total time limit".into());
             }
+            // A connected mirror can stall before the headers or partway
+            // through the body. Reserve time to retry both kinds of failure.
+            let attempt_deadline = if cfg!(windows) && attempt == 0 {
+                now + (deadline - now) / 2
+            } else {
+                deadline
+            };
             match self
-                .request_json_once(&host, path, params, deadline, cap, description)
+                .request_json_once(&host, path, params, attempt_deadline, cap, description)
                 .await
             {
                 Ok(value) => return Ok(value),
@@ -533,6 +573,9 @@ pub struct Art {
 #[serde(rename_all = "camelCase")]
 pub struct BrowseStation {
     pub uuid: String,
+    /// Valid directory UUIDs from submissions corroborated by this group.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub alias_uuids: Vec<String>,
     pub name: String,
     /// The submitted address: what Listen plays and Save keeps.
     pub url: String,
@@ -752,7 +795,7 @@ pub(crate) async fn facets_with(directory: &DirectoryClient, query: Query) -> Re
     let sampled = raw.len() as u32 >= FACET_LIMIT;
 
     let matching = raw.iter().filter(|entry| name.matches(text(&entry.name)));
-    let counted = tally_directory_facets(matching.map(|entry| DirectoryFacetEntry {
+    let counted = tally_directory_facets_with_uuids(matching.map(|entry| (DirectoryFacetEntry {
         url: text(&entry.url),
         resolved_url: text(&entry.url_resolved),
         name: text(&entry.name),
@@ -761,7 +804,7 @@ pub(crate) async fn facets_with(directory: &DirectoryClient, query: Query) -> Re
         country_name: text(&entry.country),
         codec: text(&entry.codec),
         bitrate: number(&entry.bitrate).clamp(0, u32::MAX as i64) as u32,
-    }));
+    }, entry.stationuuid.as_deref())), cfg!(windows));
 
     let tags = directory_tag_buckets(counted.tags, FACET_TAGS, &query.retain_tag)
         .into_iter()
@@ -862,6 +905,10 @@ async fn fetch_logo(url: &str) -> Result<String, LogoFailure> {
                 LogoFailure::retryable(message)
             }
         })?;
+    logo_response(response).await
+}
+
+pub(crate) async fn logo_response(response: reqwest::Response) -> Result<String, LogoFailure> {
     if !response.status().is_success() {
         let status = response.status();
         let message = format!("the logo host answered {status}");
@@ -891,7 +938,7 @@ async fn fetch_logo(url: &str) -> Result<String, LogoFailure> {
 
     // By what it is, not by what it was labelled: half of these are served as
     // octet-stream, and a fair few links have rotted into an error page.
-    let kind = image_kind(&bytes)
+    let kind = station_image_kind(&bytes)
         .ok_or_else(|| LogoFailure::permanent("that address is not a picture"))?;
     Ok(format!("data:{kind};base64,{}", BASE64.encode(&bytes)))
 }
@@ -949,7 +996,7 @@ where
     Ok(raw
         .iter()
         .filter(|entry| {
-            stream_matches(
+            artwork_stream_matches(
                 text(&entry.url),
                 text(&entry.url_resolved),
                 requested_url,
@@ -958,6 +1005,22 @@ where
         })
         .filter_map(|entry| playable_url(text(&entry.favicon), ""))
         .collect())
+}
+
+#[cfg(windows)]
+pub(crate) fn artwork_stream_matches(
+    entry_url: &str,
+    entry_resolved: &str,
+    requested_url: &str,
+    requested_resolved: &str,
+) -> bool {
+    let wanted = [requested_url, requested_resolved]
+        .map(|url| resolved_directory_url(url).map(|url| directory_endpoint_key(&url)));
+    [entry_url, entry_resolved]
+        .into_iter()
+        .filter_map(resolved_directory_url)
+        .map(|url| directory_endpoint_key(&url))
+        .any(|entry| wanted.iter().flatten().any(|key| key == &entry))
 }
 
 /// Find artwork only on directory entries for this exact stream.
@@ -994,7 +1057,8 @@ pub async fn art(
     let mut tried: HashSet<String> = HashSet::new();
     let mut fetch_failure: Option<String> = None;
     let mut public_hosts = HashMap::new();
-    for phase in [&queries.exact, &queries.fallback] {
+    let fallback = if cfg!(windows) { &[][..] } else { &queries.fallback };
+    for phase in [&queries.exact[..], fallback] {
         if tried.len() >= MAX_ART_TRIES {
             break;
         }
@@ -1082,8 +1146,14 @@ fn browse_station(entry: Raw) -> Option<BrowseStation> {
     let tags = clean_name(text(&entry.tags), 120);
     let hls = number(&entry.hls) != 0
         && (!resolved_url.is_empty() || text(&entry.url_resolved).trim().is_empty());
+    let uuid = if cfg!(windows) {
+        entry.stationuuid.as_deref().and_then(directory_station_uuid).unwrap_or_default()
+    } else {
+        entry.stationuuid.unwrap_or_default()
+    };
     Some(BrowseStation {
-        uuid: entry.stationuuid.unwrap_or_default(),
+        uuid,
+        alias_uuids: Vec::new(),
         name,
         directory_stream_id,
         legacy_directory_stream_ids,
@@ -1108,12 +1178,18 @@ fn browse_station(entry: Raw) -> Option<BrowseStation> {
 fn collapse_stations(stations: Vec<BrowseStation>) -> Vec<BrowseStation> {
     let keys: Vec<_> = stations
         .iter()
-        .map(|station| directory_stream_keys(&station.url, &station.resolved_url))
+        .map(|station| {
+            let (url, resolved) = directory_stream_keys(&station.url, &station.resolved_url, cfg!(windows));
+            (url, resolved, station.uuid.clone())
+        })
         .collect();
     let mut groups = DirectoryStreamGroups::default();
     let ids: Vec<_> = keys
         .iter()
-        .map(|(url, resolved)| groups.add(url, resolved))
+        .map(|(url, resolved, uuid)| {
+            let uuid = (cfg!(windows) && !uuid.is_empty()).then_some(uuid.as_str());
+            groups.add_with_uuid(url, resolved, uuid)
+        })
         .collect();
     let mut positions = HashMap::new();
     let mut kept: Vec<BrowseStation> = Vec::new();
@@ -1132,6 +1208,14 @@ fn collapse_stations(stations: Vec<BrowseStation>) -> Vec<BrowseStation> {
             std::mem::swap(winner, &mut station);
             std::mem::swap(&mut winner.aliases, &mut station.aliases);
             winner.aliases.retain(|url| url != &winner.url && url != &winner.resolved_url);
+        }
+        if cfg!(windows) {
+            winner.alias_uuids = directory_station_uuids(
+                std::iter::once(winner.uuid.as_str())
+                    .chain(winner.alias_uuids.iter().map(String::as_str))
+                    .chain(std::iter::once(station.uuid.as_str()))
+                    .chain(station.alias_uuids.iter().map(String::as_str)),
+            ).into_iter().filter(|uuid| uuid != &winner.uuid).collect();
         }
         let favicon = winner.favicon.as_str();
         let alternate = station.favicon.as_str();

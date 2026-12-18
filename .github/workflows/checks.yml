@@ -96,6 +96,19 @@ jobs:
       # while runnable Rust regression tests belong in aerowave-core.
       - name: Compile-check the workspace without packaging or launching the app
         run: cargo +stable check --manifest-path src-tauri/Cargo.toml --workspace --locked
+      - name: Run Windows radio fixtures over loopback
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          NO_PROXY: 127.0.0.1,localhost,::1
+        run: |
+          cargo +stable fetch --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable test --manifest-path src-tauri/Cargo.toml --locked --offline --example networkcheck -- --test-threads=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable run --manifest-path src-tauri/Cargo.toml --locked --offline --example networkcheck
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable run --manifest-path src-tauri/Cargo.toml --locked --offline --example directorycheck
       - name: Install Linux media-session test dependencies
         if: runner.os == 'Linux'
         run: |

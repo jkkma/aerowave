@@ -767,6 +767,50 @@ test("extensionless HLS discovered by resolution uses hls.js without a relay", a
   assert.equal(h.calls.some(({ command }) => command === "relay_url"), false);
 });
 
+test("Windows HLS playback and reconnect reuse the prepared session and the returned redirect base", async () => {
+  const manifest = "https://cdn.test/signed/master.m3u8?token=1";
+  const final = "https://cdn.test/signed/master.m3u8?token=2";
+  let prepares = 0;
+  const h = createHarness({ navigator: { platform: "Win32" }, invoke: (command, args) => {
+    if (command !== "probe_stream" || !args.prepareRelay) return;
+    prepares += 1;
+    return {
+      url: prepares === 1 ? manifest : final, hls: true,
+      hlsBase: `http://awhls.localhost/prepared-${prepares}`,
+    };
+  } });
+  await h.evaluate("play({ kind: 'station', url: 'https://radio.test/listen', title: 'Prepared' })");
+  assert.equal(h.hlsInstances[0].url, manifest);
+  const loader = new h.hlsInstances[0].config.loader();
+  let base;
+  loader.load({ url: manifest }, {}, { onSuccess: response => { base = response.url; } });
+  const request = new URL(loader.request.context.url);
+  assert.equal(request.pathname, "/prepared-1");
+  assert.equal(Buffer.from(request.searchParams.get("u"), "base64url").toString(), manifest);
+  loader.request.callbacks.onSuccess({ url: request.href }, {}, loader.request.context, { getResponseHeader: () => manifest });
+  assert.equal(new URL("audio/live.m3u8", base).href, "https://cdn.test/signed/audio/live.m3u8");
+  // A prepared manifest may have spent its token, so recovery resolves again.
+  h.hlsInstances[0].emit("ERROR", { fatal: true });
+  await h.fireTimer(h.evaluate("player.retryTimer"));
+  await flush();
+  assert.equal(h.hlsInstances[1].url, final);
+  assert.equal(h.evaluate("hlsBase"), "http://awhls.localhost/prepared-2");
+  assert.equal(h.calls.some(({ command }) => command === "hls_session"), false);
+  h.evaluate("stopPlayback()");
+  assert.equal(h.calls.filter(({ command }) => command === "hls_close").at(-1).args.session, "prepared-2");
+});
+
+test("Windows retires a prepared HLS session returned after Stop", async () => {
+  const prepared = deferred();
+  const h = createHarness({ navigator: { platform: "Win32" }, invoke: command => command === "probe_stream" ? prepared.promise : undefined });
+  const playback = h.evaluate("play({ kind: 'station', url: 'https://radio.test/listen', title: 'Live' })");
+  h.evaluate("stopPlayback()");
+  prepared.resolve({ url: "https://cdn.test/live.m3u8", hls: true, hlsBase: "http://awhls.localhost/superseded" });
+  await playback;
+  assert.equal(h.hlsInstances.length, 0);
+  assert.equal(h.calls.find(({ command }) => command === "hls_close").args.session, "superseded");
+});
+
 test("browse's known HLS flag selects its decoder immediately", async () => {
   const h = createHarness();
   h.evaluate("previewBrowse({ url: 'https://radio.test/listen', name: 'Live', hls: true })");
@@ -1023,6 +1067,25 @@ test("HLS TEST checks decoder readiness and closes its own session", async () =>
   assert.equal(decoder.destroyed, true);
   assert.equal(h.calls.filter(({ command }) => command === "hls_close").length, 1);
   assert.equal(h.calls.some(({ command }) => command === "relay_url"), false);
+});
+
+test("Windows station editor TEST uses and closes its prepared HLS session", async () => {
+  const h = createHarness({ navigator: { platform: "Win32" }, invoke: (command, args) => {
+    if (command === "probe_stream" && args.quiet) {
+      return { url: "https://cdn.test/live.m3u8", hls: true, hlsBase: "http://awhls.localhost/editor" };
+    }
+  } });
+  h.evaluate("wire(); openStationEditor(null)");
+  h.el("#st-url").value = "https://radio.test/listen";
+  const test = h.el("#st-test").dispatch("click");
+  await flush();
+  const decoder = h.hlsInstances[0];
+  assert.equal(decoder.url, "https://cdn.test/live.m3u8");
+  assert.equal(h.calls.some(({ command }) => command === "hls_session"), false);
+  await h.audios[1].dispatch("canplay");
+  await test;
+  assert.match(h.el("#st-note").textContent, /live and playable/);
+  assert.equal(h.calls.find(({ command }) => command === "hls_close").args.session, "editor");
 });
 
 test("a cancelled decode closes an HLS session that arrives after cancellation", async () => {

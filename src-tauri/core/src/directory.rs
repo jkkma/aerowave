@@ -374,6 +374,76 @@ pub fn image_kind(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// Formats sent to WebView2. Inspect the payload because favicon hosts
+/// frequently serve generic, missing or inaccurate Content-Type headers.
+pub fn windows_station_image_kind(bytes: &[u8]) -> Option<&'static str> {
+    if let Some(kind) = image_kind(bytes).filter(|kind| *kind != "image/svg+xml") {
+        return Some(kind);
+    }
+    if is_avif(bytes) {
+        return Some("image/avif");
+    }
+
+    // The first element must be SVG, even when a BOM, declaration, or
+    // comments precede it. No external resources are loaded when the webview
+    // opens the image in an HTML Image element.
+    let xml = if let Some(payload) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        Cow::Owned(decode_svg_utf16(payload, u16::from_le_bytes)?)
+    } else if let Some(payload) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        Cow::Owned(decode_svg_utf16(payload, u16::from_be_bytes)?)
+    } else {
+        let payload = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+        Cow::Borrowed(std::str::from_utf8(payload).ok()?)
+    };
+    let mut reader = quick_xml::Reader::from_str(&xml);
+    reader.config_mut().trim_text(true);
+    loop {
+        use quick_xml::events::Event;
+        match reader.read_event().ok()? {
+            Event::Start(root) | Event::Empty(root) => {
+                return (root.local_name().as_ref() == b"svg").then_some("image/svg+xml");
+            }
+            Event::Decl(_) | Event::PI(_) | Event::Comment(_) | Event::DocType(_) => {}
+            _ => return None,
+        }
+    }
+}
+
+fn decode_svg_utf16(
+    payload: &[u8],
+    to_u16: fn([u8; 2]) -> u16,
+) -> Option<String> {
+    if payload.len() % 2 != 0 {
+        return None;
+    }
+    let words: Vec<_> = payload.chunks_exact(2).map(|word| to_u16([word[0], word[1]])).collect();
+    String::from_utf16(&words).ok()
+}
+
+fn is_avif(bytes: &[u8]) -> bool {
+    // ISO BMFF stores brands in the first ftyp box. A generic HEIF or MP4
+    // brand is insufficient: require one of AVIF's still/sequence brands.
+    if bytes.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
+    let size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let (offset, size) = if size == 1 {
+        let Some(extended) = bytes.get(8..16) else { return false };
+        let Ok(size) = usize::try_from(u64::from_be_bytes(extended.try_into().unwrap())) else {
+            return false;
+        };
+        (16, size)
+    } else {
+        (8, size)
+    };
+    let Some(brands) = bytes.get(offset..size) else { return false };
+    if brands.len() < 8 || brands.len() % 4 != 0 {
+        return false;
+    }
+    let is_brand = |value: &[u8]| matches!(value, b"avif" | b"avis");
+    is_brand(&brands[..4]) || brands[8..].chunks_exact(4).any(is_brand)
+}
+
 /// Is this a plain hostname, and so safe to build an API URL out of?
 ///
 /// The mirror list is fetched over the network, and a name carrying a slash
@@ -437,8 +507,43 @@ fn fold_percent_escapes(component: &str) -> Cow<'_, str> {
 
 /// Both URLs can establish identity. Directory checks can add a rotating
 /// selector to the resolved address of two otherwise identical submissions.
-pub fn directory_stream_keys(url: &str, resolved_url: &str) -> (String, String) {
-    (stream_key(url), stream_key(resolved_url))
+pub fn directory_stream_keys(url: &str, resolved_url: &str, exact: bool) -> (String, String) {
+    let key = if exact { directory_endpoint_key } else { stream_key };
+    (key(url), key(resolved_url))
+}
+
+/// The same endpoint can be written with an uppercase host or an omitted root
+/// slash. The scheme and the complete request target distinguish endpoints.
+pub fn directory_endpoint_key(url: &str) -> String {
+    let url = url.trim();
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") => (scheme, rest),
+        _ => return url.to_string(),
+    };
+    let (address, suffix) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+    let (authority, path) = address.split_at(address.find(['/', '\\']).unwrap_or(address.len()));
+    let (userinfo, host) = authority.split_at(authority.rfind('@').map_or(0, |at| at + 1));
+    let path = if path.is_empty() { "/" } else { path };
+    format!("{}://{userinfo}{}{path}{suffix}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase())
+}
+
+pub const MAX_DIRECTORY_UUIDS: usize = 256;
+
+pub fn directory_station_uuid(value: &str) -> Option<String> {
+    let value = value.trim();
+    (value.len() == 36 && value.bytes().enumerate().all(|(i, byte)| {
+        if matches!(i, 8 | 13 | 18 | 23) { byte == b'-' } else { byte.is_ascii_hexdigit() }
+    }))
+    .then(|| value.to_ascii_lowercase())
+}
+
+pub fn directory_station_uuids<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    values.into_iter()
+        .filter_map(directory_station_uuid)
+        .filter(|uuid| seen.insert(uuid.clone()))
+        .take(MAX_DIRECTORY_UUIDS)
+        .collect()
 }
 
 /// Submissions form connected groups: a later alias can join two rows already
@@ -447,24 +552,36 @@ pub fn directory_stream_keys(url: &str, resolved_url: &str) -> (String, String) 
 #[derive(Default)]
 pub struct DirectoryStreamGroups<'a> {
     by_key: HashMap<&'a str, usize>,
+    by_uuid: HashMap<&'a str, usize>,
     parents: Vec<usize>,
     count: u32,
 }
 
 impl<'a> DirectoryStreamGroups<'a> {
     pub fn add(&mut self, submitted: &'a str, resolved: &'a str) -> usize {
+        self.add_with_uuid(submitted, resolved, None)
+    }
+
+    pub fn add_with_uuid(&mut self, submitted: &'a str, resolved: &'a str, uuid: Option<&'a str>) -> usize {
         let submitted = self.index(submitted);
-        if resolved.is_empty() {
-            return submitted;
+        if !resolved.is_empty() {
+            let resolved = self.index(resolved);
+            self.join(submitted, resolved);
         }
-        let resolved = self.index(resolved);
-        let one = self.root(submitted);
-        let two = self.root(resolved);
+        if let Some(uuid) = uuid {
+            let previous = *self.by_uuid.entry(uuid).or_insert(submitted);
+            self.join(submitted, previous);
+        }
+        submitted
+    }
+
+    fn join(&mut self, first: usize, second: usize) {
+        let one = self.root(first);
+        let two = self.root(second);
         if one != two {
             self.parents[one.max(two)] = one.min(two);
             self.count -= 1;
         }
-        submitted
     }
 
     fn index(&mut self, key: &'a str) -> usize {
@@ -662,33 +779,42 @@ pub fn directory_tag_buckets(
 pub fn tally_directory_facets<'a>(
     entries: impl IntoIterator<Item = DirectoryFacetEntry<'a>>,
 ) -> DirectoryFacetTally {
-    let entries: Vec<_> = entries.into_iter().filter_map(|entry| {
+    tally_directory_facets_with_uuids(entries.into_iter().map(|entry| (entry, None)), false)
+}
+
+pub fn tally_directory_facets_with_uuids<'a>(
+    entries: impl IntoIterator<Item = (DirectoryFacetEntry<'a>, Option<&'a str>)>,
+    exact: bool,
+) -> DirectoryFacetTally {
+    let entries: Vec<_> = entries.into_iter().filter_map(|(entry, uuid)| {
         let url = listen_url(entry.url, entry.resolved_url)?;
         if clean_name(entry.name, 60).is_empty() { return None; }
         let resolved_url = resolved_directory_url(entry.resolved_url).unwrap_or_default();
-        let keys = directory_stream_keys(&url, &resolved_url);
-        Some((entry, keys))
+        let keys = directory_stream_keys(&url, &resolved_url, exact);
+        let uuid = if exact { uuid.and_then(directory_station_uuid) } else { None };
+        Some((entry, keys, uuid))
     }).collect();
     let mut tags = HashMap::<&str, DirectoryStreamGroups<'_>>::new();
     let mut countries = HashMap::<String, (String, DirectoryStreamGroups<'_>)>::new();
     let mut codecs: [_; DIRECTORY_CODECS.len()] = std::array::from_fn(|_| DirectoryStreamGroups::default());
     let mut bitrates: [_; BITRATE_BANDS.len()] = std::array::from_fn(|_| DirectoryStreamGroups::default());
 
-    for (entry, (submitted, resolved)) in &entries {
+    for (entry, (submitted, resolved), uuid) in &entries {
+        let uuid = uuid.as_deref();
 
         let codec = clean_name(entry.codec, 16).to_ascii_uppercase();
         if let Some(slot) = DIRECTORY_CODECS.iter().position(|known| *known == codec) {
-            codecs[slot].add(submitted, resolved);
+            codecs[slot].add_with_uuid(submitted, resolved, uuid);
         }
 
         if let Some(slot) = bitrate_band_index(entry.bitrate) {
-            bitrates[slot].add(submitted, resolved);
+            bitrates[slot].add_with_uuid(submitted, resolved, uuid);
         }
 
         for tag in entry.tags.split(',') {
             let value = tag.trim();
             if !value.is_empty() {
-                tags.entry(value).or_default().add(submitted, resolved);
+                tags.entry(value).or_default().add_with_uuid(submitted, resolved, uuid);
             }
         }
 
@@ -696,7 +822,7 @@ pub fn tally_directory_facets<'a>(
         let name = clean_name(entry.country_name, 60);
         if is_country_code(&code) && !name.is_empty() {
             countries.entry(code).or_insert_with(|| (name, DirectoryStreamGroups::default()))
-                .1.add(submitted, resolved);
+                .1.add_with_uuid(submitted, resolved, uuid);
         }
     }
 
@@ -823,6 +949,29 @@ mod tests {
         assert_eq!(image_kind(b"RIFF____WAVEfmt "), None);
         assert_eq!(image_kind(&[0, 0, 3, 0]), None);
         assert_eq!(image_kind(br#"<?xml version="1.0"?><rss><channel/></rss>"#), None);
+    }
+
+    #[test]
+    fn webview2_station_images_accept_avif_and_svg_prologues() {
+        assert_eq!(
+            windows_station_image_kind(b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avifmif1"),
+            Some("image/avif")
+        );
+        assert_eq!(
+            windows_station_image_kind(b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1avis"),
+            Some("image/avif")
+        );
+        assert_eq!(windows_station_image_kind(b"\x00\x00\x00\x14ftypheic\x00\x00\x00\x00heic"), None);
+        assert_eq!(windows_station_image_kind(b"\xff\xff\xff\xffftypavif"), None);
+        assert_eq!(
+            windows_station_image_kind(b"\xef\xbb\xbf<!-- logo -->\n<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+            Some("image/svg+xml")
+        );
+        let utf16 = [0xff, 0xfe].into_iter()
+            .chain("<svg/>".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect::<Vec<_>>();
+        assert_eq!(windows_station_image_kind(&utf16), Some("image/svg+xml"));
+        assert_eq!(windows_station_image_kind(b"<!-- fake --><html><svg/></html>"), None);
     }
 
     #[test]
@@ -1058,6 +1207,20 @@ mod tests {
             assert_eq!(listen_url(public, local).as_deref(), Some(public), "{local}");
         }
         assert_eq!(listen_url("https://[abc]", public).as_deref(), Some(public));
+    }
+
+    #[test]
+    fn exact_endpoint_identity_preserves_the_scheme_and_request_target() {
+        let base = directory_endpoint_key("https://Radio.example/Mount?selector=A");
+        assert_eq!(base, directory_endpoint_key("HTTPS://radio.example/Mount?selector=A"));
+        for url in [
+            "http://radio.example/Mount?selector=A", "https://radio.example/Mount/?selector=A",
+            "https://radio.example/mount?selector=A", "https://radio.example/Mount?selector=a",
+        ] {
+            assert_ne!(base, directory_endpoint_key(url));
+        }
+        assert_ne!(directory_endpoint_key("https://radio.example/Mount/"), directory_endpoint_key("https://radio.example/Mount"));
+        assert_eq!(directory_endpoint_key("https://radio.example?selector=A"), directory_endpoint_key("https://radio.example/?selector=A"));
     }
 
     #[test]

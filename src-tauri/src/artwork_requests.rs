@@ -1,4 +1,4 @@
-//! Cancels thumbnail work when its last row goes away.
+//! Cancels artwork work when its last consumer goes away.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -14,6 +14,8 @@ const CANCELED_LIMIT: usize = REGISTERED_LIMIT * 2;
 const REQUEST_LIMIT: Duration = Duration::from_secs(12);
 
 static REQUESTS: OnceLock<ThumbnailRequests> = OnceLock::new();
+#[cfg(windows)]
+static PLAYBACK_REQUESTS: OnceLock<ThumbnailRequests> = OnceLock::new();
 
 #[derive(Default)]
 struct Pending {
@@ -24,6 +26,7 @@ struct Pending {
 pub(crate) struct ThumbnailRequests {
     pending: Mutex<Pending>,
     slots: Semaphore,
+    timeout: Duration,
 }
 
 struct Registration<'a> {
@@ -39,7 +42,11 @@ impl Drop for Registration<'_> {
 
 impl Default for ThumbnailRequests {
     fn default() -> Self {
-        Self { pending: Mutex::default(), slots: Semaphore::new(ACTIVE_LIMIT) }
+        Self {
+            pending: Mutex::default(),
+            slots: Semaphore::new(ACTIVE_LIMIT),
+            timeout: REQUEST_LIMIT,
+        }
     }
 }
 
@@ -88,7 +95,7 @@ impl ThumbnailRequests {
             canceled
         };
         let _registration = Registration { requests: self, id };
-        let bounded = tokio::time::timeout(REQUEST_LIMIT, async {
+        let bounded = tokio::time::timeout(self.timeout, async {
             let _slot = self.slots.acquire().await.expect("thumbnail semaphore stays open");
             work.await
         });
@@ -102,4 +109,18 @@ impl ThumbnailRequests {
 
 pub(crate) fn thumbnails() -> &'static ThumbnailRequests {
     REQUESTS.get_or_init(ThumbnailRequests::default)
+}
+
+pub(crate) fn for_id(_id: &str) -> &'static ThumbnailRequests {
+    #[cfg(windows)]
+    if _id.starts_with("playback") {
+        // The active station should be able to load even while the Browse
+        // thumbnails fill their slots. Exact-URL recovery can try several hosts.
+        return PLAYBACK_REQUESTS.get_or_init(|| ThumbnailRequests {
+            pending: Mutex::default(),
+            slots: Semaphore::new(1),
+            timeout: Duration::from_secs(60),
+        });
+    }
+    thumbnails()
 }

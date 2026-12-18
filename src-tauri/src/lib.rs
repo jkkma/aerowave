@@ -726,11 +726,16 @@ async fn probe_stream(
     if prepare_relay == Some(true) {
         let relay = state.relay.lock().unwrap().clone();
         let skip_urls = skip_urls.unwrap_or_default();
-        let (mut info, source) = stream::prepare(&url, &skip_urls).await?;
-        if let (Some(relay), Some(source)) = (relay, source) {
-            info.relay_url = Some(relay.route_prepared(&url, quiet == Some(true), source, skip_urls));
+        let mut prepared = stream::prepare(&url, &skip_urls).await?;
+        if let (Some(relay), Some(source)) = (relay, prepared.relay) {
+            prepared.info.relay_url = Some(relay.route_prepared(&url, quiet == Some(true), source, skip_urls));
         }
-        return Ok(info);
+        #[cfg(windows)]
+        if let Some(manifest) = prepared.manifest {
+            prepared.info.hls_base = state.hls.open_prepared(manifest)
+                .map(|session| format!("{HLS_ORIGIN}/{session}"));
+        }
+        return Ok(prepared.info);
     }
     stream::probe(&url, want_title, skip_resolve.unwrap_or(false)).await
 }
@@ -766,7 +771,7 @@ async fn browse_tags() -> Result<Vec<browse::Tag>, String> {
 async fn station_logo(url: String, thumbnail_id: Option<String>) -> Result<String, browse::LogoFailure> {
     let work = browse::logo(&url);
     match thumbnail_id {
-        Some(id) => artwork_requests::thumbnails().run(id, work).await
+        Some(id) => artwork_requests::for_id(&id).run(id, work).await
             .map_err(browse::LogoFailure::retryable)?,
         None => work.await,
     }
@@ -790,14 +795,14 @@ async fn station_art(
         &excluded_urls,
     );
     match thumbnail_id {
-        Some(id) => artwork_requests::thumbnails().run(id, work).await?,
+        Some(id) => artwork_requests::for_id(&id).run(id, work).await?,
         None => work.await,
     }
 }
 
 #[tauri::command]
 fn cancel_station_thumbnail(thumbnail_id: String) {
-    artwork_requests::thumbnails().cancel(&thumbnail_id);
+    artwork_requests::for_id(&thumbnail_id).cancel(&thumbnail_id);
 }
 
 /// What one filter leaves available to the other: the genres in a country, or

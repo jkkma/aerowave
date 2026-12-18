@@ -167,6 +167,10 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   search cancels work for rows it replaced. Artwork requests validate public
   destinations, DNS answers and redirects using the same direct-connection
   rules as HLS.
+- On Windows, visible rows in All, Favourites and Recent use the same station
+  logos as Browse when available. The play control and keyboard shortcuts still
+  work when the logo is missing. Aerowave gives WebView2 a separate padded
+  image for system media controls so a small favicon can serve as the thumbnail.
 - Directory artwork lookups use public station URLs without credentials, query
   strings or fragments. They skip local addresses and check the DNS answers
   before sending a URL to the directory.
@@ -268,12 +272,11 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   next day. Of the 2,000 most-played stations, 162 have a resolved address that
   differs from the submitted one beyond the scheme. The player follows the
   submitted playlist or redirect itself, so it gets a fresh address each time.
-  The resolved address still identifies the stream when duplicates are compared.
-  A station saved under the checked or an alternate address still shows as saved.
-  New saves keep a case-sensitive identifier for the checked address so that
-  alternate submissions can show as saved in a different search. Older
-  identifiers still match where they identify a single stream. Older hashes
-  for case-sensitive paths need a submitted, checked or alternate URL match.
+  The resolved address can still link duplicate submissions. On Windows, saved
+  stations retain the Radio Browser UUIDs of verified aliases so another
+  submission can show as saved even after restarting. Playback and the station
+  editor continue to use the saved stream address. The app does not send click
+  reports to Radio Browser.
 - Country, genre, format and bitrate are directly available beside the search.
   Format and bitrate use separate, side-by-side dropdowns. Applied filters can
   be removed one at a time, and Clear all starts over. The results count says how many stations
@@ -305,10 +308,10 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   selected matching genre and its count even when it falls outside that two hundred.
 - MORE keeps the submitted search even if you edit the name field before
   searching again. Failed pages can be retried, and pages containing only
-  duplicates do not hide later results. Entries linked through either their
-  submitted or checked addresses share one row and count once in each matching
-  filter. Paging stops at the directory offset
-  cap instead of repeating the last page.
+  duplicates do not hide later results. Entries linked through a shared submitted
+  or checked address share one row and count once in each matching filter.
+  On Windows, Browse says when the current page has no usable results or has
+  reached the directory limit.
 - **All four filters narrow each other**, and none of them counts under itself —
   counting formats under the chosen format would only ever report the format
   already chosen. Choose a country and the genre list becomes the genres that
@@ -347,22 +350,13 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   old counts. Missing initial country and genre lists are retried on the next
   visit or search. On first load, each list becomes available as soon as it
   arrives.
-- Duplicate submissions are collapsed twice over: within a page as it arrives,
-  and again against everything already on screen, so pressing MORE cannot bring
-  back a stream you are already looking at. Matching is on the stream URL,
-  normalised for host case, a trailing slash and the scheme, since the same stream
-  is often submitted under two names — and more often under one name with
-  `http` and `https`. Of 5000 entries sampled, dropping the scheme merged 61
-  pairs the whole URL kept apart and the trailing slash one more; a default
-  port and a leading `www.` merged nothing, so neither is stripped. The three
-  places that compare streams — the search, the tally, and the webview's own
-  pass over what is already on screen — have to read a URL the same way, or a
-  row one of them collapsed reappears from another. A shared submitted or
-  resolved address links duplicate entries, including submissions whose
-  checked addresses carry different temporary tokens. All three preserve
-  capitalization in stream paths, logins and query selectors. Hex digits in
-  path or login percent escapes are equivalent across case. `/Mount` and
-  `/mount` can serve different channels on the same host.
+- Duplicate submissions collapse within each page and across pages already on
+  screen. The search, filter counts and visible rows use the same identity
+  rules. On Windows a shared exact submitted or resolved address can link
+  duplicate entries. Stream scheme, path case, trailing slashes on stream paths
+  and query values remain significant. `/mount` and `/mount/` can serve
+  different channels on the same host. Outside Windows the existing matching
+  rules can still treat a different scheme or trailing slash as equivalent.
 - **Which duplicate survives is decided by votes**, not by whichever the
   directory sorted first. `radio.plaza.one/ogg` is filed both as "Nightwave
   Plaza" (171 votes) and as "Vaporwave" (379); ordered by name the first won,
@@ -402,6 +396,8 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   A connection failure, server error or malformed response gets one automatic
   retry within the same time limit. The retry prefers another discovered mirror;
   when only one is available, it tries that server again after a short pause.
+  On Windows the first attempt has a shorter deadline so a connected but silent
+  mirror leaves time for that retry.
   Only mirrors under `api.radio-browser.info` are used, and a redirect is
   followed only to another of them over HTTPS. `127.0.0.1` is a valid hostname,
   so a mirror list that named it would otherwise point the client at this
@@ -693,11 +689,13 @@ cd src-tauri && cargo test --workspace
 
 Pure logic tests live in `aerowave-core`. On Windows the app crate links WebView2
 and the Win32 GUI stack, so its test harness is switched off in `Cargo.toml`.
-From the repository root, the standalone example tests the stream and HLS
-adapters without opening the app:
+Run the native fixture checks from the repository root to exercise stream
+selection, HLS, directory requests and station artwork without opening the app.
 
 ```powershell
 cargo test --manifest-path src-tauri/Cargo.toml --locked --example networkcheck
+cargo run --manifest-path src-tauri/Cargo.toml --locked --example networkcheck
+cargo run --manifest-path src-tauri/Cargo.toml --locked --example directorycheck
 ```
 
 Native decoding and audio output require separate playback checks on Windows

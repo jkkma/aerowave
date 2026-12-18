@@ -29,6 +29,7 @@ enum Failure {
     Oversized,
     Status(u16),
     Slow,
+    StalledBody,
     SlowRetry,
     DiscoveryUnavailable,
 }
@@ -142,6 +143,55 @@ async fn check_thumbnail_cancellation() {
     println!("PASS: canceled thumbnail HTTP work releases all four admissions for a replacement");
 }
 
+#[cfg(windows)]
+async fn check_windows_logo_payloads() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let exact = "https://radio.example/mount";
+    for distinct in ["http://radio.example/mount", "https://radio.example/mount/", "https://radio.example/mount?source=other"] {
+        assert!(!browse::artwork_stream_matches(distinct, "", exact, ""));
+    }
+    assert!(browse::artwork_stream_matches("https://radio.example/playlist", exact, exact, ""));
+    assert!(!std::ptr::eq(
+        artwork_requests::for_id("playbackfixture"),
+        artwork_requests::for_id("rowfixture")
+    ));
+
+    // A 32x32 AV1 still image, decoded by ffmpeg before recording the fixture.
+    const AVIF: &str = concat!(
+        "AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAAD5bWV0YQAAAAAAAAAvaGRscgAAAAAAAAAAcGljdAAA",
+        "AAAAAAAAAAAAAFBpY3R1cmVIYW5kbGVyAAAAAA5waXRtAAAAAAABAAAAHmlsb2MAAAAARAAAAQABAAAAAQAAASEA",
+        "AAAiAAAAKGlpbmYAAAAAAAEAAAAaaW5mZQIAAAAAAQAAYXYwMUNvbG9yAAAAAGppcHJwAAAAS2lwY28AAAAUaXNw",
+        "ZQAAAAAAAAAgAAAAIAAAABBwaXhpAAAAAAMICAgAAAAMYXYxQ4EADAAAAAATY29scm5jbHgAAgACAAIAAAAAF2lw",
+        "bWEAAAAAAAAAAQABBAECgwQAAAAqbWRhdAoKAAAAAif+fXzAIDIUEADAAAACgAAAAuXXO98WvcwYXMg="
+    );
+    const SVG: &[u8] = b"\xef\xbb\xbf<!-- logo -->\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"32\"><rect width=\"32\" height=\"32\"/></svg>";
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for (mime, bytes) in [
+            ("text/html", STANDARD.decode(AVIF).unwrap()),
+            ("application/octet-stream", SVG.to_vec()),
+            ("image/png", b"<html>not a logo</html>".to_vec()),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await.unwrap();
+            let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(&bytes).await.unwrap();
+        }
+    });
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
+    let avif = browse::logo_response(client.get(&origin).send().await.unwrap()).await.unwrap();
+    assert_eq!(avif, format!("data:image/avif;base64,{AVIF}"));
+    let svg = browse::logo_response(client.get(&origin).send().await.unwrap()).await.unwrap();
+    assert_eq!(svg, format!("data:image/svg+xml;base64,{}", STANDARD.encode(SVG)));
+    let failure = browse::logo_response(client.get(&origin).send().await.unwrap()).await.unwrap_err();
+    assert!(!failure.retryable);
+    server.await.unwrap();
+    println!("PASS: Windows artwork uses exact stream endpoints, separate playback slots and byte-detected AVIF/SVG");
+}
+
 async fn check_visible_names() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -180,6 +230,19 @@ async fn check_visible_names() {
                     {"name":"Mounted Station Lower","url":"https://lower.example/listen","url_resolved":"https://cdn.example/mount","codec":"MP3","votes":2},
                     {"name":"Mounted Station Alias","url":"https://alias.example/listen","url_resolved":"HTTP://CDN.example/Mount/","codec":"MP3","votes":9}
                 ]"#).await,
+                "Continuation" => match query["offset"].as_str() {
+                    "0" => reply(&mut socket, 200, r#"[
+                        {"name":"Continuation Invalid","url":"file:///not-radio"},
+                        {"name":"","url":"https://unnamed.example/live"}
+                    ]"#).await,
+                    "2" => reply(&mut socket, 200, r#"[{"name":"Continuation Radio","url":"https://valid.example/live"}]"#).await,
+                    _ => reply(&mut socket, 400, "[]").await,
+                },
+                "Directory%UUID" => reply(&mut socket, 200, r#"[
+                    {"name":"Directory UUID First","url":"https://one.example/live","url_resolved":"https://final.example/stream","codec":"MP3","stationuuid":"00000000-0000-4000-8000-000000000001"},
+                    {"name":"Directory UUID Second","url":"https://two.example/live","url_resolved":"https://final.example/stream","codec":"MP3","stationuuid":"00000000-0000-4000-8000-000000000002","votes":2},
+                    {"name":"Directory UUID Retuned","url":"https://new.example/live","codec":"MP3","stationuuid":"00000000-0000-4000-8000-000000000002","votes":3}
+                ]"#).await,
                 r"100\%" => reply(&mut socket, 200, r#"[{"name":"100% Radio","url":"https://real.example/live"}]"#).await,
                 _ => reply(&mut socket, 400, "[]").await,
             }
@@ -193,28 +256,60 @@ async fn check_visible_names() {
     let first = browse::search_with(&client, query(0)).await.unwrap();
     assert_eq!(first.offered, 4);
     assert!(first.has_more);
-    assert_eq!(first.stations.len(), 1);
-    assert_eq!(first.stations[0].name, "Radio Cafe Europe");
-    assert!(first.stations[0].aliases.iter().any(|url| url.ends_with("?t=one")));
+    if cfg!(windows) {
+        assert_eq!(first.stations.len(), 2);
+        assert_eq!(first.stations[0].name, "Radio Café");
+        assert_eq!(first.stations[1].name, "Radio Cafe Europe");
+    } else {
+        assert_eq!(first.stations.len(), 1);
+        assert_eq!(first.stations[0].name, "Radio Cafe Europe");
+        assert!(first.stations[0].aliases.iter().any(|url| url.ends_with("?t=one")));
+    }
     let second = browse::search_with(&client, query(first.offered)).await.unwrap();
     assert_eq!(second.offered, 1);
     assert!(!second.has_more);
     assert_eq!(second.stations[0].name, "Radio Café Extra");
     let facets = browse::facets_with(&client, query(0)).await.unwrap();
-    assert_eq!(facets.codecs.iter().find(|entry| entry.key == "MP3").unwrap().stations, 2);
+    assert_eq!(facets.codecs.iter().find(|entry| entry.key == "MP3").unwrap().stations, if cfg!(windows) { 3 } else { 2 });
     assert_eq!(facets.codecs.iter().find(|entry| entry.key == "FLAC").unwrap().stations, 0);
     let mounted = || browse::Query { name: "Mounted Station".into(), limit: 40, ..Default::default() };
     let page = browse::search_with(&client, mounted()).await.unwrap();
-    assert_eq!(page.stations.len(), 2);
+    let mounts = if cfg!(windows) { 3 } else { 2 };
+    assert_eq!(page.stations.len(), mounts);
     let upper = &page.stations[0];
     let lower = &page.stations[1];
-    assert_eq!(upper.url, "https://alias.example/listen");
-    assert!(upper.aliases.contains(&"https://upper.example/listen".to_string()));
+    assert_eq!(upper.url, if cfg!(windows) { "https://upper.example/listen" } else { "https://alias.example/listen" });
+    if cfg!(windows) {
+        assert!(upper.aliases.is_empty());
+        assert_eq!(page.stations[2].url, "https://alias.example/listen");
+    } else {
+        assert!(upper.aliases.contains(&"https://upper.example/listen".to_string()));
+    }
     assert_eq!(lower.url, "https://lower.example/listen");
     assert_ne!(upper.directory_stream_id, lower.directory_stream_id);
     assert!(upper.legacy_directory_stream_ids.is_empty() && lower.legacy_directory_stream_ids.is_empty());
     let facets = browse::facets_with(&client, mounted()).await.unwrap();
-    assert_eq!(facets.codecs.iter().find(|entry| entry.key == "MP3").unwrap().stations, 2);
+    assert_eq!(facets.codecs.iter().find(|entry| entry.key == "MP3").unwrap().stations, mounts as u32);
+
+    let continuation = |offset| browse::Query { name: "Continuation".into(), limit: 2, offset, ..Default::default() };
+    let empty = browse::search_with(&client, continuation(0)).await.unwrap();
+    assert!(empty.stations.is_empty() && empty.has_more && !empty.limited);
+    assert_eq!(empty.offered, 2);
+    let populated = browse::search_with(&client, continuation(empty.offered)).await.unwrap();
+    assert_eq!(populated.stations[0].name, "Continuation Radio");
+    assert!(!populated.has_more);
+
+    let uuid_query = || browse::Query { name: "Directory UUID".into(), limit: 40, ..Default::default() };
+    let page = browse::search_with(&client, uuid_query()).await.unwrap();
+    let facets = browse::facets_with(&client, uuid_query()).await.unwrap();
+    let count = if cfg!(windows) { 1 } else { 2 };
+    assert_eq!(page.stations.len(), count);
+    assert_eq!(facets.codecs.iter().find(|entry| entry.key == "MP3").unwrap().stations, count as u32);
+    if cfg!(windows) {
+        assert_eq!(page.stations[0].url, "https://new.example/live");
+        assert_eq!(page.stations[0].uuid, "00000000-0000-4000-8000-000000000002");
+        assert_eq!(page.stations[0].alias_uuids, ["00000000-0000-4000-8000-000000000001"]);
+    }
     let percent = browse::search_with(&client, browse::Query {
         name: "100%".into(), limit: 40, ..Default::default()
     }).await.unwrap();
@@ -307,6 +402,12 @@ async fn fixture(
                     Failure::Slow => {
                         tokio::time::sleep(Duration::from_secs(3)).await;
                         reply(&mut socket, 200, "[]").await;
+                    }
+                    Failure::StalledBody => {
+                        let _ = socket.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n["
+                        ).await;
+                        tokio::time::sleep(Duration::from_secs(3)).await;
                     }
                 }
             });
@@ -422,6 +523,8 @@ async fn main() {
     check_artwork_does_not_share_private_dns_names().await;
     check_collapsed_artwork().await;
     check_thumbnail_cancellation().await;
+    #[cfg(windows)]
+    check_windows_logo_payloads().await;
     check_case(
         "closed connection retries the sole mirror",
         Failure::Closed,
@@ -533,14 +636,25 @@ async fn main() {
     )
     .await;
     check_case(
-        "slow response respects total deadline",
+        "stalled headers respect the total deadline and leave time for Windows failover",
         Failure::Slow,
+        true,
         false,
         false,
+        2,
+        if cfg!(windows) { 2 } else { 1 },
+        cfg!(windows),
+    )
+    .await;
+    check_case(
+        "stalled body leaves time for Windows failover",
+        Failure::StalledBody,
+        true,
         false,
-        1,
-        1,
         false,
+        2,
+        if cfg!(windows) { 2 } else { 1 },
+        cfg!(windows),
     )
     .await;
     check_case(
