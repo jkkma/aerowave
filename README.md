@@ -701,9 +701,9 @@ and Linux.
 
 ## How it is put together
 
-For development with Codex, start with [AGENTS.md](AGENTS.md). Project skills
-and reviewer agents are included. Manual repository checks live in
-`tools/checks/`; AGENTS.md lists the commands.
+For development with Codex, start with [AGENTS.md](AGENTS.md). It describes
+the reviewer agents in `.codex/agents/` and lists the commands for running
+the manual checks in `tools/checks/`.
 The [Linux testing guide](docs/linux-testing.md) covers native builds and playback
 checks. The [Windows testing guide](docs/windows-testing.md) preserves native input
 and accessibility lessons, and the [development handoff](docs/development-handoff.md)

@@ -59,11 +59,10 @@ These edits were present before the migration. They have not been ported onto
 
 ## Migration coverage
 
-The published migration converts the current project instruction file to
-`AGENTS.md`, both reviewer agents to `.codex/agents/`, and both workflows to
-`.agents/skills/`. Repository checks run manually from `tools/checks/`, with commands listed in
-[AGENTS.md](../AGENTS.md). There was no project MCP server or model/API
-dependency to translate.
+The published migration moved the project instructions to [AGENTS.md](../AGENTS.md)
+and both reviewer agents to `.codex/agents/`. The instructions list the commands
+for running repository checks manually from `tools/checks/`. There was no project
+MCP server or model/API dependency to translate.
 
 The persistent window-testing note is incorporated into `windows-testing.md`;
 the older session's unfinished-work context is recorded above. Neither document

@@ -1,7 +1,7 @@
 # Aerowave
 
-Codex project instructions. Reviewer agents live in `.codex/agents/`, reusable
-workflows in `.agents/skills/`, and manual checks in `tools/checks/`. Read
+Codex project instructions. Reviewer agents live in `.codex/agents/` and
+manual checks in `tools/checks/`. Read
 `docs/windows-testing.md` before native input tests, and
 `docs/development-handoff.md` when resuming the older local work described there.
 
@@ -28,8 +28,10 @@ cargo run --manifest-path src-tauri/Cargo.toml --example relaycheck
 ```
 
 `python tools/package.py --build` builds the portable zip and prints its SHA-256.
-It permanently removes existing staging/output files: review the release skill's
-artifact-retention steps before running it against existing output.
+The script permanently deletes `dist/Aerowave/` and the current version's
+`dist/Aerowave-<version>-win-x64.zip` if they exist. Before running it, move
+any existing copies to a unique directory under `dist/retained/` and verify
+that both original paths are clear.
 
 Run the repository checks explicitly when relevant:
 
@@ -40,9 +42,8 @@ python -B -m unittest discover -s tools/checks/tests -p test_checks.py
 python tools/checks/guard_vendor.py src/app.js
 ```
 
-Use `$release` for a requested release, including the manifest in the separate
-Scoop bucket repository linked from `README.md`. `$station-triage` works through why a
-station will not play, starting from `relaycheck` rather than from the code.
+For releases, include the manifest in the separate Scoop bucket repository
+linked from `README.md`. When a station will not play, start with `relaycheck`.
 
 ## Layout
 
@@ -58,7 +59,6 @@ station will not play, starting from `relaycheck` rather than from the code.
 | `src-tauri/core/` | Pure logic, no GUI deps — **the only place Rust tests can run** |
 | `tools/checks/` | Version, IPC, core-test and vendor helpers with their Python tests; `npm test` runs the aggregate locally and CI mirrors it. |
 | `.codex/agents/` | Read-only playback and core-testability reviewers; inherit the session model |
-| `.agents/skills/` | Release and station-triage workflows |
 
 ## Gotchas
 
