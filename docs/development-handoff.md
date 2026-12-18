@@ -6,9 +6,8 @@ project agent configuration. The published migration is based on that newer
 code. The original local checkout and its app edits were kept intact in a
 separate worktree; the feature work below is not part of this migration commit.
 
-Reconcile those edits with the latest code before resuming. Durable project
-instructions live in [AGENTS.md](../AGENTS.md), and the native testing notes live
-in [windows-testing.md](windows-testing.md).
+Reconcile those edits with the latest code before resuming. See
+[windows-testing.md](windows-testing.md) for native testing notes.
 
 ## Preserved work from the older checkout
 
@@ -41,9 +40,9 @@ These edits were present before the migration. They have not been ported onto
    session introduced it for an end-to-end test and stopped during that test.
    Restore the normal control when continuing feature work and before release.
 2. Port the intended feature onto the current code, resolving differences in
-   playback, alarm handling and sleep-timer behavior. Then run the checks in
-   `AGENTS.md`. Keep `power.rs` with the feature changes; the older local
-   `lib.rs` already imports it.
+   playback, alarm handling and sleep-timer behavior. Keep `power.rs` with the
+   feature changes because the older local `lib.rs` already imports it.
+   Then run `npm test` from the repository root.
 3. Verify timer expiry, cancellation, page reload recovery and alarm precedence
    in the running app. Check the countdown's keyboard focus and confirm that a
    ringing alarm is not silenced or interrupted by the sleep timer.
@@ -59,10 +58,7 @@ These edits were present before the migration. They have not been ported onto
 
 ## Migration coverage
 
-The published migration moved the project instructions to [AGENTS.md](../AGENTS.md).
-They include the commands for running repository checks manually from
-`tools/checks/`. There was no project MCP server or model/API dependency to
-translate.
+There was no project MCP server or model/API dependency to translate.
 
 The persistent window-testing note is incorporated into `windows-testing.md`;
 the older session's unfinished-work context is recorded above. Neither document

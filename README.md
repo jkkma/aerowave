@@ -680,8 +680,12 @@ Three.js is vendored into `src/vendor/` rather than fetched from a CDN, because 
 app has to work offline and its content security policy only allows scripts from
 its own origin.
 
-Tests (ICY and playlist parsing, weekday matching, catch-up rules, directory
-tidying):
+From the repository root, run `npm test` for the frontend tests, repository
+checks and Rust core tests. Use `npm run check:repository` to run just the
+repository checks in `tools/checks/`.
+
+The Rust workspace tests cover ICY and playlist parsing, weekday matching,
+catch-up rules and directory tidying. Run them from the repository root.
 
 ```
 cd src-tauri && cargo test --workspace
@@ -701,8 +705,6 @@ and Linux.
 
 ## How it is put together
 
-For development with Codex, start with [AGENTS.md](AGENTS.md). It lists
-the commands for running the manual checks in `tools/checks/`.
 The [Linux testing guide](docs/linux-testing.md) covers native builds and playback
 checks. The [Windows testing guide](docs/windows-testing.md) preserves native input
 and accessibility lessons, and the [development handoff](docs/development-handoff.md)

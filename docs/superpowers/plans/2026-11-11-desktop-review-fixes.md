@@ -1,6 +1,6 @@
 # Desktop Review Fixes Implementation Plan
 
-> **Execution:** Follow AGENTS.md and record checks in the local plan ledger.
+> Record checks in the local plan ledger.
 
 **Goal:** Resolve six desktop and shared defects found in the review of Aerowave 0.16.7.
 
