@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -25,25 +25,37 @@ pub fn is_audio(path: &Path) -> bool {
         .is_some()
 }
 
-pub fn scan(dir: &Path) -> Vec<PathBuf> {
+pub fn scan(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    let mut visited = 0usize;
     for entry in WalkDir::new(dir)
         .max_depth(MAX_DEPTH)
         .follow_links(false)
         .into_iter()
-        .filter_map(|e| e.ok())
+        .take(MAX_ENTRIES)
     {
-        visited += 1;
-        if out.len() >= MAX_FILES || visited >= MAX_ENTRIES {
-            break;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.depth() == 0 => return Err(error.into()),
+            Err(_) => continue, // Keep playable tracks from readable subfolders.
+        };
+        if entry.depth() == 0
+            && !entry.file_type().is_dir()
+            && !(entry.file_type().is_symlink() && std::fs::metadata(entry.path())?.is_dir())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("{} is not a directory", entry.path().display()),
+            ));
         }
         if entry.file_type().is_file() && is_audio(entry.path()) {
             out.push(entry.into_path());
+            if out.len() == MAX_FILES {
+                break;
+            }
         }
     }
     out.sort();
-    out
+    Ok(out)
 }
 
 #[derive(Serialize, Clone, Debug)]

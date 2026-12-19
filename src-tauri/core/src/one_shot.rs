@@ -2,8 +2,8 @@
 //! separate receipt. A failed write never makes a consumed arm live again in
 //! this process; only a fresh arm revision can do that.
 
-use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -22,8 +22,12 @@ pub struct Completions {
 }
 
 impl Completions {
+    #[must_use]
     pub fn from_receipts(receipts: Receipts) -> Self {
-        Self { consumed: receipts, ..Self::default() }
+        Self {
+            consumed: receipts,
+            ..Self::default()
+        }
     }
 
     /// Called at the claim boundary, before source lookup or asynchronous I/O.
@@ -42,10 +46,22 @@ impl Completions {
         self.consumed.extend(receipts);
     }
 
-    pub fn contains(&self, arm: &Arm) -> bool { self.consumed.contains(arm) }
-    pub fn has_pending(&self) -> bool { !self.pending.is_empty() }
-    pub fn has_volatile(&self) -> bool { !self.volatile.is_empty() }
-    pub fn receipts(&self) -> Receipts { self.consumed.clone() }
+    #[must_use]
+    pub fn contains(&self, arm: &Arm) -> bool {
+        self.consumed.contains(arm)
+    }
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+    #[must_use]
+    pub fn has_volatile(&self) -> bool {
+        !self.volatile.is_empty()
+    }
+    #[must_use]
+    pub fn receipts(&self) -> Receipts {
+        self.consumed.clone()
+    }
 
     /// A successful settings snapshot contains either the disabled arm or a
     /// newer revision. Both make the old arm safe after restart. A receipt
@@ -62,24 +78,41 @@ impl Completions {
 
 /// Readbacks use a new version when a one-shot is consumed, even before its
 /// disk write finishes. A stale editor must refresh instead of undoing it.
-pub fn consumed_revision(revision: &str) -> String { format!("consumed:{revision}") }
+#[must_use]
+pub fn consumed_revision(revision: &str) -> String {
+    format!("consumed:{revision}")
+}
 
 /// Re-arming a one-shot is a new occurrence even in the same wall-clock
 /// minute. A cosmetic edit to a repeating alarm must not ring it twice.
+#[must_use]
 pub fn same_scheduled_arm(one_shot: bool, revision: &str, fired_revision: Option<&str>) -> bool {
     !one_shot || fired_revision == Some(revision)
 }
 
+/// Checks that an alarm edit targets the current revision.
+///
+/// # Errors
+///
+/// Returns an error when the alarm changed since the caller read it.
 pub fn check_revision(expected: &str, current: &str) -> Result<(), &'static str> {
-    if expected == current { Ok(()) }
-    else { Err("An alarm changed while this list or editor was open. Refresh the alarms and try again.") }
+    if expected == current {
+        Ok(())
+    } else {
+        Err("An alarm changed while this list or editor was open. Refresh the alarms and try again.")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn arm(revision: &str) -> Arm { Arm { alarm_id: "morning".into(), revision: revision.into() } }
+    fn arm(revision: &str) -> Arm {
+        Arm {
+            alarm_id: "morning".into(),
+            revision: revision.into(),
+        }
+    }
 
     #[test]
     fn both_write_failures_keep_session_protection_and_pending_retry() {
@@ -138,12 +171,24 @@ mod tests {
         state.claim(arm("a"));
         assert!(!state.contains(&arm("new-arm")));
         // Snooze eligibility is independent of these scheduled-arm receipts.
-        let mut snoozes = std::collections::HashMap::from([
-            ("morning".to_string(), crate::schedule::Snooze::new(100)),
-        ]);
-        assert_eq!(crate::schedule::next_due_snooze_elapsed(&mut snoozes, 100, 100_000, false).0.as_deref(), Some("morning"));
-        assert!(crate::schedule::alarm_may_fire_elapsed(true, false,
-            snoozes.get("morning").copied(), 100, 100_000, false));
+        let mut snoozes = std::collections::HashMap::from([(
+            "morning".to_string(),
+            crate::schedule::Snooze::new(100),
+        )]);
+        assert_eq!(
+            crate::schedule::next_due_snooze_elapsed(&mut snoozes, 100, 100_000, false)
+                .0
+                .as_deref(),
+            Some("morning")
+        );
+        assert!(crate::schedule::alarm_may_fire_elapsed(
+            true,
+            false,
+            snoozes.get("morning").copied(),
+            100,
+            100_000,
+            false
+        ));
     }
 
     #[test]

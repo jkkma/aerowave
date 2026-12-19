@@ -105,8 +105,8 @@ pub struct Fetched {
 }
 
 fn session_id() -> String {
-    let bytes: [u8; 16] = rand::thread_rng().gen();
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    let id: u128 = rand::thread_rng().gen();
+    format!("{id:032x}")
 }
 
 /// `https://host:443/a/b` -> `https://host:443`. Compared as a whole, so a
@@ -181,7 +181,11 @@ impl Hls {
         self.open_session(parsed, None)
     }
 
-    fn open_session(&self, parsed: reqwest::Url, prepared_manifest: Option<Fetched>) -> Option<String> {
+    fn open_session(
+        &self,
+        parsed: reqwest::Url,
+        prepared_manifest: Option<Fetched>,
+    ) -> Option<String> {
         let origin = origin_of(&parsed)?;
         let mut sessions = self.sessions.lock().unwrap();
         let now = Instant::now();
@@ -236,7 +240,12 @@ impl Hls {
 
     /// Admit an observed origin and use its explicit login or the station's
     /// login when the request stays on the same origin.
-    fn admit_request(&self, session: &str, url: &reqwest::Url, full_response: bool) -> Result<Admitted, String> {
+    fn admit_request(
+        &self,
+        session: &str,
+        url: &reqwest::Url,
+        full_response: bool,
+    ) -> Result<Admitted, String> {
         let origin = origin_of(url).ok_or("that URL has no origin")?;
         let mut sessions = self.sessions.lock().unwrap();
         let Some(s) = sessions.get_mut(session) else {
@@ -282,10 +291,19 @@ impl Hls {
         inherit_userinfo(&s.station, &mut target);
         // Only a full request for the initial manifest's exact URL can claim
         // it. A request with live delivery directives goes to the network.
-        let prepared_manifest = if full_response && s.prepared_manifest.as_ref().is_some_and(|manifest| {
-            resource_identity(&manifest.effective_url) == resource_identity(&target)
-        }) { s.prepared_manifest.take() } else { None };
-        Ok(Admitted { target, asset_list, prepared_manifest })
+        let prepared_manifest = if full_response
+            && s.prepared_manifest.as_ref().is_some_and(|manifest| {
+                resource_identity(&manifest.effective_url) == resource_identity(&target)
+            }) {
+            s.prepared_manifest.take()
+        } else {
+            None
+        };
+        Ok(Admitted {
+            target,
+            asset_list,
+            prepared_manifest,
+        })
     }
 
     #[cfg(test)]
@@ -315,20 +333,7 @@ impl Hls {
         }
         s.learn_origin(base);
         if asset_list {
-            if let Some(assets) = asset_list_urls(body, base) {
-                for mut asset in assets {
-                    let key = interstitial_identity(&asset);
-                    if s.interstitial_assets.len() >= MAX_INTERSTITIAL_ASSETS
-                        && !s.interstitial_assets.contains(&key)
-                    {
-                        continue;
-                    }
-                    s.learn_origin(&asset);
-                    s.interstitial_assets.insert(key.clone());
-                    inherit_userinfo(base, &mut asset);
-                    s.learn_credentials(key, &asset);
-                }
-            }
+            s.learn_asset_list(body, base);
             return;
         }
         if let Some((reload, variants)) = s
@@ -465,7 +470,11 @@ impl Hls {
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err("only http and https can be fetched".into());
         }
-        let Admitted { target, asset_list, prepared_manifest } = self.admit_request(session, &parsed, range.is_none())?;
+        let Admitted {
+            target,
+            asset_list,
+            prepared_manifest,
+        } = self.admit_request(session, &parsed, range.is_none())?;
         let cap = if asset_list {
             MAX_ASSET_LIST_BYTES
         } else {
@@ -492,6 +501,23 @@ impl Hls {
 impl Session {
     fn is_manifest(&self, key: &reqwest::Url) -> bool {
         *key == self.manifest || self.manifest_final.as_ref() == Some(key)
+    }
+
+    fn learn_asset_list(&mut self, body: &[u8], base: &reqwest::Url) {
+        if let Some(assets) = asset_list_urls(body, base) {
+            for mut asset in assets {
+                let key = interstitial_identity(&asset);
+                if self.interstitial_assets.len() >= MAX_INTERSTITIAL_ASSETS
+                    && !self.interstitial_assets.contains(&key)
+                {
+                    continue;
+                }
+                self.learn_origin(&asset);
+                self.interstitial_assets.insert(key.clone());
+                inherit_userinfo(base, &mut asset);
+                self.learn_credentials(key, &asset);
+            }
+        }
     }
 
     fn learn_credentials(&mut self, key: reqwest::Url, url: &reqwest::Url) {
@@ -607,7 +633,8 @@ mod tests {
         let list = serde_json::json!({"ASSETS": [
             {"URI": format!("{cdn}/ad.m3u8"), "DURATION": 4},
             {"URI": format!("http://{addr}/private.m3u8"), "DURATION": 4}
-        ]}).to_string();
+        ]})
+        .to_string();
         let server = tokio::spawn(async move {
             let redirect = format!("Location: {decisions}/v2/ads\r\n");
             for (path, status, headers, body, auth) in [
@@ -617,13 +644,23 @@ mod tests {
                 (request_path, "206 Partial Content", "", &list, true),
                 (request_path, "302 Found", &redirect, "", true),
                 ("/v2/ads", "200 OK", "", &list, false),
-                ("/ad.m3u8?_HLS_primary_id=session", "200 OK", "", "#EXTM3U\n#EXTINF:4,\npiece.aac\n", false),
+                (
+                    "/ad.m3u8?_HLS_primary_id=session",
+                    "200 OK",
+                    "",
+                    "#EXTM3U\n#EXTINF:4,\npiece.aac\n",
+                    false,
+                ),
                 ("/piece.aac", "200 OK", "", "interstitial audio", false),
             ] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let head = request_head(&mut socket).await;
                 assert_eq!(head.split_whitespace().nth(1), Some(path));
-                assert_eq!(head.to_ascii_lowercase().contains("authorization: basic dtpw"), auth);
+                assert_eq!(
+                    head.to_ascii_lowercase()
+                        .contains("authorization: basic dtpw"),
+                    auth
+                );
                 let response = format!(
                     "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -641,7 +678,9 @@ mod tests {
             .resolve("interstitial.test", addr)
             .build()
             .unwrap();
-        hls.fetch_with_client(&client, &session, &manifest, None).await.unwrap();
+        hls.fetch_with_client(&client, &session, &manifest, None)
+            .await
+            .unwrap();
         let cdn_url = reqwest::Url::parse(&asset).unwrap();
         assert!(hls.admit(&session, &cdn_url).is_err());
         let requested_list = format!("{station}{request_path}");
@@ -650,18 +689,30 @@ mod tests {
             (requested_list.clone(), None, 404),
             (requested_list.clone(), Some((0, 1024)), 206),
         ] {
-            let response = hls.fetch_with_client(&client, &session, &url, range).await.unwrap();
+            let response = hls
+                .fetch_with_client(&client, &session, &url, range)
+                .await
+                .unwrap();
             assert_eq!(response.status, expected_status);
             assert!(hls.admit(&session, &cdn_url).is_err());
         }
-        let list = hls.fetch_with_client(&client, &session, &requested_list, None).await.unwrap();
+        let list = hls
+            .fetch_with_client(&client, &session, &requested_list, None)
+            .await
+            .unwrap();
         assert_eq!(list.status, 200);
         let private = reqwest::Url::parse(&format!("http://{addr}/private.m3u8")).unwrap();
         assert!(hls.admit(&session, &private).is_err());
-        let manifest = hls.fetch_with_client(&client, &session, &asset, None).await.unwrap();
+        let manifest = hls
+            .fetch_with_client(&client, &session, &asset, None)
+            .await
+            .unwrap();
         assert!(manifest.body.starts_with(b"#EXTM3U"));
         let segment = format!("{cdn}/piece.aac");
-        let audio = hls.fetch_with_client(&client, &session, &segment, None).await.unwrap();
+        let audio = hls
+            .fetch_with_client(&client, &session, &segment, None)
+            .await
+            .unwrap();
         assert_eq!(audio.body, b"interstitial audio");
         server.await.unwrap();
     }
@@ -701,7 +752,14 @@ mod tests {
         let session = hls.open(manifest.as_str()).unwrap();
         let segment = format!("http://u:child@{host}:{}/redirect", addr.port());
         let playlist = format!("#EXTM3U\n#EXTINF:4,\n{segment}\n");
-        hls.learn(&session, &manifest, &manifest, playlist.as_bytes(), true, false);
+        hls.learn(
+            &session,
+            &manifest,
+            &manifest,
+            playlist.as_bytes(),
+            true,
+            false,
+        );
         let client = client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .resolve("station.test", addr)
@@ -770,13 +828,13 @@ mod tests {
             .unwrap();
         let first = reqwest::Url::parse(&got.final_url).unwrap();
         assert_eq!(first.path(), "/first/live.m3u8");
-        assert!(first.username().is_empty());
+        assert_eq!(first.username(), "");
         let got = hls
             .fetch_with_client(&client, &session, &second, None)
             .await
             .unwrap();
         let second = reqwest::Url::parse(&got.final_url).unwrap();
-        assert!(second.username().is_empty());
+        assert_eq!(second.username(), "");
         for (url, body) in [
             (first.join("piece.aac").unwrap(), b"audio one".as_slice()),
             (first.join("key").unwrap(), b"key".as_slice()),
@@ -811,7 +869,7 @@ mod tests {
         assert!(hls.admit(&session, &clone).is_err());
         hls.learn(&session, &steering, &steering, reply, true, false);
         let target = hls.admit(&session, &clone).unwrap().target;
-        assert!(target.username().is_empty());
+        assert_eq!(target.username(), "");
         assert!(target.password().is_none());
 
         let child = b"#EXTM3U\n#EXT-X-DEFINE:IMPORT=\"cdn\"\n#EXTINF:4,\n{$cdn}/piece.aac\n";

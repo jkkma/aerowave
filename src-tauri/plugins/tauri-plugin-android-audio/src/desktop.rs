@@ -1,6 +1,4 @@
-use std::marker::PhantomData;
-
-use tauri::{plugin::PluginApi, AppHandle, Runtime};
+//! Desktop command responses for Android-only features.
 
 use crate::models::{
     AlarmIdPayload, AlarmLogExport, AlarmSettingsPayload, AlarmState, ArtworkPayload, FolderInfo,
@@ -9,122 +7,132 @@ use crate::models::{
     SleepTimerSnapshot, SyncAlarmsPayload, TestAlarmPayload, TrackPick, VolumePayload,
 };
 
-pub struct AndroidAudio<R: Runtime>(PhantomData<fn() -> R>);
-
-pub fn init<R: Runtime>(
-    _app: &AppHandle<R>,
-    _api: PluginApi<R, ()>,
-) -> Result<AndroidAudio<R>, String> {
-    Ok(AndroidAudio(PhantomData))
+#[tauri::command]
+pub(super) fn play(_payload: PlayPayload) -> Result<PlaybackState, String> {
+    Err("Android background audio is only available on Android".into())
 }
 
-impl<R: Runtime> AndroidAudio<R> {
-    pub fn play(&self, _payload: PlayPayload) -> Result<PlaybackState, String> {
-        Err("Android background audio is only available on Android".into())
-    }
+#[tauri::command]
+pub(super) fn pause() -> PlaybackState {
+    PlaybackState::default()
+}
 
-    pub fn pause(&self) -> Result<PlaybackState, String> {
-        Ok(PlaybackState::default())
-    }
+#[tauri::command]
+pub(super) fn resume() -> Result<PlaybackState, String> {
+    Err("Android background audio is only available on Android".into())
+}
 
-    pub fn resume(&self) -> Result<PlaybackState, String> {
-        Err("Android background audio is only available on Android".into())
-    }
+#[tauri::command]
+pub(super) fn stop() -> PlaybackState {
+    PlaybackState::default()
+}
 
-    pub fn stop(&self) -> Result<PlaybackState, String> {
-        Ok(PlaybackState::default())
-    }
+#[tauri::command]
+pub(super) fn get_state() -> PlaybackState {
+    PlaybackState::default()
+}
 
-    pub fn get_state(&self) -> Result<PlaybackState, String> {
-        Ok(PlaybackState::default())
-    }
+#[tauri::command]
+pub(super) fn set_volume(_payload: VolumePayload) -> PlaybackState {
+    PlaybackState::default()
+}
 
-    pub fn set_volume(&self, _payload: VolumePayload) -> Result<PlaybackState, String> {
-        Ok(PlaybackState::default())
-    }
+#[tauri::command]
+pub(super) fn set_player_fullscreen(_payload: SetPlayerFullscreenPayload) -> Result<(), String> {
+    Err("Android player fullscreen is only available on Android".into())
+}
 
-    pub fn set_player_fullscreen(
-        &self,
-        _payload: SetPlayerFullscreenPayload,
-    ) -> Result<(), String> {
-        Err("Android player fullscreen is only available on Android".into())
-    }
+#[tauri::command]
+pub(super) fn update_artwork(_payload: ArtworkPayload) -> PlaybackState {
+    PlaybackState::default()
+}
 
-    pub fn update_artwork(&self, _payload: ArtworkPayload) -> Result<PlaybackState, String> {
-        Ok(PlaybackState::default())
-    }
+#[tauri::command]
+pub(super) fn set_metadata_enabled(_payload: MetadataEnabledPayload) -> PlaybackState {
+    PlaybackState::default()
+}
 
-    pub fn set_metadata_enabled(
-        &self,
-        _payload: MetadataEnabledPayload,
-    ) -> Result<PlaybackState, String> {
-        Ok(PlaybackState::default())
-    }
+#[tauri::command]
+pub(super) fn set_sleep_timer(_payload: SleepTimerPayload) -> Result<SleepTimerSnapshot, String> {
+    Err("Android background audio is only available on Android".into())
+}
 
-    pub fn set_sleep_timer(
-        &self,
-        _payload: SleepTimerPayload,
-    ) -> Result<SleepTimerSnapshot, String> {
-        Err("Android background audio is only available on Android".into())
-    }
+#[tauri::command]
+pub(super) fn cancel_sleep_timer() -> SleepTimerSnapshot {
+    SleepTimerSnapshot::default()
+}
 
-    pub fn cancel_sleep_timer(&self) -> Result<SleepTimerSnapshot, String> {
-        Ok(SleepTimerSnapshot::default())
-    }
+#[tauri::command]
+pub(super) fn get_sleep_timer() -> SleepTimerSnapshot {
+    SleepTimerSnapshot::default()
+}
 
-    pub fn get_sleep_timer(&self) -> Result<SleepTimerSnapshot, String> {
-        Ok(SleepTimerSnapshot::default())
-    }
+#[tauri::command]
+pub(super) fn sync_alarms(_payload: SyncAlarmsPayload) -> Result<AlarmState, String> {
+    Err("Android alarms are only available on Android".into())
+}
 
-    pub fn sync_alarms(&self, _payload: SyncAlarmsPayload) -> Result<AlarmState, String> {
-        Err("Android alarms are only available on Android".into())
-    }
+#[tauri::command]
+pub(super) fn get_alarm_state() -> AlarmState {
+    AlarmState::default()
+}
 
-    pub fn restore_alarms(&self, _payload: SyncAlarmsPayload) -> Result<AlarmState, String> {
-        Err("Android alarms are only available on Android".into())
-    }
+#[tauri::command]
+pub(super) fn restore_alarms(_payload: SyncAlarmsPayload) -> Result<AlarmState, String> {
+    Err("Android alarms are only available on Android".into())
+}
 
-    pub fn get_alarm_state(&self) -> Result<AlarmState, String> {
-        Ok(AlarmState::default())
-    }
-    pub fn skip_alarm(&self, _payload: SkipAlarmPayload) -> Result<AlarmState, String> {
-        Err("Android alarms are only available on Android".into())
-    }
-    pub fn snooze_alarm(&self, _payload: AlarmIdPayload) -> Result<AlarmState, String> {
-        Err("Android alarms are only available on Android".into())
-    }
-    pub fn dismiss_alarm(&self, _payload: AlarmIdPayload) -> Result<AlarmState, String> {
-        Err("Android alarms are only available on Android".into())
-    }
-    pub fn test_alarm(&self, _payload: TestAlarmPayload) -> Result<AlarmState, String> {
-        Err("Android alarms are only available on Android".into())
-    }
-    pub fn open_alarm_settings(
-        &self,
-        _payload: AlarmSettingsPayload,
-    ) -> Result<AlarmState, String> {
-        Err("Android alarms are only available on Android".into())
-    }
-    pub fn pick_folder(&self) -> Result<Option<FolderInfo>, String> {
-        Err("Android folders are only available on Android".into())
-    }
+#[tauri::command]
+pub(super) fn skip_alarm(_payload: SkipAlarmPayload) -> Result<AlarmState, String> {
+    Err("Android alarms are only available on Android".into())
+}
 
-    pub fn export_alarm_logs(&self) -> Result<Option<AlarmLogExport>, String> {
-        Err("Android alarm logs are only available on Android".into())
-    }
-    pub fn folder_info(&self, _payload: FolderPathPayload) -> Result<FolderInfo, String> {
-        Err("Android folders are only available on Android".into())
-    }
-    pub fn random_track(&self, _payload: RandomTrackPayload) -> Result<TrackPick, String> {
-        Err("Android folders are only available on Android".into())
-    }
-    pub fn read_backup_file(&self) -> Result<Option<String>, String> {
-        Err("Android documents are only available on Android".into())
-    }
-    pub fn save_backup_file(
-        &self,
-        _payload: SaveBackupFilePayload,
-    ) -> Result<Option<String>, String> {
-        Err("Android documents are only available on Android".into())
-    }
+#[tauri::command]
+pub(super) fn snooze_alarm(_payload: AlarmIdPayload) -> Result<AlarmState, String> {
+    Err("Android alarms are only available on Android".into())
+}
+
+#[tauri::command]
+pub(super) fn dismiss_alarm(_payload: AlarmIdPayload) -> Result<AlarmState, String> {
+    Err("Android alarms are only available on Android".into())
+}
+
+#[tauri::command]
+pub(super) fn test_alarm(_payload: TestAlarmPayload) -> Result<AlarmState, String> {
+    Err("Android alarms are only available on Android".into())
+}
+
+#[tauri::command]
+pub(super) fn open_alarm_settings(_payload: AlarmSettingsPayload) -> Result<AlarmState, String> {
+    Err("Android alarms are only available on Android".into())
+}
+
+#[tauri::command]
+pub(super) fn export_alarm_logs() -> Result<Option<AlarmLogExport>, String> {
+    Err("Android alarm logs are only available on Android".into())
+}
+
+#[tauri::command]
+pub(super) fn pick_folder() -> Result<Option<FolderInfo>, String> {
+    Err("Android folders are only available on Android".into())
+}
+
+#[tauri::command]
+pub(super) fn folder_info(_payload: FolderPathPayload) -> Result<FolderInfo, String> {
+    Err("Android folders are only available on Android".into())
+}
+
+#[tauri::command]
+pub(super) fn random_track(_payload: RandomTrackPayload) -> Result<TrackPick, String> {
+    Err("Android folders are only available on Android".into())
+}
+
+#[tauri::command]
+pub(super) fn read_backup_file() -> Result<Option<String>, String> {
+    Err("Android documents are only available on Android".into())
+}
+
+#[tauri::command]
+pub(super) fn save_backup_file(_payload: SaveBackupFilePayload) -> Result<Option<String>, String> {
+    Err("Android documents are only available on Android".into())
 }

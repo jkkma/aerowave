@@ -36,7 +36,12 @@ struct Registration<'a> {
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
-        self.requests.pending.lock().unwrap().active.remove(&self.id);
+        self.requests
+            .pending
+            .lock()
+            .unwrap()
+            .active
+            .remove(&self.id);
     }
 }
 
@@ -96,7 +101,11 @@ impl ThumbnailRequests {
         };
         let _registration = Registration { requests: self, id };
         let bounded = tokio::time::timeout(self.timeout, async {
-            let _slot = self.slots.acquire().await.expect("thumbnail semaphore stays open");
+            let _slot = self
+                .slots
+                .acquire()
+                .await
+                .expect("thumbnail semaphore stays open");
             work.await
         });
         pin_mut!(bounded);
@@ -111,9 +120,9 @@ pub(crate) fn thumbnails() -> &'static ThumbnailRequests {
     REQUESTS.get_or_init(ThumbnailRequests::default)
 }
 
-pub(crate) fn for_id(_id: &str) -> &'static ThumbnailRequests {
-    #[cfg(windows)]
-    if _id.starts_with("playback") {
+#[cfg(windows)]
+pub(crate) fn for_id(id: &str) -> &'static ThumbnailRequests {
+    if id.starts_with("playback") {
         // The active station should be able to load even while the Browse
         // thumbnails fill their slots. Exact-URL recovery can try several hosts.
         return PLAYBACK_REQUESTS.get_or_init(|| ThumbnailRequests {
@@ -122,5 +131,10 @@ pub(crate) fn for_id(_id: &str) -> &'static ThumbnailRequests {
             timeout: Duration::from_secs(60),
         });
     }
+    thumbnails()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn for_id(_: &str) -> &'static ThumbnailRequests {
     thumbnails()
 }

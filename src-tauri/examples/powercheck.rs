@@ -22,6 +22,12 @@ mod modern_standby_probe {
     static PROBES_RECEIVED: AtomicUsize = AtomicUsize::new(0);
     const PROBE_MESSAGE: u32 = WM_APP + 1;
 
+    /// Handle messages for the fixture's own message-only window.
+    ///
+    /// # Safety
+    ///
+    /// Win32 supplies the live window handle and the associated message
+    /// parameters when invoking this callback on the window's owning thread.
     unsafe extern "system" fn fixture_window_proc(
         window: HWND,
         message: u32,
@@ -41,13 +47,17 @@ mod modern_standby_probe {
                 0
             }
             WM_CLOSE => {
+                // SAFETY: The callback runs on the owning window thread.
                 unsafe { DestroyWindow(window) };
                 0
             }
             WM_DESTROY => {
+                // SAFETY: This just signals this callback thread's message loop.
                 unsafe { PostQuitMessage(0) };
                 0
             }
+            // SAFETY: Forward the original window handle and message arguments
+            // to Win32 during the callback that supplied them.
             _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
         }
     }
@@ -71,11 +81,15 @@ mod modern_standby_probe {
                     lpszClassName: class_name.as_ptr(),
                     ..WNDCLASSW::default()
                 };
-                if unsafe { RegisterClassW(&class) } == 0 {
+                // SAFETY: The class is initialized, the UTF-16 class name is
+                // terminated, and the callback uses the Win32 window procedure ABI.
+                if unsafe { RegisterClassW(&raw const class) } == 0 {
                     let error = last_error("Could not register the powercheck window class");
                     let _ = ready_send.send(Err(error.clone()));
                     return Err(error);
                 }
+                // SAFETY: The registered class name is still valid, HWND_MESSAGE
+                // is the message-only parent, and unused pointers are null.
                 let window = unsafe {
                     CreateWindowExW(
                         0,
@@ -94,12 +108,17 @@ mod modern_standby_probe {
                 };
                 if window.is_null() {
                     let error = last_error("Could not create the powercheck message window");
+                    // SAFETY: This is the terminated name of the class just
+                    // registered by this thread. No window was created for it.
                     unsafe { UnregisterClassW(class_name.as_ptr(), null_mut()) };
                     let _ = ready_send.send(Err(error.clone()));
                     return Err(error);
                 }
                 if ready_send.send(Ok(window as isize)).is_err() {
+                    // SAFETY: This thread still owns the newly created window.
                     unsafe { DestroyWindow(window) };
+                    // SAFETY: The class name is still valid and the window has
+                    // been destroyed before unregistering the class.
                     unsafe { UnregisterClassW(class_name.as_ptr(), null_mut()) };
                     return Ok(());
                 }
@@ -108,14 +127,19 @@ mod modern_standby_probe {
                 }
                 let mut message = MSG::default();
                 let result = loop {
-                    match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
+                    // SAFETY: message points to writable storage and the null
+                    // window filter selects this thread's messages.
+                    match unsafe { GetMessageW(&raw mut message, null_mut(), 0, 0) } {
                         -1 => break Err(last_error("The powercheck message loop failed")),
                         0 => break Ok(()),
+                        // SAFETY: GetMessageW just filled this MSG successfully.
                         _ => unsafe {
-                            DispatchMessageW(&message);
+                            DispatchMessageW(&raw const message);
                         },
                     }
                 };
+                // SAFETY: The class name remains valid through teardown.
+                // Windows rejects unregistering if a window still uses it.
                 unsafe { UnregisterClassW(class_name.as_ptr(), null_mut()) };
                 result
             });
@@ -142,6 +166,8 @@ mod modern_standby_probe {
 
         fn finish(mut self) -> Result<(), String> {
             self.start_pumping()?;
+            // SAFETY: self.window is the HWND created by the fixture and
+            // WM_CLOSE has no pointer parameters.
             if unsafe { PostMessageW(self.window as HWND, WM_CLOSE, 0, 0) } == 0 {
                 return Err(last_error("Could not close the powercheck message window"));
             }
@@ -159,6 +185,8 @@ mod modern_standby_probe {
                 if let Some(start) = self.start_pump.take() {
                     let _ = start.send(());
                 }
+                // SAFETY: This is the fixture's HWND and WM_CLOSE carries
+                // no pointer parameters. Windows handles a closed window.
                 let _ = unsafe { PostMessageW(self.window as HWND, WM_CLOSE, 0, 0) };
                 let _ = thread.join();
             }
@@ -166,9 +194,11 @@ mod modern_standby_probe {
     }
 
     fn last_error(operation: &str) -> String {
+        // SAFETY: This call just reads the calling thread's last-error slot.
+        let code = unsafe { GetLastError() };
         format!(
             "{operation}: {}",
-            std::io::Error::from_raw_os_error(unsafe { GetLastError() } as i32)
+            std::io::Error::from_raw_os_error(code.cast_signed())
         )
     }
 
@@ -216,6 +246,8 @@ mod modern_standby_probe {
             ));
         }
         stalled.start_pumping()?;
+        // SAFETY: The fixture still owns this HWND. PROBE_MESSAGE has no
+        // pointer arguments and is handled by fixture_window_proc.
         if unsafe { PostMessageW(stalled.hwnd() as HWND, PROBE_MESSAGE, 0, 0) } == 0 {
             return Err(last_error("Could not probe the resumed message window"));
         }
@@ -238,8 +270,13 @@ fn verify_execution_state(system: bool, display: bool) -> Result<(), String> {
     };
     // The API returns the previous request. Restore it immediately after
     // reading it, keeping the adapter's cached state consistent with Windows.
+    // SAFETY: ES_CONTINUOUS is a valid flag and acts on the calling thread.
     let previous = unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
-    if previous == 0 || unsafe { SetThreadExecutionState(previous | ES_CONTINUOUS) } == 0 {
+    if previous == 0 {
+        return Err("Could not read and restore this thread's execution-state request.".into());
+    }
+    // SAFETY: previous is the flag set Windows just returned for this thread.
+    if unsafe { SetThreadExecutionState(previous | ES_CONTINUOUS) } == 0 {
         return Err("Could not read and restore this thread's execution-state request.".into());
     }
     let expected =
@@ -262,6 +299,7 @@ fn simulate_cleared_execution_state() -> Result<(), String> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS};
+        // SAFETY: ES_CONTINUOUS alone clears the calling thread's request.
         if unsafe { SetThreadExecutionState(ES_CONTINUOUS) } == 0 {
             return Err("Could not clear the execution-state request for the resume check.".into());
         }
@@ -335,9 +373,7 @@ fn verify_pending_power_action(manager: &mut power::PowerManager) -> Result<(), 
             std::thread::park_timeout(Duration::from_millis(10));
         };
         assert_eq!(actual, expected);
-        hold.finish_power_action(
-            saved_hold, SleepAction::Sleep, actual.is_ok(), true, true,
-        );
+        hold.finish_power_action(saved_hold, SleepAction::Sleep, actual.is_ok(), true, true);
         let plan = hold.plan(alarm.timestamp_millis(), None, true, false, true);
         manager.keep_awake(plan.keep_awake, plan.keep_display_awake)?;
         // Completing the old action must leave the new cycle protected,
@@ -346,7 +382,9 @@ fn verify_pending_power_action(manager: &mut power::PowerManager) -> Result<(), 
         let plan = hold.plan(
             alarm.timestamp_millis(),
             Some(alarm.timestamp_millis() + 600_000),
-            false, true, true,
+            false,
+            true,
+            true,
         );
         manager.keep_awake(plan.keep_awake, plan.keep_display_awake)?;
         verify_execution_state(true, false)?;
@@ -358,6 +396,8 @@ fn verify_pending_power_action(manager: &mut power::PowerManager) -> Result<(), 
 }
 
 fn main() -> Result<(), String> {
+    use aerowave_core::sleep::AlarmWakeHold;
+
     #[cfg(windows)]
     modern_standby_probe::verify()?;
     println!(
@@ -385,7 +425,6 @@ fn main() -> Result<(), String> {
     }
     manager.keep_awake(false, false)?;
     verify_execution_state(false, false)?;
-    use aerowave_core::sleep::AlarmWakeHold;
     let mut hold = AlarmWakeHold::default();
     for (now, next, ringing, snoozing, system, display) in [
         (0, Some(600_000), false, false, false, false),

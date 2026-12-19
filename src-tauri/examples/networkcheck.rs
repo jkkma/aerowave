@@ -10,6 +10,7 @@ mod relay;
 #[path = "../src/stream.rs"]
 mod stream;
 
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,7 +46,8 @@ async fn icy_fixture(
                 assert!(head.contains("icy-metadata: 1"));
                 let mut reply = "ICY 200 OK\r\nContent-Type: audio/mpeg\r\n".to_string();
                 if let Some(interval) = interval {
-                    reply.push_str(&format!("icy-metaint: {interval}\r\n"));
+                    write!(reply, "icy-metaint: {interval}\r\n")
+                        .expect("write into relay fixture response");
                 }
                 if !stall_head {
                     reply.push_str("\r\n");
@@ -76,11 +78,23 @@ async fn icy_fixture(
 fn vorbis_comments(fields: &[&str]) -> Vec<u8> {
     let vendor = b"Aerowave network fixture";
     let mut out = Vec::new();
-    out.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    out.extend_from_slice(
+        &u32::try_from(vendor.len())
+            .expect("comment fixture length fits u32")
+            .to_le_bytes(),
+    );
     out.extend_from_slice(vendor);
-    out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+    out.extend_from_slice(
+        &u32::try_from(fields.len())
+            .expect("comment fixture length fits u32")
+            .to_le_bytes(),
+    );
     for field in fields {
-        out.extend_from_slice(&(field.len() as u32).to_le_bytes());
+        out.extend_from_slice(
+            &u32::try_from(field.len())
+                .expect("comment fixture length fits u32")
+                .to_le_bytes(),
+        );
         out.extend_from_slice(field.as_bytes());
     }
     out
@@ -90,12 +104,12 @@ fn opus_tags_page(serial: u32, fields: &[&str]) -> Vec<u8> {
     let mut packet = b"OpusTags".to_vec();
     packet.extend(vorbis_comments(fields));
     let mut laces = vec![255; packet.len() / 255];
-    laces.push((packet.len() % 255) as u8);
+    laces.push(u8::try_from(packet.len() % 255).expect("Ogg lace remainder fits u8"));
     let mut page = vec![0; 27];
     page[..4].copy_from_slice(b"OggS");
     page[5] = 2;
     page[14..18].copy_from_slice(&serial.to_le_bytes());
-    page[26] = laces.len() as u8;
+    page[26] = u8::try_from(laces.len()).expect("fixture has at most 255 laces");
     page.extend(laces);
     page.extend(packet);
     page
@@ -208,10 +222,7 @@ async fn native_container_metadata() {
     let response = reqwest::get(relay.route(&source)).await.unwrap();
     assert!(response.status().is_success());
     assert_eq!(response.bytes().await.unwrap().as_ref(), body);
-    assert_eq!(
-        *heard.lock().unwrap(),
-        ["Fixture Artist — Native One", ""]
-    );
+    assert_eq!(*heard.lock().unwrap(), ["Fixture Artist — Native One", ""]);
     println!("PASS: native Ogg tags reach probes and the relay, chained clears included, without changing container bytes");
 }
 
@@ -228,8 +239,8 @@ async fn xml_icy_titles() {
     for title in [xml, ""] {
         body.extend([b'a'; 16]);
         let mut metadata = format!("StreamTitle='{title}';").into_bytes();
-        metadata.resize((metadata.len() + 15) / 16 * 16, 0);
-        body.push((metadata.len() / 16) as u8);
+        metadata.resize(metadata.len().div_ceil(16) * 16, 0);
+        body.push(u8::try_from(metadata.len() / 16).expect("ICY metadata block length fits u8"));
         body.extend(metadata);
     }
     let source = icy_fixture(body, Some(16), false, false).await;
@@ -367,9 +378,7 @@ async fn authenticated_station() {
                 })
             });
             let path = head.split_whitespace().nth(1).unwrap();
-            let answer = if !authorized {
-                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
-            } else {
+            let answer = if authorized {
                 match path {
                     "/redirect" => format!("HTTP/1.1 302 Found\r\nLocation: http://{addr}/list.m3u\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
                     "/list.m3u" => "HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: 5\r\nConnection: close\r\n\r\n/song".to_string(),
@@ -379,6 +388,9 @@ async fn authenticated_station() {
                     "/error" => "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
                     path => panic!("unexpected path {path}"),
                 }
+            } else {
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
             };
             socket.write_all(answer.as_bytes()).await.unwrap();
         }
@@ -386,17 +398,23 @@ async fn authenticated_station() {
     let base = format!("http://u:p%40ss@{addr}");
     let relay = relay::Relay::start(Arc::new(|_| {})).await.unwrap();
     for path in ["/redirect", "/icy"] {
-        let info = stream::probe(&format!("{base}{path}"), false, false).await.unwrap();
+        let info = stream::probe(&format!("{base}{path}"), false, false)
+            .await
+            .unwrap();
         let final_path = if path == "/redirect" { "/song" } else { path };
         assert_eq!(info.url, format!("{base}{final_path}"));
         let response = reqwest::get(relay.route(&info.url)).await.unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(response.bytes().await.unwrap().as_ref(), b"song");
     }
-    let other = stream::probe(&format!("{base}/other"), false, false).await.unwrap();
+    let other = stream::probe(&format!("{base}/other"), false, false)
+        .await
+        .unwrap();
     assert_eq!(other.url, format!("http://{other_addr}/song"));
     target.await.unwrap();
-    let error = stream::probe(&format!("{base}/error"), false, false).await.unwrap_err();
+    let error = stream::probe(&format!("{base}/error"), false, false)
+        .await
+        .unwrap_err();
     assert!(error.contains("403 Forbidden"));
     assert!(!error.contains("u:p%40ss"));
     println!("PASS: station authorization survives same-origin redirects, playlists and ICY, and stays off cross-origin requests");
@@ -452,9 +470,12 @@ async fn raw_idle_deadline() {
 async fn raw_head_deadline() {
     let source = icy_fixture(Vec::new(), None, true, false).await;
     let started = Instant::now();
-    let result = tokio::time::timeout(Duration::from_secs(11), stream::open_for_relay(&source, &[]))
-        .await
-        .expect("a partial raw ICY head never timed out");
+    let result = tokio::time::timeout(
+        Duration::from_secs(11),
+        stream::open_for_relay(&source, &[]),
+    )
+    .await
+    .expect("a partial raw ICY head never timed out");
     assert!(result.is_err());
     assert!(started.elapsed() >= Duration::from_secs(7));
     println!("PASS: a trickling raw ICY response head expires after 8 seconds");
@@ -546,11 +567,11 @@ async fn guarded_redirects() {
 
 #[cfg(target_os = "linux")]
 async fn local_files() {
-    let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target/network-fixtures");
+    let fixture_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/network-fixtures");
     std::fs::create_dir_all(&fixture_dir).unwrap();
     let path = fixture_dir.join("relay-bytes.wav");
-    let bytes: Vec<u8> = (0..256 * 1024).map(|n| (n % 251) as u8).collect();
+    let bytes: Vec<u8> = (0u8..251).cycle().take(256 * 1024).collect();
     std::fs::write(&path, &bytes).unwrap();
     let relay = relay::Relay::start(Arc::new(|_| {})).await.unwrap();
     let url = relay.route_file(&path).unwrap();
@@ -684,7 +705,14 @@ async fn playlists_reach_a_working_alternate_and_keep_redirected_audio_bytes() {
     let relay = relay::Relay::start(Arc::new(|_| {})).await.unwrap();
     let base = format!("http://{addr}");
     for playlist in [
-        "list.pls", "list.m3u", "list.asx", "m3u", "pls", "asx", "bare-m3u", "redirect.pls",
+        "list.pls",
+        "list.m3u",
+        "list.asx",
+        "m3u",
+        "pls",
+        "asx",
+        "bare-m3u",
+        "redirect.pls",
     ] {
         let url = format!("{base}/{playlist}");
         let info = stream::probe(&url, false, false).await.unwrap();
@@ -706,7 +734,10 @@ async fn playlists_reach_a_working_alternate_and_keep_redirected_audio_bytes() {
         assert!(!stream::probe(&audio, false, false).await.unwrap().hls);
         let response = reqwest::get(relay.route(&audio)).await.unwrap();
         assert!(response.status().is_success());
-        assert_eq!(response.bytes().await.unwrap().as_ref(), b"#EXTbinary payload");
+        assert_eq!(
+            response.bytes().await.unwrap().as_ref(),
+            b"#EXTbinary payload"
+        );
     }
     let audio = format!("{base}/long-prefix");
     let response = reqwest::get(relay.route(&audio)).await.unwrap();
@@ -744,7 +775,9 @@ async fn ordinary_playlists_keep_comments_bases_and_character_encoding() {
                     "text/plain; charset=windows-1252",
                     "#EXTM3U\n/café’s\n".as_bytes().to_vec(),
                 ),
-                "/song" | "/mounts/song" | "/caf%C3%A9%E2%80%99s" => ("audio/mpeg", b"song".to_vec()),
+                "/song" | "/mounts/song" | "/caf%C3%A9%E2%80%99s" => {
+                    ("audio/mpeg", b"song".to_vec())
+                }
                 _ => {
                     socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
                     continue;
@@ -766,10 +799,17 @@ async fn ordinary_playlists_keep_comments_bases_and_character_encoding() {
         ("/station.m3u8", "/caf%C3%A9%E2%80%99s"),
     ] {
         let station = format!("http://{addr}{wrapper}");
-        let stream::PreparedStation { info, relay: source, .. } = stream::prepare(&station, &[]).await.unwrap();
+        let stream::PreparedStation {
+            info,
+            relay: source,
+            ..
+        } = stream::prepare(&station, &[]).await.unwrap();
         assert_eq!(info.url, format!("http://{addr}{mount}"), "{wrapper}");
         let path = relay.route_prepared(&station, false, source.unwrap(), Vec::new());
-        assert_eq!(reqwest::get(path).await.unwrap().bytes().await.unwrap(), "song");
+        assert_eq!(
+            reqwest::get(path).await.unwrap().bytes().await.unwrap(),
+            "song"
+        );
     }
     server.abort();
 }
@@ -819,14 +859,26 @@ async fn a_late_mount_survives_failover_to_a_missing_entry() {
         }
     });
     let station = format!("http://{addr}/list.m3u");
-    let stream::PreparedStation { info, relay: source, .. } = tokio::time::timeout(Duration::from_secs(7), stream::prepare(&station, &[]))
-        .await.unwrap().unwrap();
+    let stream::PreparedStation {
+        info,
+        relay: source,
+        ..
+    } = tokio::time::timeout(Duration::from_secs(7), stream::prepare(&station, &[]))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(info.url, format!("http://{addr}/slow?token=1"));
-    assert_eq!(info.candidate_url.as_deref(), Some(format!("http://{addr}/signed").as_str()));
+    assert_eq!(
+        info.candidate_url.as_deref(),
+        Some(format!("http://{addr}/signed").as_str())
+    );
     assert!(!info.has_alternates);
     let relay = relay::Relay::start(Arc::new(|_| {})).await.unwrap();
     let path = relay.route_prepared(&station, false, source.unwrap(), Vec::new());
-    assert_eq!(reqwest::get(path).await.unwrap().bytes().await.unwrap(), "song");
+    assert_eq!(
+        reqwest::get(path).await.unwrap().bytes().await.unwrap(),
+        "song"
+    );
     assert_eq!(redirect_calls.load(Ordering::SeqCst), 1);
     server.abort();
 }
@@ -891,10 +943,8 @@ async fn playlists_check_for_audio_before_skipping_the_remaining_entries() {
         async move {
             let url = format!("{base}/list.m3u?first={first}");
             let route = relay.route(&url);
-            let (info, response) = tokio::join!(
-                stream::probe(&url, false, false),
-                reqwest::get(route),
-            );
+            let (info, response) =
+                tokio::join!(stream::probe(&url, false, false), reqwest::get(route),);
             let (chosen, expected): (_, &[u8]) = match first {
                 "raw-song" => ("raw-song", b"rawaudio"),
                 "http-song" => ("http-song", b"http"),
@@ -903,7 +953,11 @@ async fn playlists_check_for_audio_before_skipping_the_remaining_entries() {
             assert_eq!(info.unwrap().url, format!("{base}/{chosen}"), "{first}");
             let response = response.unwrap();
             assert!(response.status().is_success(), "{first}");
-            assert_eq!(response.bytes().await.unwrap().as_ref(), expected, "{first}");
+            assert_eq!(
+                response.bytes().await.unwrap().as_ref(),
+                expected,
+                "{first}"
+            );
         }
     }))
     .await;
@@ -973,21 +1027,42 @@ async fn prepared_relay_uses_the_selected_connection_and_reopens_from_the_wrappe
     let sink = heard.clone();
     let relay = relay::Relay::start(Arc::new(move |event| {
         let event = match event {
-            relay::RelayEvent::Source { relay_url, station_url, connection_id, info } => {
-                (relay_url, station_url, connection_id, "source", info.url.as_str())
-            }
-            relay::RelayEvent::Title { relay_url, station_url, connection_id, title, .. } => {
-                (relay_url, station_url, connection_id, "title", title)
-            }
+            relay::RelayEvent::Source {
+                relay_url,
+                station_url,
+                connection_id,
+                info,
+            } => (
+                relay_url,
+                station_url,
+                connection_id,
+                "source",
+                info.url.as_str(),
+            ),
+            relay::RelayEvent::Title {
+                relay_url,
+                station_url,
+                connection_id,
+                title,
+                ..
+            } => (relay_url, station_url, connection_id, "title", title),
         };
         sink.lock().unwrap().push((
-            event.0.to_string(), event.1.to_string(), event.2, event.3, event.4.to_string(),
+            event.0.to_string(),
+            event.1.to_string(),
+            event.2,
+            event.3,
+            event.4.to_string(),
         ));
     }))
     .await
     .unwrap();
     let station = format!("http://{addr}/list.m3u");
-    let stream::PreparedStation { info, relay: source, .. } = stream::prepare(&station, &[]).await.unwrap();
+    let stream::PreparedStation {
+        info,
+        relay: source,
+        ..
+    } = stream::prepare(&station, &[]).await.unwrap();
     assert_eq!(info.name.as_deref(), Some("/mount-1"));
     assert_eq!(info.url, format!("http://{addr}/mount-1"));
     let route = relay.route_prepared(&station, false, source.unwrap(), Vec::new());
@@ -1001,12 +1076,26 @@ async fn prepared_relay_uses_the_selected_connection_and_reopens_from_the_wrappe
         assert_eq!(heard.len(), 4);
         for (idx, pair) in heard.chunks_exact(2).enumerate() {
             let id = (idx + 1) as u64;
-            assert_eq!(pair[0], (
-                route.clone(), station.clone(), id, "source", format!("http://{addr}/mount-{id}"),
-            ));
-            assert_eq!(pair[1], (
-                route.clone(), station.clone(), id, "title", format!("/mount-{id}"),
-            ));
+            assert_eq!(
+                pair[0],
+                (
+                    route.clone(),
+                    station.clone(),
+                    id,
+                    "source",
+                    format!("http://{addr}/mount-{id}"),
+                )
+            );
+            assert_eq!(
+                pair[1],
+                (
+                    route.clone(),
+                    station.clone(),
+                    id,
+                    "title",
+                    format!("/mount-{id}"),
+                )
+            );
         }
     }
     let source = stream::prepare(&station, &[]).await.unwrap().relay;
@@ -1017,7 +1106,16 @@ async fn prepared_relay_uses_the_selected_connection_and_reopens_from_the_wrappe
     assert_eq!(reqwest::get(&cancelled).await.unwrap().status(), 404);
     let source = stream::prepare(&station, &[]).await.unwrap().relay;
     let quiet = relay.route_prepared(&station, true, source.unwrap(), Vec::new());
-    assert_eq!(reqwest::get(&quiet).await.unwrap().bytes().await.unwrap().as_ref(), b"song");
+    assert_eq!(
+        reqwest::get(&quiet)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        b"song"
+    );
     assert_eq!(heard.lock().unwrap().len(), 4);
     server.abort();
 }
@@ -1069,27 +1167,54 @@ async fn preparation_keeps_working_alternates_across_formats_and_slow_mounts() {
     let prepared = async {
         for name in ["stalls.m3u", "bad-body.m3u", "eight.m3u", "wrapper"] {
             let station = format!("{base}/{name}");
-            let stream::PreparedStation { info, relay: source, .. } = stream::prepare(&station, &[]).await.unwrap();
+            let stream::PreparedStation {
+                info,
+                relay: source,
+                ..
+            } = stream::prepare(&station, &[]).await.unwrap();
             assert_eq!(info.url, format!("{base}/song"), "{name}");
             let route = relay.route_prepared(&station, true, source.unwrap(), Vec::new());
             let response = reqwest::get(route).await.unwrap();
             assert_eq!(response.bytes().await.unwrap().as_ref(), b"song");
         }
     };
-    tokio::time::timeout(Duration::from_secs(9), prepared).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(9), prepared)
+        .await
+        .unwrap();
 
     let station = format!("{base}/mixed.m3u");
-    let stream::PreparedStation { info: manifest, relay: source, .. } = stream::prepare(&station, &[]).await.unwrap();
+    let stream::PreparedStation {
+        info: manifest,
+        relay: source,
+        ..
+    } = stream::prepare(&station, &[]).await.unwrap();
     assert!(manifest.hls && manifest.has_alternates);
     assert!(source.is_none());
     assert_eq!(manifest.url, format!("{base}/manifest"));
     let skipped = vec![manifest.url];
-    let stream::PreparedStation { info: ordinary, relay: source, .. } = stream::prepare(&station, &skipped).await.unwrap();
+    let stream::PreparedStation {
+        info: ordinary,
+        relay: source,
+        ..
+    } = stream::prepare(&station, &skipped).await.unwrap();
     assert!(!ordinary.hls && !ordinary.has_alternates);
     assert_eq!(ordinary.url, format!("{base}/song"));
     let route = relay.route_prepared(&station, false, source.unwrap(), skipped);
-    assert_eq!(reqwest::get(route).await.unwrap().bytes().await.unwrap().as_ref(), b"song");
-    assert!(stream::prepare(&station, &[format!("{base}/manifest"), ordinary.url]).await.is_err());
+    assert_eq!(
+        reqwest::get(route)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        b"song"
+    );
+    assert!(
+        stream::prepare(&station, &[format!("{base}/manifest"), ordinary.url])
+            .await
+            .is_err()
+    );
     server.abort();
 }
 
@@ -1132,7 +1257,11 @@ async fn a_failed_entry_is_skipped_before_issuing_another_signed_redirect() {
         }
     });
     let station = format!("http://{addr}/outer.m3u");
-    let stream::PreparedStation { info: hls, relay: source, .. } = stream::prepare(&station, &[]).await.unwrap();
+    let stream::PreparedStation {
+        info: hls,
+        relay: source,
+        ..
+    } = stream::prepare(&station, &[]).await.unwrap();
     assert!(hls.hls && hls.has_alternates);
     assert!(source.is_none());
     assert_eq!(hls.url, format!("http://{addr}/live.m3u8?token=1"));
@@ -1141,14 +1270,24 @@ async fn a_failed_entry_is_skipped_before_issuing_another_signed_redirect() {
     // A stale exclusion of the submitted address must not bypass discovery
     // when that address serves a wrapper.
     let skipped = vec![candidate, station.clone()];
-    let stream::PreparedStation { info: ordinary, relay: source, .. } = stream::prepare(&station, &skipped).await.unwrap();
+    let stream::PreparedStation {
+        info: ordinary,
+        relay: source,
+        ..
+    } = stream::prepare(&station, &skipped).await.unwrap();
     assert!(!ordinary.hls && !ordinary.has_alternates);
     assert_eq!(ordinary.url, format!("http://{addr}/song"));
     let relay = relay::Relay::start(Arc::new(|_| {})).await.unwrap();
     let route = relay.route_prepared(&station, true, source.unwrap(), skipped);
     for _ in 0..2 {
         assert_eq!(
-            reqwest::get(&route).await.unwrap().bytes().await.unwrap().as_ref(),
+            reqwest::get(&route)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
             b"song"
         );
     }
@@ -1170,7 +1309,11 @@ async fn http_errors_go_to_the_alternate_and_a_429_stays_in_cooldown() {
             heard.lock().unwrap().push(line.clone());
             let path = line.split_ascii_whitespace().nth(1).unwrap();
             let (status, headers, body) = match path {
-                "/list.m3u" => ("200 OK", "Content-Type: audio/x-mpegurl\r\n", "#EXTM3U\nlimited.mp3\nmissing.mp3\nlive.mp3\n"),
+                "/list.m3u" => (
+                    "200 OK",
+                    "Content-Type: audio/x-mpegurl\r\n",
+                    "#EXTM3U\nlimited.mp3\nmissing.mp3\nlive.mp3\n",
+                ),
                 "/limited.mp3" => ("429 Too Many Requests", "Retry-After: 120\r\n", ""),
                 "/missing.mp3" => ("404 Not Found", "", ""),
                 "/live.mp3" => ("200 OK", "Content-Type: audio/mpeg\r\n", "song"),
@@ -1187,13 +1330,28 @@ async fn http_errors_go_to_the_alternate_and_a_429_stays_in_cooldown() {
         let prepared = stream::prepare(&input, &[]).await.unwrap();
         assert!(prepared.info.url.ends_with("/live.mp3"));
         let route = relay.route_prepared(&input, false, prepared.relay.unwrap(), vec![]);
-        let body = client.get(route).send().await.unwrap().bytes().await.unwrap();
+        let body = client
+            .get(route)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
         assert_eq!(body.as_ref(), b"song");
     }
-    assert_eq!(*requests.lock().unwrap(), [
-        "GET /list.m3u HTTP/1.1", "GET /limited.mp3 HTTP/1.1", "GET /missing.mp3 HTTP/1.1", "GET /live.mp3 HTTP/1.1",
-        "GET /list.m3u HTTP/1.1", "GET /missing.mp3 HTTP/1.1", "GET /live.mp3 HTTP/1.1",
-    ]);
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [
+            "GET /list.m3u HTTP/1.1",
+            "GET /limited.mp3 HTTP/1.1",
+            "GET /missing.mp3 HTTP/1.1",
+            "GET /live.mp3 HTTP/1.1",
+            "GET /list.m3u HTTP/1.1",
+            "GET /missing.mp3 HTTP/1.1",
+            "GET /live.mp3 HTTP/1.1",
+        ]
+    );
     server.abort();
 }
 
@@ -1206,9 +1364,17 @@ async fn downstream_disconnect_closes_a_silent_upstream() {
         let route = relay.route(&format!("http://{addr}/stream"));
         let url = reqwest::Url::parse(&route).unwrap();
         let mut downstream = TcpStream::connect(("127.0.0.1", relay.port)).await.unwrap();
-        downstream.write_all(format!(
-            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", url.path(), relay.port
-        ).as_bytes()).await.unwrap();
+        downstream
+            .write_all(
+                format!(
+                    "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                    url.path(),
+                    relay.port
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
         let (mut upstream, _) = listener.accept().await.unwrap();
         let _ = request(&mut upstream).await;
         if sends_audio {
@@ -1245,9 +1411,18 @@ async fn linux_artwork_fixture() -> String {
     let response = client.get(&url).send().await.unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["Content-Type"], "image/png");
-    assert_eq!(response.bytes().await.unwrap().as_ref(), STANDARD.decode(PNG).unwrap());
     assert_eq!(
-        client.get(&url).header("Host", "external.test").send().await.unwrap().status(),
+        response.bytes().await.unwrap().as_ref(),
+        STANDARD.decode(PNG).unwrap()
+    );
+    assert_eq!(
+        client
+            .get(&url)
+            .header("Host", "external.test")
+            .send()
+            .await
+            .unwrap()
+            .status(),
         400
     );
     assert_eq!(client.post(&url).send().await.unwrap().status(), 400);
@@ -1262,7 +1437,9 @@ async fn main() {
     if std::env::args().nth(1).as_deref() == Some("--serve-media-artwork") {
         println!("{}", linux_artwork_fixture().await);
         tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()))
-            .await.unwrap().unwrap();
+            .await
+            .unwrap()
+            .unwrap();
         return;
     }
     authenticated_station().await;

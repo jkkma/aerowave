@@ -16,22 +16,28 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-#[cfg(windows)]
-use aerowave_core::directory::{directory_endpoint_key, windows_station_image_kind as station_image_kind};
-#[cfg(not(windows))]
-use aerowave_core::directory::{image_kind as station_image_kind, stream_matches as artwork_stream_matches};
 use aerowave_core::directory::{
     art_query_urls, bitrate_band_by_key, clean_name, directory_failure_forgets_mirror,
-    directory_host_candidates, directory_page_window, directory_station_uuid, directory_station_uuids, directory_stream_identity,
-    directory_stream_keys, directory_tag_buckets, exact_tag_filter, first_tag,
-    is_country_code, is_directory_host, listen_url, playable_url, resolved_directory_url,
-    select_directory_host, sort_key, station_artwork_urls, tally_directory_facets_with_uuids, DirectoryFacetEntry,
-    DirectoryFailure, DirectoryNameSearch, DirectoryStreamGroups, BITRATE_BANDS, DIRECTORY_CODECS,
+    directory_host_candidates, directory_page_window, directory_station_uuid,
+    directory_station_uuids, directory_stream_identity, directory_stream_keys,
+    directory_tag_buckets, exact_tag_filter, first_tag, is_country_code, is_directory_host,
+    listen_url, playable_url, resolved_directory_url, select_directory_host, sort_key,
+    station_artwork_urls, tally_directory_facets_with_uuids, DirectoryFacetEntry, DirectoryFailure,
+    DirectoryNameSearch, DirectoryStreamGroups, BITRATE_BANDS, DIRECTORY_CODECS,
+};
+#[cfg(windows)]
+use aerowave_core::directory::{
+    directory_endpoint_key, windows_station_image_kind as station_image_kind,
+};
+#[cfg(not(windows))]
+use aerowave_core::directory::{
+    image_kind as station_image_kind, stream_matches as artwork_stream_matches,
 };
 use aerowave_core::network::{public_addresses, public_http_destination_allowed};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use futures_util::StreamExt;
+use num_traits::ToPrimitive;
 use rand::seq::SliceRandom;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -138,7 +144,7 @@ impl DirectoryClient {
                 && attempt
                     .url()
                     .host_str()
-                    .map_or(false, |host| is_directory_host(host, &redirect_domain));
+                    .is_some_and(|host| is_directory_host(host, &redirect_domain));
             if attempt.previous().len() > MAX_REDIRECTS {
                 attempt.error("radio-browser redirected too many times")
             } else if allowed {
@@ -172,8 +178,7 @@ impl DirectoryClient {
         let mut slot = self.host.lock().unwrap();
         if slot
             .as_deref()
-            .map(|current| current.eq_ignore_ascii_case(host))
-            .unwrap_or(false)
+            .is_some_and(|current| current.eq_ignore_ascii_case(host))
         {
             *slot = None;
         }
@@ -195,14 +200,11 @@ impl DirectoryClient {
             Ok(Ok(response)) if response.status().is_success() => response,
             _ => return Vec::new(),
         };
-        let body = match tokio::time::timeout_at(
-            discovery_deadline,
-            read_capped(response, MAX_BODY_BYTES),
-        )
-        .await
-        {
-            Ok(Ok(body)) => body,
-            _ => return Vec::new(),
+        let Ok(Ok(body)) =
+            tokio::time::timeout_at(discovery_deadline, read_capped(response, MAX_BODY_BYTES))
+                .await
+        else {
+            return Vec::new();
         };
         let mirrors: Vec<Mirror> = match serde_json::from_str(&body) {
             Ok(mirrors) => mirrors,
@@ -221,10 +223,7 @@ impl DirectoryClient {
         // would make the future unsendable, and Tauri requires Send futures.
         let known = self.host.lock().unwrap().clone();
         if let Some(known) = known {
-            if failed_host
-                .map(|failed| !known.eq_ignore_ascii_case(failed))
-                .unwrap_or(true)
-            {
+            if failed_host.is_none_or(|failed| !known.eq_ignore_ascii_case(failed)) {
                 return known;
             }
         }
@@ -232,7 +231,10 @@ impl DirectoryClient {
         #[cfg(windows)]
         let discovered = {
             let cached_alternate = failed_host.and_then(|failed| {
-                self.mirrors.lock().unwrap().iter()
+                self.mirrors
+                    .lock()
+                    .unwrap()
+                    .iter()
                     .find(|mirror| !mirror.eq_ignore_ascii_case(failed))
                     .cloned()
             });
@@ -262,9 +264,7 @@ impl DirectoryClient {
         let mut slot = self.host.lock().unwrap();
         match slot.as_ref() {
             Some(current)
-                if failed_host
-                    .map(|failed| current.eq_ignore_ascii_case(failed))
-                    .unwrap_or(false)
+                if failed_host.is_some_and(|failed| current.eq_ignore_ascii_case(failed))
                     && !current.eq_ignore_ascii_case(&picked) =>
             {
                 *slot = Some(picked.clone());
@@ -433,8 +433,12 @@ fn logo_client() -> Result<reqwest::Client, String> {
 async fn artwork_dns(host: String) -> std::io::Result<Vec<SocketAddr>> {
     // The OS resolver can remain blocked after a thumbnail is canceled.
     // Keep its slot until that blocking call returns to cap real DNS work.
-    let slot = ARTWORK_DNS_SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(8)))
-        .clone().acquire_owned().await.map_err(std::io::Error::other)?;
+    let slot = ARTWORK_DNS_SLOTS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(8)))
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(std::io::Error::other)?;
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
         Ok((host.as_str(), 0).to_socket_addrs()?.collect())
@@ -651,17 +655,29 @@ struct Mirror {
     name: Option<String>,
 }
 
-fn number(value: &Option<Value>) -> i64 {
+fn number(value: Option<&Value>) -> i64 {
     match value {
-        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Some(Value::Number(n)) => n.as_i64().or_else(|| {
+            n.as_f64().map(|f| {
+                f.to_i64().unwrap_or_else(|| {
+                    if f.is_sign_negative() {
+                        i64::MIN
+                    } else {
+                        i64::MAX
+                    }
+                })
+            })
+        }),
         Some(Value::String(s)) => s.trim().parse().ok(),
         _ => None,
     }
     .unwrap_or(0)
 }
 
-fn text(value: &Option<String>) -> &str {
-    value.as_deref().unwrap_or("")
+fn capped_u32(value: Option<&Value>, cap: u32) -> u32 {
+    u32::try_from(number(value).max(0))
+        .unwrap_or(u32::MAX)
+        .min(cap)
 }
 
 /// Read a response body, refusing to buffer more than the cap.
@@ -693,9 +709,10 @@ pub async fn countries() -> Result<Vec<Country>, String> {
     let mut out: Vec<Country> = raw
         .into_iter()
         .filter_map(|entry| {
-            let code = clean_name(text(&entry.iso_3166_1), 2).to_ascii_uppercase();
-            let name = clean_name(text(&entry.name), 60);
-            let stations = number(&entry.stationcount).clamp(0, 10_000_000) as u32;
+            let code =
+                clean_name(entry.iso_3166_1.as_deref().unwrap_or_default(), 2).to_ascii_uppercase();
+            let name = clean_name(entry.name.as_deref().unwrap_or_default(), 60);
+            let stations = capped_u32(entry.stationcount.as_ref(), 10_000_000);
             // A country with nothing in it is a line to scroll past, not a
             // filter anybody wants.
             if !is_country_code(&code) || name.is_empty() || stations == 0 {
@@ -732,9 +749,9 @@ pub async fn tags() -> Result<Vec<Tag>, String> {
     let mut out: Vec<Tag> = raw
         .into_iter()
         .filter_map(|entry| {
-            let value = text(&entry.name).trim().to_string();
+            let value = entry.name.as_deref().unwrap_or_default().trim().to_string();
             let name = clean_name(&value, 40);
-            let stations = number(&entry.stationcount).clamp(0, 10_000_000) as u32;
+            let stations = capped_u32(entry.stationcount.as_ref(), 10_000_000);
             if value.is_empty() || name.is_empty() || stations == 0 {
                 return None;
             }
@@ -778,7 +795,10 @@ pub async fn facets(query: Query) -> Result<Facets, String> {
     facets_with(directory_client()?, query).await
 }
 
-pub(crate) async fn facets_with(directory: &DirectoryClient, query: Query) -> Result<Facets, String> {
+pub(crate) async fn facets_with(
+    directory: &DirectoryClient,
+    query: Query,
+) -> Result<Facets, String> {
     let name = DirectoryNameSearch::new(&query.name);
     let mut params = station_params(&query, &name);
     params.push(("limit", FACET_LIMIT.to_string()));
@@ -792,19 +812,29 @@ pub(crate) async fn facets_with(directory: &DirectoryClient, query: Query) -> Re
             "radio-browser sent something unreadable",
         )
         .await?;
-    let sampled = raw.len() as u32 >= FACET_LIMIT;
+    let sampled = u32::try_from(raw.len()).unwrap_or(u32::MAX) >= FACET_LIMIT;
 
-    let matching = raw.iter().filter(|entry| name.matches(text(&entry.name)));
-    let counted = tally_directory_facets_with_uuids(matching.map(|entry| (DirectoryFacetEntry {
-        url: text(&entry.url),
-        resolved_url: text(&entry.url_resolved),
-        name: text(&entry.name),
-        tags: text(&entry.tags),
-        country_code: text(&entry.countrycode),
-        country_name: text(&entry.country),
-        codec: text(&entry.codec),
-        bitrate: number(&entry.bitrate).clamp(0, u32::MAX as i64) as u32,
-    }, entry.stationuuid.as_deref())), cfg!(windows));
+    let matching = raw
+        .iter()
+        .filter(|entry| name.matches(entry.name.as_deref().unwrap_or_default()));
+    let counted = tally_directory_facets_with_uuids(
+        matching.map(|entry| {
+            (
+                DirectoryFacetEntry {
+                    url: entry.url.as_deref().unwrap_or_default(),
+                    resolved_url: entry.url_resolved.as_deref().unwrap_or_default(),
+                    name: entry.name.as_deref().unwrap_or_default(),
+                    tags: entry.tags.as_deref().unwrap_or_default(),
+                    country_code: entry.countrycode.as_deref().unwrap_or_default(),
+                    country_name: entry.country.as_deref().unwrap_or_default(),
+                    codec: entry.codec.as_deref().unwrap_or_default(),
+                    bitrate: capped_u32(entry.bitrate.as_ref(), u32::MAX),
+                },
+                entry.stationuuid.as_deref(),
+            )
+        }),
+        cfg!(windows),
+    );
 
     let tags = directory_tag_buckets(counted.tags, FACET_TAGS, &query.retain_tag)
         .into_iter()
@@ -965,19 +995,19 @@ where
     let host = url.host_str().unwrap_or("").trim_matches(['[', ']']);
     if host.parse::<IpAddr>().is_err() {
         let host = host.to_owned();
-        let public = match public_hosts.get(&host) {
-            Some(&public) => public,
-            None => {
-                // DNS can make a public-looking name private. Inspect all its
-                // answers before sharing the URL, within the lookup budget.
-                let public = match tokio::time::timeout(Duration::from_secs(8), resolve(host.clone())).await {
+        let public = if let Some(&public) = public_hosts.get(&host) {
+            public
+        } else {
+            // DNS can make a public-looking name private. Inspect all its
+            // answers before sharing the URL, within the lookup budget.
+            let public =
+                match tokio::time::timeout(Duration::from_secs(8), resolve(host.clone())).await {
                     Ok(Ok(addrs)) => Ok(public_addresses(&addrs)),
                     Ok(Err(_)) => Err("Could not resolve the station host for artwork lookup"),
                     Err(_) => Err("Station host resolution timed out during artwork lookup"),
                 };
-                public_hosts.insert(host, public);
-                public
-            }
+            public_hosts.insert(host, public);
+            public
         };
         if !public? {
             return Ok(Vec::new());
@@ -997,13 +1027,13 @@ where
         .iter()
         .filter(|entry| {
             artwork_stream_matches(
-                text(&entry.url),
-                text(&entry.url_resolved),
+                entry.url.as_deref().unwrap_or_default(),
+                entry.url_resolved.as_deref().unwrap_or_default(),
                 requested_url,
                 requested_resolved,
             )
         })
-        .filter_map(|entry| playable_url(text(&entry.favicon), ""))
+        .filter_map(|entry| playable_url(entry.favicon.as_deref().unwrap_or_default(), ""))
         .collect())
 }
 
@@ -1057,15 +1087,26 @@ pub async fn art(
     let mut tried: HashSet<String> = HashSet::new();
     let mut fetch_failure: Option<String> = None;
     let mut public_hosts = HashMap::new();
-    let fallback = if cfg!(windows) { &[][..] } else { &queries.fallback };
+    let fallback = if cfg!(windows) {
+        &[][..]
+    } else {
+        &queries.fallback
+    };
     for phase in [&queries.exact[..], fallback] {
         if tried.len() >= MAX_ART_TRIES {
             break;
         }
         let mut candidates = Vec::new();
         for query in phase {
-            let found = art_candidates(directory, query, requested_url, requested_resolved,
-                &mut public_hosts, artwork_dns).await;
+            let found = art_candidates(
+                directory,
+                query,
+                requested_url,
+                requested_resolved,
+                &mut public_hosts,
+                artwork_dns,
+            )
+            .await;
             match found {
                 Ok(found) => candidates.extend(found),
                 Err(error) => {
@@ -1132,22 +1173,36 @@ fn station_params(query: &Query, name: &DirectoryNameSearch) -> Vec<(&'static st
 }
 
 fn browse_station(entry: Raw) -> Option<BrowseStation> {
-    let url = listen_url(text(&entry.url), text(&entry.url_resolved))?;
-    let name = clean_name(text(&entry.name), 60);
+    let url = listen_url(
+        entry.url.as_deref().unwrap_or_default(),
+        entry.url_resolved.as_deref().unwrap_or_default(),
+    )?;
+    let name = clean_name(entry.name.as_deref().unwrap_or_default(), 60);
     if name.is_empty() {
         return None;
     }
-    let resolved_url = resolved_directory_url(text(&entry.url_resolved)).unwrap_or_default();
+    let resolved_url = resolved_directory_url(entry.url_resolved.as_deref().unwrap_or_default())
+        .unwrap_or_default();
     let (directory_stream_id, legacy_directory_stream_ids) =
         directory_stream_identity(&url, &resolved_url)
             .map(|identity| (Some(identity.id), identity.legacy_ids))
             .unwrap_or_default();
 
-    let tags = clean_name(text(&entry.tags), 120);
-    let hls = number(&entry.hls) != 0
-        && (!resolved_url.is_empty() || text(&entry.url_resolved).trim().is_empty());
+    let tags = clean_name(entry.tags.as_deref().unwrap_or_default(), 120);
+    let hls = number(entry.hls.as_ref()) != 0
+        && (!resolved_url.is_empty()
+            || entry
+                .url_resolved
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .is_empty());
     let uuid = if cfg!(windows) {
-        entry.stationuuid.as_deref().and_then(directory_station_uuid).unwrap_or_default()
+        entry
+            .stationuuid
+            .as_deref()
+            .and_then(directory_station_uuid)
+            .unwrap_or_default()
     } else {
         entry.stationuuid.unwrap_or_default()
     };
@@ -1160,17 +1215,17 @@ fn browse_station(entry: Raw) -> Option<BrowseStation> {
         url,
         resolved_url,
         aliases: Vec::new(),
-        homepage: clean_name(text(&entry.homepage), 200),
+        homepage: clean_name(entry.homepage.as_deref().unwrap_or_default(), 200),
         tag: first_tag(&tags, 24),
         tags,
-        country: clean_name(text(&entry.country), 40),
+        country: clean_name(entry.country.as_deref().unwrap_or_default(), 40),
         // http(s) only, and by the same rule a stream URL is held to: the
         // directory carries `file:` and worse in this field.
-        favicon: playable_url(text(&entry.favicon), "").unwrap_or_default(),
+        favicon: playable_url(entry.favicon.as_deref().unwrap_or_default(), "").unwrap_or_default(),
         artwork_urls: Vec::new(),
-        codec: clean_name(text(&entry.codec), 12),
-        bitrate: number(&entry.bitrate).clamp(0, 100_000) as u32,
-        votes: number(&entry.votes),
+        codec: clean_name(entry.codec.as_deref().unwrap_or_default(), 12),
+        bitrate: capped_u32(entry.bitrate.as_ref(), 100_000),
+        votes: number(entry.votes.as_ref()),
         hls,
     })
 }
@@ -1179,7 +1234,8 @@ fn collapse_stations(stations: Vec<BrowseStation>) -> Vec<BrowseStation> {
     let keys: Vec<_> = stations
         .iter()
         .map(|station| {
-            let (url, resolved) = directory_stream_keys(&station.url, &station.resolved_url, cfg!(windows));
+            let (url, resolved) =
+                directory_stream_keys(&station.url, &station.resolved_url, cfg!(windows));
             (url, resolved, station.uuid.clone())
         })
         .collect();
@@ -1207,7 +1263,9 @@ fn collapse_stations(stations: Vec<BrowseStation>) -> Vec<BrowseStation> {
         if replacing {
             std::mem::swap(winner, &mut station);
             std::mem::swap(&mut winner.aliases, &mut station.aliases);
-            winner.aliases.retain(|url| url != &winner.url && url != &winner.resolved_url);
+            winner
+                .aliases
+                .retain(|url| url != &winner.url && url != &winner.resolved_url);
         }
         if cfg!(windows) {
             winner.alias_uuids = directory_station_uuids(
@@ -1215,7 +1273,10 @@ fn collapse_stations(stations: Vec<BrowseStation>) -> Vec<BrowseStation> {
                     .chain(winner.alias_uuids.iter().map(String::as_str))
                     .chain(std::iter::once(station.uuid.as_str()))
                     .chain(station.alias_uuids.iter().map(String::as_str)),
-            ).into_iter().filter(|uuid| uuid != &winner.uuid).collect();
+            )
+            .into_iter()
+            .filter(|uuid| uuid != &winner.uuid)
+            .collect();
         }
         let favicon = winner.favicon.as_str();
         let alternate = station.favicon.as_str();
@@ -1248,6 +1309,7 @@ pub async fn search(query: Query) -> Result<Page, String> {
 
 pub(crate) async fn search_with(directory: &DirectoryClient, query: Query) -> Result<Page, String> {
     let page = directory_page_window(query.limit, query.offset);
+    let page_limit = usize::try_from(page.limit).expect("directory page size fits in usize");
     let name = DirectoryNameSearch::new(&query.name);
     let scans_phrase = name.checks_phrase();
     let mut params = station_params(&query, &name);
@@ -1289,16 +1351,17 @@ pub(crate) async fn search_with(directory: &DirectoryClient, query: Query) -> Re
             )
             .await?;
         params.truncate(params.len() - 2);
-        let offered = raw.len() as u32;
+        let offered =
+            u32::try_from(raw.len()).map_err(|_| "Too many stations in one directory response")?;
         let end = offset + offered;
         for entry in raw {
             offset += 1;
-            if name.matches(text(&entry.name)) {
+            if name.matches(entry.name.as_deref().unwrap_or_default()) {
                 if let Some(station) = browse_station(entry) {
                     stations.push(station);
                 }
             }
-            if scans_phrase && stations.len() as u32 >= page.limit {
+            if scans_phrase && stations.len() >= page_limit {
                 break;
             }
         }
@@ -1310,7 +1373,7 @@ pub(crate) async fn search_with(directory: &DirectoryClient, query: Query) -> Re
         if !more_candidates || offset >= FACET_LIMIT {
             break (false, more_candidates);
         }
-        if stations.len() as u32 >= page.limit {
+        if stations.len() >= page_limit {
             break (true, false);
         }
     };

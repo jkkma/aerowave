@@ -12,17 +12,23 @@ use url::Url;
 const MAX_STRUCTURED_TITLE_BYTES: usize = 255 * 16;
 
 /// Is this URL (or content type) a playlist file rather than a stream?
+#[must_use]
 pub fn looks_like_playlist(url: &str, content_type: &str) -> bool {
-    let lower = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
-    lower.ends_with(".pls")
-        || lower.ends_with(".m3u")
-        || lower.ends_with(".m3u8")
-        || lower.ends_with(".asx")
+    let lower = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    matches!(path_extension(&lower), Some("pls" | "m3u" | "m3u8" | "asx"))
         || content_type.contains("scpls")
         || content_type.contains("pls+xml")
         || content_type.contains("mpegurl")
         || content_type.contains("ms-asf")
         || content_type.contains("x-ms-asx")
+}
+
+fn path_extension(path: &str) -> Option<&str> {
+    path.rsplit_once('.').map(|(_, extension)| extension)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,7 +86,9 @@ pub fn playlist_prefix(bytes: &[u8], eof: bool, content_type: &str) -> PlaylistP
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
         });
         let comment = line.starts_with(b"#")
-            && line.iter().all(|byte| !byte.is_ascii_control() || *byte == b'\t');
+            && line
+                .iter()
+                .all(|byte| !byte.is_ascii_control() || *byte == b'\t');
         if line_end.is_none() && !eof {
             let partial_marker = markers.iter().chain(schemes).any(|marker| {
                 marker
@@ -93,7 +101,9 @@ pub fn playlist_prefix(bytes: &[u8], eof: bool, content_type: &str) -> PlaylistP
                 Other
             };
         }
-        if markers.iter().any(|marker| line.eq_ignore_ascii_case(marker))
+        if markers
+            .iter()
+            .any(|marker| line.eq_ignore_ascii_case(marker))
             || (comment && line.starts_with(b"#EXTINF:"))
             || (url_line
                 && !line
@@ -200,8 +210,9 @@ pub fn playlist_urls(body: &str, base_url: &str, content_type: &str, limit: usiz
         .clone()
         .take_while(|line| line.is_empty() || line.starts_with('#'))
         .any(|line| line.eq_ignore_ascii_case("#EXTM3U") || line.starts_with("#EXTINF:"));
-    let asx_hint = lower.ends_with(".asx") || mime.contains("ms-asf") || mime.contains("x-ms-asx");
-    let pls_hint = lower.ends_with(".pls") || mime.contains("scpls") || mime.contains("pls+xml");
+    let extension = path_extension(&lower);
+    let asx_hint = extension == Some("asx") || mime.contains("ms-asf") || mime.contains("x-ms-asx");
+    let pls_hint = extension == Some("pls") || mime.contains("scpls") || mime.contains("pls+xml");
     let asx = !m3u_body && (asx_body || (!pls_body && asx_hint));
     let pls = !m3u_body && !asx && (pls_body || pls_hint);
 
@@ -240,10 +251,7 @@ fn read_asx(body: &str, document: &Url, add_candidate: &mut impl FnMut(&str, &Ur
     let mut scopes = vec![(1, 0)];
     let mut bases = vec![None];
     let mut references = Vec::new();
-    loop {
-        let Ok(event) = reader.read_event() else {
-            break;
-        };
+    while let Ok(event) = reader.read_event() {
         let opens = matches!(event, Event::Start(_));
         match event {
             Event::Start(element) | Event::Empty(element) => {
@@ -258,7 +266,8 @@ fn read_asx(body: &str, document: &Url, add_candidate: &mut impl FnMut(&str, &Ur
                     bases.push(None);
                 } else if name.eq_ignore_ascii_case(b"base") && depth == scope_depth {
                     bases[scope] = asx_href(&element, reader.decoder());
-                } else if name.eq_ignore_ascii_case(b"ref") || name.eq_ignore_ascii_case(b"entryref")
+                } else if name.eq_ignore_ascii_case(b"ref")
+                    || name.eq_ignore_ascii_case(b"entryref")
                 {
                     if let Some(href) = asx_href(&element, reader.decoder()) {
                         references.push((scope, href));
@@ -280,8 +289,8 @@ fn read_asx(body: &str, document: &Url, add_candidate: &mut impl FnMut(&str, &Ur
             _ => {}
         }
     }
-    let document_base = asx_base(document, bases[0].take().as_deref())
-        .unwrap_or_else(|| document.clone());
+    let document_base =
+        asx_base(document, bases[0].take().as_deref()).unwrap_or_else(|| document.clone());
     let entry_bases = bases
         .into_iter()
         .map(|href| asx_base(&document_base, href.as_deref()))
@@ -320,16 +329,19 @@ fn asx_base(document: &Url, href: Option<&str>) -> Option<Url> {
     Some(base)
 }
 
-/// Is this an HLS playlist? WebView2 will not play one by itself, so these
+/// Is this an HLS playlist? `WebView2` will not play one by itself, so these
 /// take the other path - hls.js, fed through `hls.rs` - rather than being
 /// handed to the media element as if they were a stream.
+#[must_use]
 pub fn is_hls(body: &str) -> bool {
-    body.lines().any(|line| line.trim_start().starts_with("#EXT-X-"))
+    body.lines()
+        .any(|line| line.trim_start().starts_with("#EXT-X-"))
 }
 
 /// Error pages must not reach the audio decoder, whether the server answers
 /// with an HTTP status line or the older ICY dialect. A missing content type
 /// remains acceptable because many Shoutcast streams provide none.
+#[must_use]
 pub fn is_playable_type(content_type: &str) -> bool {
     let t = content_type.trim().to_ascii_lowercase();
     !(t.starts_with("text/")
@@ -340,6 +352,7 @@ pub fn is_playable_type(content_type: &str) -> bool {
 
 /// Recognize an error document at the start of a body labeled as audio.
 /// Unrecognized binary formats still belong to the media decoder.
+#[must_use]
 pub fn error_document_prefix(bytes: &[u8], eof: bool) -> PlaylistPrefix {
     use PlaylistPrefix::{Incomplete, Other, Recognized};
 
@@ -378,11 +391,15 @@ pub fn error_document_prefix(bytes: &[u8], eof: bool) -> PlaylistPrefix {
 }
 
 fn skip_ascii_space(bytes: &[u8]) -> &[u8] {
-    &bytes[bytes.iter().take_while(|byte| byte.is_ascii_whitespace()).count()..]
+    &bytes[bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_whitespace())
+        .count()..]
 }
 
 /// IPv6 brackets belong in the HTTP Host header, but socket resolution needs
 /// the address itself. Keep those two representations separate.
+#[must_use]
 pub fn socket_host(url: &url::Url) -> Option<String> {
     Some(match url.host()? {
         url::Host::Domain(host) => host.to_string(),
@@ -394,10 +411,18 @@ pub fn socket_host(url: &url::Url) -> Option<String> {
 /// The relay must honor every valid interval after asking for metadata. Its
 /// streaming stripper keeps only the metadata block, so the probe's buffer
 /// budget is not a limit on the distance between blocks.
+///
+/// # Errors
+///
+/// Returns an error when a supplied metadata interval is empty, invalid, or
+/// too large to represent as a `usize`.
 pub fn metadata_interval(raw: Option<&str>) -> Result<usize, &'static str> {
     match raw {
         None => Ok(0),
-        Some(value) => value.trim().parse().map_err(|_| "invalid icy-metaint header"),
+        Some(value) => value
+            .trim()
+            .parse()
+            .map_err(|_| "invalid icy-metaint header"),
     }
 }
 
@@ -417,6 +442,7 @@ pub struct Head {
 
 impl Head {
     /// A header by name, case-insensitively, empty values treated as absent.
+    #[must_use]
     pub fn get(&self, name: &str) -> Option<&str> {
         self.value(name).filter(|value| !value.is_empty())
     }
@@ -428,12 +454,18 @@ impl Head {
             .map(|(_, value)| value.as_str())
     }
 
+    /// Read the number of audio bytes between metadata blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same error as [`metadata_interval`] for an invalid header.
     pub fn metadata_interval(&self) -> Result<usize, &'static str> {
         metadata_interval(self.value("icy-metaint"))
     }
 }
 
 /// Parse a response head - everything before the blank line.
+#[must_use]
 pub fn parse_head(head: &str) -> Option<Head> {
     let mut lines = head.lines();
     let status = lines.next()?;
@@ -456,13 +488,16 @@ pub fn parse_head(head: &str) -> Option<Head> {
 
 /// Where the response head ends and the audio begins: the offsets of the
 /// blank line that separates them, as (head length, body start).
+#[must_use]
 pub fn head_end(buf: &[u8]) -> Option<(usize, usize)> {
-    let crlf = buf.windows(4)
+    let crlf = buf
+        .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|at| (at, at + 4));
     // Not every server that speaks this dialect bothers with the \r. The
     // first delimiter wins even if the same read already contains audio.
-    let lf = buf.windows(2)
+    let lf = buf
+        .windows(2)
         .position(|w| w == b"\n\n")
         .map(|at| (at, at + 2));
     crlf.into_iter().chain(lf).min()
@@ -486,6 +521,7 @@ pub struct MetaScan {
 /// sixteen-byte units, then that many bytes of metadata, over and over. A
 /// block that has not fully arrived is left alone: the cursor does not move
 /// past it, so the next pass picks it up whole.
+#[must_use]
 pub fn scan_metadata(buf: &[u8], metaint: usize, from: usize) -> MetaScan {
     let mut scan = MetaScan {
         cursor: from,
@@ -548,6 +584,7 @@ pub struct MetaStrip {
 impl MetaStrip {
     /// `metaint` is what the server's `icy-metaint` header said. Zero means it
     /// is interleaving nothing, and no stripper should be built at all.
+    #[must_use]
     pub fn new(metaint: usize) -> Self {
         Self {
             metaint,
@@ -559,6 +596,7 @@ impl MetaStrip {
 
     /// Number of complete metadata boundaries seen, including zero-length
     /// blocks. Probes use this to keep their short informational read bounded.
+    #[must_use]
     pub fn blocks(&self) -> usize {
         self.blocks
     }
@@ -647,6 +685,7 @@ impl MetaStrip {
 /// Cyrillic comes out as the wrong letters rather than as no letters. That is
 /// what other players show for it too, and wrong letters can at least be
 /// recognised - a run of U+FFFD cannot.
+#[must_use]
 pub fn decode_text(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_string(),
@@ -676,6 +715,7 @@ fn windows_1252(byte: u8) -> char {
 /// title is `Some("")`, so a broadcaster can clear the preceding track; an
 /// absent field is `None`. Servers also send zero-length metadata blocks as a
 /// heartbeat, which never reach this parser and therefore announce no change.
+#[must_use]
 pub fn stream_title(block: &str) -> Option<String> {
     let start = block.find("StreamTitle=")? + "StreamTitle=".len();
     let rest = &block[start..];
@@ -684,13 +724,17 @@ pub fn stream_title(block: &str) -> Option<String> {
     // and swallows StreamUrl with it.
     let quoted = rest.starts_with('\'');
     let rest = rest.strip_prefix('\'').unwrap_or(rest);
-    let terminator = if quoted { rest.find("';") } else { rest.find(';') };
+    let terminator = if quoted {
+        rest.find("';")
+    } else {
+        rest.find(';')
+    };
     let end = terminator.unwrap_or_else(|| rest.trim_end_matches('\0').trim_end().len());
     let title = rest.get(..end)?.trim();
     Some(normalize_stream_title(title))
 }
 
-/// Some Bauer stations put an XML `RadioInfo` document inside StreamTitle.
+/// Some Bauer stations put an XML `RadioInfo` document inside `StreamTitle`.
 /// Treat an XML declaration or a `RadioInfo` root as structured: an invalid or
 /// unfamiliar document is an explicit clear, never markup or a stale song.
 fn normalize_stream_title(title: &str) -> String {
@@ -698,7 +742,7 @@ fn normalize_stream_title(title: &str) -> String {
     let radio_info_root = title.strip_prefix("<RadioInfo").is_some_and(|rest| {
         matches!(
             rest.as_bytes().first(),
-            Some(b'>') | Some(b'/') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')
+            Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
         )
     });
     if !declared_xml && !radio_info_root {
@@ -872,13 +916,18 @@ mod tests {
     use super::*;
 
     fn first_url_in_playlist(body: &str, base_url: &str, content_type: &str) -> Option<String> {
-        playlist_urls(body, base_url, content_type, 1).into_iter().next()
+        playlist_urls(body, base_url, content_type, 1)
+            .into_iter()
+            .next()
     }
 
     #[test]
     fn playlist_candidates_keep_order_deduplicate_and_respect_the_limit() {
         let base = "https://radio.example/final/list";
-        let expected = ["https://radio.example/final/first", "https://radio.example/next"];
+        let expected = [
+            "https://radio.example/final/first",
+            "https://radio.example/next",
+        ];
         for playlist in [
             "[playlist]\nFile1=first\nFile2=first\nFile3=ftp://invalid.example\nFile4=/next\nFile5=/extra",
             "#EXTM3U\nfirst\nfirst\nftp://invalid.example\n/next\n/extra",
@@ -1001,7 +1050,7 @@ mod tests {
 
     #[test]
     fn radio_info_decodes_numeric_entities_and_cdata_and_uses_fallbacks() {
-        let xml = r#"<RadioInfo><Table><DB_LEAD_ARTIST_NAME><![CDATA[Earth & Fire]]></DB_LEAD_ARTIST_NAME><DB_DALET_TITLE_NAME>One &#38; Two</DB_DALET_TITLE_NAME></Table></RadioInfo>"#;
+        let xml = r"<RadioInfo><Table><DB_LEAD_ARTIST_NAME><![CDATA[Earth & Fire]]></DB_LEAD_ARTIST_NAME><DB_DALET_TITLE_NAME>One &#38; Two</DB_DALET_TITLE_NAME></Table></RadioInfo>";
         let block = format!("StreamTitle='{xml}';");
         assert_eq!(
             stream_title(&block).as_deref(),
@@ -1040,7 +1089,7 @@ mod tests {
 
     #[test]
     fn radio_info_survives_every_relay_chunk_boundary() {
-        let xml = r#"<RadioInfo><Table><DB_DALET_ARTIST_NAME>Artist &amp; Guest</DB_DALET_ARTIST_NAME><DB_SONG_NAME><![CDATA[Song <Live>]]></DB_SONG_NAME></Table></RadioInfo>"#;
+        let xml = r"<RadioInfo><Table><DB_DALET_ARTIST_NAME>Artist &amp; Guest</DB_DALET_ARTIST_NAME><DB_SONG_NAME><![CDATA[Song <Live>]]></DB_SONG_NAME></Table></RadioInfo>";
         let block = format!("StreamTitle='{xml}';");
         let (wire, want) = interleaved(64, &[&block]);
         for size in 1..=wire.len() {
@@ -1062,14 +1111,14 @@ mod tests {
         let mut wire = Vec::new();
         let mut audio = Vec::new();
         for (n, block) in blocks.iter().enumerate() {
-            let run: Vec<u8> = (0..metaint).map(|i| (i + n) as u8).collect();
+            let run: Vec<u8> = (0..=u8::MAX).cycle().skip(n).take(metaint).collect();
             wire.extend_from_slice(&run);
             audio.extend_from_slice(&run);
             let mut padded = block.as_bytes().to_vec();
             while padded.len() % 16 != 0 {
                 padded.push(0);
             }
-            wire.push((padded.len() / 16) as u8);
+            wire.push(u8::try_from(padded.len() / 16).expect("metadata fits its length byte"));
             wire.extend_from_slice(&padded);
         }
         (wire, audio)
@@ -1080,7 +1129,11 @@ mod tests {
         // The third block is the empty one servers send between tracks.
         let (wire, want) = interleaved(
             64,
-            &["StreamTitle='One - First';", "StreamTitle='Two - Second';", ""],
+            &[
+                "StreamTitle='One - First';",
+                "StreamTitle='Two - Second';",
+                "",
+            ],
         );
         // A read can stop anywhere: mid-audio, on the length byte, inside a
         // block. Every split has to leave the audio identical.
@@ -1094,8 +1147,11 @@ mod tests {
                 });
             }
             assert_eq!(audio, want, "audio, chunked by {size}");
-            assert_eq!(titles, [(64, "One - First".into()), (128, "Two - Second".into())],
-                       "title positions by {size}");
+            assert_eq!(
+                titles,
+                [(64, "One - First".into()), (128, "Two - Second".into())],
+                "title positions by {size}"
+            );
         }
     }
 
@@ -1103,7 +1159,7 @@ mod tests {
     fn a_stream_with_no_metadata_is_copied_untouched() {
         let mut strip = MetaStrip::new(0);
         let mut audio = Vec::new();
-        assert!(strip.push(b"just audio", &mut audio).is_empty());
+        assert_eq!(strip.push(b"just audio", &mut audio), Vec::<String>::new());
         assert_eq!(audio, b"just audio".to_vec());
     }
 
@@ -1124,9 +1180,10 @@ mod tests {
         let inside_second_block = 16 + 1 + 16 + 1 + 5;
         let mut strip = MetaStrip::new(16);
         let mut audio = Vec::new();
-        assert!(strip
-            .push(&wire[..inside_second_block], &mut audio)
-            .is_empty());
+        assert_eq!(
+            strip.push(&wire[..inside_second_block], &mut audio),
+            Vec::<String>::new()
+        );
         assert_eq!(strip.blocks(), 1);
         assert_eq!(
             strip.push(&wire[inside_second_block..], &mut audio),
@@ -1160,11 +1217,11 @@ mod tests {
     #[test]
     fn a_title_in_windows_1252_survives_the_scan() {
         let mut block = b"StreamTitle='Bj\xf6rk - It\x92s in our hands';".to_vec();
-        while block.len() % 16 != 0 {
+        while !block.len().is_multiple_of(16) {
             block.push(0);
         }
         let mut buf = vec![b'a'; 16];
-        buf.push((block.len() / 16) as u8);
+        buf.push(u8::try_from(block.len() / 16).expect("metadata fits its length byte"));
         buf.extend_from_slice(&block);
         let scan = scan_metadata(&buf, 16, 0);
         assert_eq!(
@@ -1263,7 +1320,10 @@ mod tests {
     #[test]
     fn extensionless_asx_mime_and_mislabeled_pls_keep_their_body_format() {
         let asx = "<?xml version=\"1.0\"?><ASX><ENTRY><REF HREF=\"/live.mp3\" /></ENTRY></ASX>";
-        assert!(looks_like_playlist("https://radio.example/listen", "video/x-ms-asx"));
+        assert!(looks_like_playlist(
+            "https://radio.example/listen",
+            "video/x-ms-asx"
+        ));
         assert_eq!(
             first_url_in_playlist(asx, "https://radio.example/listen", "video/x-ms-asx"),
             Some("https://radio.example/live.mp3".to_string())
@@ -1284,15 +1344,27 @@ mod tests {
             Some("https://ice.example/live.mp3".to_string())
         );
         assert_eq!(
-            first_url_in_playlist("<other>https://ice.example/live.mp3</other>", "https://radio.example/list.m3u", "audio/x-mpegurl"),
+            first_url_in_playlist(
+                "<other>https://ice.example/live.mp3</other>",
+                "https://radio.example/list.m3u",
+                "audio/x-mpegurl"
+            ),
             None
         );
         assert_eq!(
-            first_url_in_playlist("[unrelated]\nfoo=bar\n", "https://radio.example/list.m3u", "audio/x-mpegurl"),
+            first_url_in_playlist(
+                "[unrelated]\nfoo=bar\n",
+                "https://radio.example/list.m3u",
+                "audio/x-mpegurl"
+            ),
             None
         );
         assert_eq!(
-            first_url_in_playlist("#EXTM3U\n<other>https://ice.example/live.mp3</other>\n[not a stream]\n", "https://radio.example/list.m3u", "audio/x-mpegurl"),
+            first_url_in_playlist(
+                "#EXTM3U\n<other>https://ice.example/live.mp3</other>\n[not a stream]\n",
+                "https://radio.example/list.m3u",
+                "audio/x-mpegurl"
+            ),
             None
         );
     }
@@ -1300,7 +1372,11 @@ mod tests {
     #[test]
     fn a_playlist_with_no_urls_yields_nothing() {
         assert_eq!(
-            first_url_in_playlist("[playlist]\nnumberofentries=0\n", "https://radio.example/empty.pls", "audio/x-scpls"),
+            first_url_in_playlist(
+                "[playlist]\nnumberofentries=0\n",
+                "https://radio.example/empty.pls",
+                "audio/x-scpls"
+            ),
             None
         );
     }
@@ -1310,7 +1386,10 @@ mod tests {
         assert!(looks_like_playlist("http://x/y.pls", ""));
         assert!(looks_like_playlist("http://x/y.M3U?token=1", ""));
         assert!(looks_like_playlist("http://x/y", "audio/x-scpls"));
-        assert!(!looks_like_playlist("http://x/stream-128-mp3", "audio/mpeg"));
+        assert!(!looks_like_playlist(
+            "http://x/stream-128-mp3",
+            "audio/mpeg"
+        ));
     }
 
     #[test]
@@ -1354,7 +1433,7 @@ mod tests {
             while padded.len() % 16 != 0 {
                 padded.push(0);
             }
-            out.push((padded.len() / 16) as u8);
+            out.push(u8::try_from(padded.len() / 16).expect("metadata fits its length byte"));
             out.extend_from_slice(&padded);
         }
         out
@@ -1455,9 +1534,18 @@ mod tests {
             }
             assert_eq!(playlist_prefix(signature, false, ""), Recognized);
         }
-        assert_eq!(playlist_prefix(b"http://example.com/song", true, ""), Recognized);
-        assert_eq!(playlist_prefix(b"http://example.com/ is down\n", true, ""), Other);
-        assert_eq!(playlist_prefix(b"# station info\nservice offline", true, ""), Other);
+        assert_eq!(
+            playlist_prefix(b"http://example.com/song", true, ""),
+            Recognized
+        );
+        assert_eq!(
+            playlist_prefix(b"http://example.com/ is down\n", true, ""),
+            Other
+        );
+        assert_eq!(
+            playlist_prefix(b"# station info\nservice offline", true, ""),
+            Other
+        );
         assert_eq!(playlist_prefix(b"#EXT binary\0", false, ""), Other);
         assert_eq!(playlist_prefix(b"<!-- offline --><html>", false, ""), Other);
         assert_eq!(playlist_prefix(b"<ASX-wrapper>", false, ""), Other);
@@ -1484,7 +1572,10 @@ mod tests {
     fn invalid_intervals_cannot_silently_turn_stripping_off() {
         assert_eq!(metadata_interval(None), Ok(0));
         assert_eq!(metadata_interval(Some("0")), Ok(0));
-        assert_eq!(metadata_interval(Some(&usize::MAX.to_string())), Ok(usize::MAX));
+        assert_eq!(
+            metadata_interval(Some(&usize::MAX.to_string())),
+            Ok(usize::MAX)
+        );
         for raw in ["", "abc", "-1", "184467440737095516160"] {
             assert!(metadata_interval(Some(raw)).is_err());
         }

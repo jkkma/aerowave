@@ -2,7 +2,7 @@
 //!
 //! Why this exists: a media element cannot choose its own request headers, and
 //! a number of broadcasters decide whether to answer on the strength of them.
-//! SomaFM returns `403 text/html` to the webview's User-Agent and
+//! `SomaFM` returns `403 text/html` to the webview's User-Agent and
 //! `200 audio/mpeg` to an ordinary browser's - measured by sending both down
 //! the same proxy and changing nothing else, which is also how the guess that
 //! this was a codec problem was ruled out. `MEDIA_ERR_SRC_NOT_SUPPORTED` is
@@ -17,6 +17,8 @@
 //! system media controls can read their respective media from this listener.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -40,6 +42,8 @@ const MAX_HEAD_BYTES: usize = 8 * 1024;
 /// session, and the table must not grow for as long as the app is open.
 const MAX_ROUTES: usize = 128;
 const PREPARED_LEASE: Duration = Duration::from_secs(10);
+const ACCEPT_RETRY_MIN: Duration = Duration::from_millis(25);
+const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(1);
 
 pub struct Relay {
     pub port: u16,
@@ -112,8 +116,29 @@ struct Route {
 }
 
 fn token() -> String {
-    let bytes: [u8; 16] = rand::thread_rng().gen();
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    let id: u128 = rand::thread_rng().gen();
+    format!("{id:032x}")
+}
+
+async fn accept_with_retry<T, F>(mut accept: impl FnMut() -> F) -> T
+where
+    F: Future<Output = io::Result<T>>,
+{
+    let mut delay = ACCEPT_RETRY_MIN;
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(error) => {
+                // Keep the bound port through aborted connections and resource
+                // shortages. Log once per streak and cap the retry delay.
+                if delay == ACCEPT_RETRY_MIN {
+                    eprintln!("aerowave relay: could not accept a connection, retrying: {error}");
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(ACCEPT_RETRY_MAX);
+            }
+        }
+    }
 }
 
 impl Relay {
@@ -162,9 +187,7 @@ impl Relay {
         let accepting = relay.clone();
         tokio::spawn(async move {
             loop {
-                let Ok((socket, peer)) = listener.accept().await else {
-                    break;
-                };
+                let (socket, peer) = accept_with_retry(|| listener.accept()).await;
                 // Bound to 127.0.0.1 already; this is the belt to those braces.
                 if !peer.ip().is_loopback() {
                     continue;
@@ -182,20 +205,26 @@ impl Relay {
     /// may fetch it again while playback is paused.
     #[cfg(target_os = "linux")]
     pub fn media_artwork_url(&self, picture: Option<&str>) -> Option<String> {
-        let art = picture.and_then(local_media::artwork_png).and_then(|bytes| {
-            tauri::image::Image::from_bytes(&bytes).ok()?;
-            Some((token(), Arc::<[u8]>::from(bytes)))
-        });
-        let url = art.as_ref().map(|(token, _)| {
-            format!("http://127.0.0.1:{}/art/{token}", self.port)
-        });
+        let art = picture
+            .and_then(local_media::artwork_png)
+            .and_then(|bytes| {
+                tauri::image::Image::from_bytes(&bytes).ok()?;
+                Some((token(), Arc::<[u8]>::from(bytes)))
+            });
+        let url = art
+            .as_ref()
+            .map(|(token, _)| format!("http://127.0.0.1:{}/art/{token}", self.port));
         *self.artwork.lock().unwrap() = art;
         url
     }
 
     #[cfg(target_os = "linux")]
     async fn serve_artwork(&self, socket: &mut TcpStream, token: &str) -> std::io::Result<()> {
-        let bytes = self.artwork.lock().unwrap().as_ref()
+        let bytes = self
+            .artwork
+            .lock()
+            .unwrap()
+            .as_ref()
             .filter(|(current, _)| current == token)
             .map(|(_, bytes)| bytes.clone());
         let Some(bytes) = bytes else {
@@ -228,18 +257,17 @@ impl Relay {
         };
         let token = {
             let mut routes = self.routes.lock().unwrap();
-            match routes.by_station.get(&station) {
-                Some(existing) => existing.clone(),
-                None => {
-                    let fresh = routes.insert(Route {
-                        station: station.clone(),
-                        prepared: None,
-                        skip_urls: Vec::new(),
-                        connection_id: AtomicU64::new(0),
-                    });
-                    routes.by_station.insert(station, fresh.clone());
-                    fresh
-                }
+            if let Some(existing) = routes.by_station.get(&station) {
+                existing.clone()
+            } else {
+                let fresh = routes.insert(Route {
+                    station: station.clone(),
+                    prepared: None,
+                    skip_urls: Vec::new(),
+                    connection_id: AtomicU64::new(0),
+                });
+                routes.by_station.insert(station, fresh.clone());
+                fresh
             }
         };
         self.station_url(&token)
@@ -265,7 +293,10 @@ impl Relay {
             }
         });
         let token = self.routes.lock().unwrap().insert(Route {
-            station: StationRoute { url: url.trim().into(), quiet },
+            station: StationRoute {
+                url: url.trim().into(),
+                quiet,
+            },
             prepared: Some(prepared),
             skip_urls,
             connection_id: AtomicU64::new(0),
@@ -278,7 +309,11 @@ impl Relay {
             return;
         };
         let mut routes = self.routes.lock().unwrap();
-        if routes.by_token.get(token).is_some_and(|route| route.prepared.is_some()) {
+        if routes
+            .by_token
+            .get(token)
+            .is_some_and(|route| route.prepared.is_some())
+        {
             routes.by_token.remove(token);
             routes.order.retain(|entry| entry != token);
         }
@@ -332,7 +367,7 @@ impl Relay {
     async fn serve_file(
         &self,
         socket: &mut TcpStream,
-        request: local_media::Request,
+        request: &local_media::Request,
     ) -> std::io::Result<()> {
         use std::os::unix::fs::FileExt;
         let source = self
@@ -366,7 +401,9 @@ impl Relay {
         let mut remaining = length;
         while remaining > 0 {
             let file = source.file.clone();
-            let count = remaining.min(64 * 1024) as usize;
+            let count = usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(64 * 1024);
             // Positioned reads let simultaneous range requests share an open
             // descriptor without sharing a cursor. Disk I/O stays off Tokio's
             // worker threads and at most one small chunk is retained here.
@@ -394,7 +431,7 @@ impl Relay {
         };
         match request.kind {
             #[cfg(target_os = "linux")]
-            local_media::RequestKind::File => return self.serve_file(&mut socket, request).await,
+            local_media::RequestKind::File => return self.serve_file(&mut socket, &request).await,
             #[cfg(target_os = "linux")]
             local_media::RequestKind::Artwork => {
                 return self.serve_artwork(&mut socket, &request.token).await;
@@ -426,7 +463,10 @@ impl Relay {
         route: &Route,
     ) -> std::io::Result<()> {
         let connection_id = route.connection_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let prepared = route.prepared.as_ref().and_then(|source| source.lock().unwrap().take());
+        let prepared = route
+            .prepared
+            .as_ref()
+            .and_then(|source| source.lock().unwrap().take());
         let source = match prepared {
             Some(source) => Ok(source),
             None => open_for_relay(&route.station.url, &route.skip_urls).await,
@@ -448,22 +488,36 @@ impl Relay {
             let station_url = route.station.url.as_str();
             let relay_url = relay_url.as_str();
             (self.on_event)(match title {
-                Some(title) => RelayEvent::Title { relay_url, station_url, connection_id, title, position },
-                None => RelayEvent::Source { relay_url, station_url, connection_id, info: &source.info },
+                Some(title) => RelayEvent::Title {
+                    relay_url,
+                    station_url,
+                    connection_id,
+                    title,
+                    position,
+                },
+                None => RelayEvent::Source {
+                    relay_url,
+                    station_url,
+                    connection_id,
+                    info: &source.info,
+                },
             });
         };
         emit(None, None);
         let content_type = source.info.content_type.as_deref().unwrap_or("audio/mpeg");
         let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-store\r\n\
-             Connection: close\r\n\r\n",
-            content_type
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\n\
+             Connection: close\r\n\r\n"
         );
         socket.write_all(head.as_bytes()).await?;
         let mut pipe = Pipe::new(
             (!route.station.quiet).then_some(|title: &str, position| emit(Some(title), position)),
             source.metaint,
-            source.info.bitrate.as_deref().and_then(|s| s.trim().parse().ok()),
+            source
+                .info
+                .bitrate
+                .as_deref()
+                .and_then(|s| s.trim().parse().ok()),
             content_type,
             &source.info.url,
         );
@@ -491,7 +545,7 @@ impl Relay {
                 if !primed.is_empty() {
                     pipe.write(socket, &primed).await?;
                 }
-                let mut chunk = [0u8; 16384];
+                let mut chunk = vec![0u8; 16 * 1024];
                 loop {
                     let Ok(Ok(read)) =
                         tokio::time::timeout(RELAY_READ_TIMEOUT, upstream.read(&mut chunk)).await
@@ -551,7 +605,9 @@ impl<F: Fn(&str, Option<TitlePosition>)> Pipe<F> {
         content_type: &str,
         metadata_url: &str,
     ) -> Self {
-        let tags = on_title.as_ref().and_then(|_| StreamTags::for_stream(content_type, metadata_url));
+        let tags = on_title
+            .as_ref()
+            .and_then(|_| StreamTags::for_stream(content_type, metadata_url));
         Self {
             clock: (!cfg!(target_os = "android") && on_title.is_some() && metaint > 0)
                 .then(RadioClock::default),
@@ -573,12 +629,17 @@ impl<F: Fn(&str, Option<TitlePosition>)> Pipe<F> {
         let mut titles = Vec::new();
         if let Some(strip) = &mut self.strip {
             let mut boundaries = Vec::new();
-            strip.push_with_offsets(chunk, &mut self.audio, |offset, title| boundaries.push((offset, title)));
+            strip.push_with_offsets(chunk, &mut self.audio, |offset, title| {
+                boundaries.push((offset, title));
+            });
             let mut start = 0;
             for (offset, title) in boundaries {
                 let position = self.clock.as_mut().map(|clock| {
                     clock.advance(&self.audio[start..offset]);
-                    TitlePosition { bytes: clock.byte_position(), seconds: clock.seconds(self.kbps) }
+                    TitlePosition {
+                        bytes: clock.byte_position(),
+                        seconds: clock.seconds(self.kbps),
+                    }
                 });
                 titles.push((title, position));
                 start = offset;
@@ -590,7 +651,11 @@ impl<F: Fn(&str, Option<TitlePosition>)> Pipe<F> {
             self.audio.extend_from_slice(chunk);
         }
         if let Some(tags) = self.tags.as_mut() {
-            titles.extend(tags.push(&self.audio).into_iter().map(|title| (title, None)));
+            titles.extend(
+                tags.push(&self.audio)
+                    .into_iter()
+                    .map(|title| (title, None)),
+            );
         }
         tokio::time::timeout(RELAY_READ_TIMEOUT, socket.write_all(&self.audio)).await??;
         if let Some(on_title) = &self.on_title {
@@ -636,4 +701,60 @@ async fn read_request(socket: &mut TcpStream) -> std::io::Result<Option<local_me
 async fn reply(socket: &mut (impl AsyncWrite + Unpin), status: &str) -> std::io::Result<()> {
     let head = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     socket.write_all(head.as_bytes()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{timeout, Instant};
+
+    #[tokio::test]
+    async fn an_aborted_accept_keeps_the_listener_open_for_the_next_client() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut aborted = false;
+        let (socket, peer) = timeout(
+            Duration::from_secs(3),
+            accept_with_retry(|| {
+                let listener = &listener;
+                let should_abort = !std::mem::replace(&mut aborted, true);
+                async move {
+                    if should_abort {
+                        return Err(io::ErrorKind::ConnectionAborted.into());
+                    }
+                    listener.accept().await
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(socket.local_addr().unwrap(), listener.local_addr().unwrap());
+        assert_eq!(peer, client.local_addr().unwrap());
+    }
+
+    #[tokio::test]
+    async fn repeated_accept_errors_back_off_before_retrying() {
+        use std::future::ready;
+
+        let mut attempts = Vec::new();
+        timeout(
+            Duration::from_secs(3),
+            accept_with_retry(|| {
+                attempts.push(Instant::now());
+                ready(if attempts.len() <= 3 {
+                    Err(io::Error::other("temporary accept failure"))
+                } else {
+                    Ok(())
+                })
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts.len(), 4);
+        for (pair, multiplier) in attempts.windows(2).zip([1, 2, 4]) {
+            assert!(pair[1] - pair[0] >= ACCEPT_RETRY_MIN * multiplier);
+        }
+    }
 }

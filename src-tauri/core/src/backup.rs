@@ -6,17 +6,22 @@ use std::collections::HashSet;
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::directory::{directory_station_uuid, is_directory_stream_id, is_station_artwork_url, MAX_DIRECTORY_UUIDS, MAX_STATION_ARTWORK_URLS};
+use crate::directory::{
+    directory_station_uuid, is_directory_stream_id, is_station_artwork_url, MAX_DIRECTORY_UUIDS,
+    MAX_STATION_ARTWORK_URLS,
+};
 
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const FORMAT: &str = "aerowave-backup";
 pub const VERSION: u64 = 1;
 
 /// Recognize only names emitted by Store's create-new recovery writer.
+#[must_use]
 pub fn recovery_name(name: &str) -> Option<(&str, u8)> {
     recovery_name_with_prefix(name, "aerowave.before-restore-")
 }
 
+#[must_use]
 pub fn raw_recovery_name(name: &str) -> Option<(&str, u8)> {
     recovery_name_with_prefix(name, "aerowave.before-restore-raw-")
 }
@@ -25,10 +30,15 @@ fn recovery_name_with_prefix<'a>(name: &'a str, prefix: &str) -> Option<(&'a str
     let tail = name.strip_prefix(prefix)?.strip_suffix(".json")?;
     let (stamp, number) = tail.rsplit_once('-')?;
     let bytes = stamp.as_bytes();
-    if !stamp.is_ascii() || bytes.len() != 15 || bytes[8] != b'-'
+    if !stamp.is_ascii()
+        || bytes.len() != 15
+        || bytes[8] != b'-'
         || !bytes[..8].iter().chain(&bytes[9..]).all(u8::is_ascii_digit)
-        || number.is_empty() || number.len() > 2 || (number.starts_with('0') && number.len() > 1)
-        || !number.bytes().all(|b| b.is_ascii_digit()) {
+        || number.is_empty()
+        || number.len() > 2
+        || (number.starts_with('0') && number.len() > 1)
+        || !number.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok()?;
@@ -37,20 +47,28 @@ fn recovery_name_with_prefix<'a>(name: &'a str, prefix: &str) -> Option<(&'a str
 }
 
 /// A pointer contains one canonical basename, never a path or extra text.
+#[must_use]
 pub fn recovery_pointer_target(content: &str) -> Option<&str> {
     (recovery_name(content).is_some() || raw_recovery_name(content).is_some()).then_some(content)
 }
 
 fn object<'a>(value: &'a Value, name: &str) -> Result<&'a Map<String, Value>, String> {
-    value.as_object().ok_or_else(|| format!("{name} must be an object"))
+    value
+        .as_object()
+        .ok_or_else(|| format!("{name} must be an object"))
 }
 
-fn array<'a>(value: &'a Value, name: &str) -> Result<&'a Vec<Value>, String> {
-    value.as_array().ok_or_else(|| format!("{name} must be an array"))
+fn array<'a>(value: &'a Value, name: &str) -> Result<&'a [Value], String> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| format!("{name} must be an array"))
 }
 
 fn field<'a>(object: &'a Map<String, Value>, key: &str, parent: &str) -> Result<&'a Value, String> {
-    object.get(key).ok_or_else(|| format!("{parent}.{key} is missing"))
+    object
+        .get(key)
+        .ok_or_else(|| format!("{parent}.{key} is missing"))
 }
 
 fn string<'a>(value: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -66,7 +84,9 @@ fn id<'a>(value: &'a Value, name: &str) -> Result<&'a str, String> {
 }
 
 fn unsigned(value: &Value, name: &str, min: u64, max: u64) -> Result<u64, String> {
-    let number = value.as_u64().ok_or_else(|| format!("{name} must be a whole number"))?;
+    let number = value
+        .as_u64()
+        .ok_or_else(|| format!("{name} must be a whole number"))?;
     if !(min..=max).contains(&number) {
         return Err(format!("{name} is outside {min}..{max}"));
     }
@@ -74,20 +94,32 @@ fn unsigned(value: &Value, name: &str, min: u64, max: u64) -> Result<u64, String
 }
 
 fn volume(value: &Value, name: &str) -> Result<(), String> {
-    let number = value.as_f64().ok_or_else(|| format!("{name} must be a number"))?;
+    let number = value
+        .as_f64()
+        .ok_or_else(|| format!("{name} must be a number"))?;
     if !number.is_finite() || !(0.0..=1.0).contains(&number) {
         return Err(format!("{name} is outside 0..1"));
     }
     Ok(())
 }
 
-fn source(value: &Value, name: &str, stations: &HashSet<&str>, warnings: &mut Vec<String>) -> Result<bool, String> {
+fn source(
+    value: &Value,
+    name: &str,
+    stations: &HashSet<&str>,
+    warnings: &mut Vec<String>,
+) -> Result<bool, String> {
     let object = object(value, name)?;
     match string(field(object, "kind", name)?, &format!("{name}.kind"))? {
         "station" => {
-            let station_id = id(field(object, "stationId", name)?, &format!("{name}.stationId"))?;
+            let station_id = id(
+                field(object, "stationId", name)?,
+                &format!("{name}.stationId"),
+            )?;
             if !stations.contains(station_id) {
-                warnings.push(format!("{name} refers to a station missing from this backup"));
+                warnings.push(format!(
+                    "{name} refers to a station missing from this backup"
+                ));
             }
             Ok(false)
         }
@@ -99,25 +131,38 @@ fn source(value: &Value, name: &str, stations: &HashSet<&str>, warnings: &mut Ve
     }
 }
 
-fn alarm_options(object: &Map<String, Value>, name: &str, stations: &HashSet<&str>, warnings: &mut Vec<String>) -> Result<bool, String> {
+fn alarm_options(
+    object: &Map<String, Value>,
+    name: &str,
+    stations: &HashSet<&str>,
+    warnings: &mut Vec<String>,
+) -> Result<bool, String> {
     if let Some(days) = object.get("days") {
         let mut seen = HashSet::new();
         for day in array(days, &format!("{name}.days"))? {
             let day = unsigned(day, &format!("{name}.days"), 0, 6)?;
-            if !seen.insert(day) { return Err(format!("{name}.days has a duplicate")); }
+            if !seen.insert(day) {
+                return Err(format!("{name}.days has a duplicate"));
+            }
         }
     }
-    if let Some(v) = object.get("volume") { volume(v, &format!("{name}.volume"))?; }
+    if let Some(v) = object.get("volume") {
+        volume(v, &format!("{name}.volume"))?;
+    }
     for (key, min, max) in [
         ("fadeSecs", 0, 3600),
         ("snoozeMins", 1, 1440),
         ("autoStopMins", 0, 1440),
         ("autoSnoozes", 0, 100),
     ] {
-        if let Some(v) = object.get(key) { unsigned(v, &format!("{name}.{key}"), min, max)?; }
+        if let Some(v) = object.get(key) {
+            unsigned(v, &format!("{name}.{key}"), min, max)?;
+        }
     }
     if let Some(v) = object.get("enabled") {
-        if !v.is_boolean() { return Err(format!("{name}.enabled must be true or false")); }
+        if !v.is_boolean() {
+            return Err(format!("{name}.enabled must be true or false"));
+        }
     }
     if let Some(v) = object.get("skipDate") {
         if !v.is_null() {
@@ -127,7 +172,11 @@ fn alarm_options(object: &Map<String, Value>, name: &str, stations: &HashSet<&st
             }
         }
     }
-    object.get("source").map(|v| source(v, &format!("{name}.source"), stations, warnings)).transpose().map(|v| v.unwrap_or(false))
+    object
+        .get("source")
+        .map(|v| source(v, &format!("{name}.source"), stations, warnings))
+        .transpose()
+        .map(|v| v.unwrap_or(false))
 }
 
 fn validate_station(station: &Value, name: &str) -> Result<(), String> {
@@ -136,7 +185,10 @@ fn validate_station(station: &Value, name: &str) -> Result<(), String> {
     if let Some(recent_id) = station.get("recentId").filter(|value| !value.is_null()) {
         id(recent_id, &format!("{name}.recentId"))?;
     }
-    if let Some(value) = station.get("directoryStreamId").filter(|value| !value.is_null()) {
+    if let Some(value) = station
+        .get("directoryStreamId")
+        .filter(|value| !value.is_null())
+    {
         let field = format!("{name}.directoryStreamId");
         if !is_directory_stream_id(string(value, &field)?) {
             return Err(format!("{field} must be a directory stream identifier"));
@@ -162,7 +214,9 @@ fn validate_station(station: &Value, name: &str) -> Result<(), String> {
         }
         for url in urls {
             if !is_station_artwork_url(string(url, &field)?) {
-                return Err(format!("{field} must contain valid HTTP(S) addresses up to 4096 bytes"));
+                return Err(format!(
+                    "{field} must contain valid HTTP(S) addresses up to 4096 bytes"
+                ));
             }
         }
     }
@@ -189,8 +243,13 @@ fn validate_data(data: &Value) -> Result<Vec<String>, String> {
     for (index, station) in stations.iter().enumerate() {
         let name = format!("data.stations[{index}]");
         validate_station(station, &name)?;
-        let station_id = id(field(object(station, &name)?, "id", &name)?, &format!("{name}.id"))?;
-        if !station_ids.insert(station_id) { return Err(format!("duplicate station id: {station_id}")); }
+        let station_id = id(
+            field(object(station, &name)?, "id", &name)?,
+            &format!("{name}.id"),
+        )?;
+        if !station_ids.insert(station_id) {
+            return Err(format!("duplicate station id: {station_id}"));
+        }
     }
 
     let mut warnings = Vec::new();
@@ -199,19 +258,37 @@ fn validate_data(data: &Value) -> Result<Vec<String>, String> {
         let name = format!("data.alarms[{index}]");
         let alarm = object(alarm, &name)?;
         let alarm_id = id(field(alarm, "id", &name)?, &format!("{name}.id"))?;
-        if !alarm_ids.insert(alarm_id) { return Err(format!("duplicate alarm id: {alarm_id}")); }
+        if !alarm_ids.insert(alarm_id) {
+            return Err(format!("duplicate alarm id: {alarm_id}"));
+        }
         unsigned(field(alarm, "hour", &name)?, &format!("{name}.hour"), 0, 23)?;
-        unsigned(field(alarm, "minute", &name)?, &format!("{name}.minute"), 0, 59)?;
+        unsigned(
+            field(alarm, "minute", &name)?,
+            &format!("{name}.minute"),
+            0,
+            59,
+        )?;
         alarm_options(alarm, &name, &station_ids, &mut warnings)?;
     }
 
-    if let Some(v) = settings.get("volume") { volume(v, "data.settings.volume")?; }
+    if let Some(v) = settings.get("volume") {
+        volume(v, "data.settings.volume")?;
+    }
     if let Some(v) = settings.get("alarmDefaults") {
-        if !v.is_null() { alarm_options(object(v, "data.settings.alarmDefaults")?, "data.settings.alarmDefaults", &station_ids, &mut warnings)?; }
+        if !v.is_null() {
+            alarm_options(
+                object(v, "data.settings.alarmDefaults")?,
+                "data.settings.alarmDefaults",
+                &station_ids,
+                &mut warnings,
+            )?;
+        }
     }
     if let Some(v) = settings.get("recentStations") {
         let recent = array(v, "data.settings.recentStations")?;
-        if recent.len() > 20 { return Err("data.settings.recentStations exceeds 20".into()); }
+        if recent.len() > 20 {
+            return Err("data.settings.recentStations exceeds 20".into());
+        }
         for (index, station) in recent.iter().enumerate() {
             let name = format!("data.settings.recentStations[{index}]");
             // Keep the actual history snapshots. The Recent view resolves
@@ -222,11 +299,22 @@ fn validate_data(data: &Value) -> Result<Vec<String>, String> {
     Ok(warnings)
 }
 
+/// Decode the backup data and collect non-fatal warnings about its contents.
+///
+/// # Errors
+///
+/// Returns an error if the document exceeds the size limit, cannot be decoded
+/// as JSON, uses an unsupported format or version, or has invalid data.
 pub fn inspect(content: &str) -> Result<(Value, Vec<String>), String> {
-    if content.len() > MAX_BYTES { return Err("Backup exceeds the 2 MiB limit".into()); }
-    let document: Value = serde_json::from_str(content).map_err(|e| format!("Backup is not valid JSON: {e}"))?;
+    if content.len() > MAX_BYTES {
+        return Err("Backup exceeds the 2 MiB limit".into());
+    }
+    let document: Value =
+        serde_json::from_str(content).map_err(|e| format!("Backup is not valid JSON: {e}"))?;
     let document = object(&document, "backup")?;
-    if document.len() != 3 { return Err("Backup has unexpected top-level fields".into()); }
+    if document.len() != 3 {
+        return Err("Backup has unexpected top-level fields".into());
+    }
     if field(document, "format", "backup")?.as_str() != Some(FORMAT) {
         return Err("This is not an Aerowave backup".into());
     }
@@ -238,15 +326,32 @@ pub fn inspect(content: &str) -> Result<(Value, Vec<String>), String> {
     Ok((data.clone(), warnings))
 }
 
+/// Decode and validate a backup without collecting warnings for the caller.
+///
+/// # Errors
+///
+/// Returns the same validation errors as [`inspect`].
 pub fn validate(content: &str) -> Result<Value, String> {
     inspect(content).map(|(data, _)| data)
 }
 
+/// Decode a backup and clear restored alarms' enabled and skipped states.
+///
+/// # Errors
+///
+/// Returns an error if the backup fails validation.
 pub fn prepare_restore(content: &str) -> Result<Value, String> {
     let mut data = validate(content)?;
-    for alarm in data["alarms"].as_array_mut().expect("validated alarms array") {
-        alarm["enabled"] = Value::Bool(false);
-        alarm["skipDate"] = Value::Null;
+    let alarms = data
+        .get_mut("alarms")
+        .and_then(Value::as_array_mut)
+        .ok_or("data.alarms must be an array")?;
+    for alarm in alarms {
+        let alarm = alarm
+            .as_object_mut()
+            .ok_or("each alarm must be an object")?;
+        alarm.insert("enabled".into(), Value::Bool(false));
+        alarm.insert("skipDate".into(), Value::Null);
     }
     Ok(data)
 }
@@ -256,11 +361,16 @@ fn encode_document(data: &Value) -> Result<String, String> {
         "format": FORMAT,
         "version": VERSION,
         "data": data,
-    })).map_err(|e| e.to_string())
+    }))
+    .map_err(|e| e.to_string())
 }
 
 /// Validate the size again after restore fills in model defaults and retains
 /// device preferences. A valid import must still be exportable after restore.
+///
+/// # Errors
+///
+/// Returns an error if encoding fails or the encoded backup exceeds the limit.
 pub fn validate_restore_size(data: &Value) -> Result<(), String> {
     if encode_document(data)?.len() > MAX_BYTES {
         return Err("The restored setup would exceed the 2 MiB backup limit.".into());
@@ -268,6 +378,11 @@ pub fn validate_restore_size(data: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Encode the data in the current backup format and validate the result.
+///
+/// # Errors
+///
+/// Returns an error if encoding fails or the result fails [`validate`].
 pub fn encode(data: &Value) -> Result<String, String> {
     let content = encode_document(data)?;
     validate(&content)?;
@@ -277,6 +392,11 @@ pub fn encode(data: &Value) -> Result<String, String> {
 /// Keep new station addresses and setup growth within the backup contract.
 /// An unchanged legacy URL or a shrinking oversized setup can still be edited
 /// so its owner can repair the original before exporting.
+///
+/// # Errors
+///
+/// Returns an error if encoding fails, the edit grows an already oversized
+/// backup or exceeds the size limit, or a new station URL is invalid.
 pub fn validate_live_edit(before: &Value, after: &Value) -> Result<(), String> {
     let size = encode_document(after)?.len();
     if size > MAX_BYTES && size > encode_document(before)?.len() {
@@ -285,14 +405,30 @@ pub fn validate_live_edit(before: &Value, after: &Value) -> Result<(), String> {
     validate_live_station_urls(before, after)
 }
 
+/// Validate new or changed URLs in the saved and recent stations.
+///
+/// # Errors
+///
+/// Returns an error if a new or changed URL lacks a host or uses an
+/// unsupported scheme, or cannot be parsed as a URL.
 pub fn validate_live_station_urls(before: &Value, after: &Value) -> Result<(), String> {
     for (pointer, label) in [
         ("/stations", "Saved station"),
         ("/settings/recentStations", "Recent station"),
     ] {
-        let existing: HashSet<_> = before.pointer(pointer).and_then(Value::as_array)
-            .into_iter().flatten().map(station_identity).collect();
-        for station in after.pointer(pointer).and_then(Value::as_array).into_iter().flatten() {
+        let existing: HashSet<_> = before
+            .pointer(pointer)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(station_identity)
+            .collect();
+        for station in after
+            .pointer(pointer)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             let identity = station_identity(station);
             if !existing.contains(&identity) {
                 let address = identity.1.unwrap_or_default();
@@ -307,19 +443,28 @@ fn station_identity(station: &Value) -> (Option<&str>, Option<&str>) {
     (station["id"].as_str(), station["url"].as_str())
 }
 
+#[derive(Debug)]
 pub enum RecoveryCopy {
     Backup(String),
     Original(Vec<u8>),
 }
 
+/// Keep an exportable backup when possible and otherwise preserve the original bytes.
+///
+/// # Errors
+///
+/// Returns an error if backup encoding fails and the original cannot be read.
 pub fn recovery_copy(
     current: &Value,
     read_original: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> Result<RecoveryCopy, String> {
     match encode(current) {
         Ok(backup) => Ok(RecoveryCopy::Backup(backup)),
-        Err(error) => read_original().map(RecoveryCopy::Original)
-            .map_err(|read_error| format!("Could not preserve the original setup ({error}): {read_error}")),
+        Err(error) => read_original()
+            .map(RecoveryCopy::Original)
+            .map_err(|read_error| {
+                format!("Could not preserve the original setup ({error}): {read_error}")
+            }),
     }
 }
 
@@ -428,11 +573,17 @@ mod tests {
     #[test]
     fn recent_history_with_default_port_variants_still_exports_and_restores() {
         let mut data = sample();
-        data["settings"]["recentStations"].as_array_mut().unwrap().push(serde_json::json!({
-            "id": "other", "name": "Other", "url": "https://example.com:443/live"
-        }));
+        data["settings"]["recentStations"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "other", "name": "Other", "url": "https://example.com:443/live"
+            }));
         let restored = prepare_restore(&encode(&data).unwrap()).unwrap();
-        assert_eq!(restored["settings"]["recentStations"], data["settings"]["recentStations"]);
+        assert_eq!(
+            restored["settings"]["recentStations"],
+            data["settings"]["recentStations"]
+        );
     }
 
     #[test]
@@ -459,10 +610,16 @@ mod tests {
         data["settings"]["recentStations"][0]["directoryUuids"] = uuids.clone();
         let restored = prepare_restore(&encode(&data).unwrap()).unwrap();
         assert_eq!(restored["stations"][0]["directoryUuids"], uuids);
-        assert_eq!(restored["settings"]["recentStations"][0]["directoryUuids"], uuids);
+        assert_eq!(
+            restored["settings"]["recentStations"][0]["directoryUuids"],
+            uuids
+        );
 
-        data["stations"][0]["directoryUuids"] = serde_json::json!(["https://radio.example/stream?token=secret"]);
-        assert!(encode(&data).unwrap_err().contains("directoryUuids must contain Radio Browser station UUIDs"));
+        data["stations"][0]["directoryUuids"] =
+            serde_json::json!(["https://radio.example/stream?token=secret"]);
+        assert!(encode(&data)
+            .unwrap_err()
+            .contains("directoryUuids must contain Radio Browser station UUIDs"));
     }
 
     #[test]
@@ -470,30 +627,46 @@ mod tests {
         let mut data = sample();
         for identity in ["a".repeat(64), format!("v2:{}", "a".repeat(64))] {
             data["stations"][0]["directoryStreamId"] = Value::from(identity.clone());
-            data["settings"]["recentStations"][0]["directoryStreamId"] = Value::from(identity.clone());
+            data["settings"]["recentStations"][0]["directoryStreamId"] =
+                Value::from(identity.clone());
             let restored = prepare_restore(&encode(&data).unwrap()).unwrap();
             assert_eq!(restored["stations"][0]["directoryStreamId"], identity);
-            assert_eq!(restored["settings"]["recentStations"][0]["directoryStreamId"], identity);
+            assert_eq!(
+                restored["settings"]["recentStations"][0]["directoryStreamId"],
+                identity
+            );
         }
 
-        data["stations"][0]["directoryStreamId"] = Value::from("https://cdn.example/live?token=secret");
-        assert!(encode(&data).unwrap_err().contains("directoryStreamId must be a directory stream identifier"));
+        data["stations"][0]["directoryStreamId"] =
+            Value::from("https://cdn.example/live?token=secret");
+        assert!(encode(&data)
+            .unwrap_err()
+            .contains("directoryStreamId must be a directory stream identifier"));
     }
 
     #[test]
     fn artwork_candidates_round_trip_and_require_bounded_http_urls() {
         let mut data = sample();
-        let urls = serde_json::json!(["https://images.example/mark.png", "http://images.example/alternate.png"]);
+        let urls = serde_json::json!([
+            "https://images.example/mark.png",
+            "http://images.example/alternate.png"
+        ]);
         data["stations"][0]["artworkUrls"] = urls.clone();
         data["settings"]["recentStations"][0]["artworkUrls"] = urls.clone();
         let restored = prepare_restore(&encode(&data).unwrap()).unwrap();
         assert_eq!(restored["stations"][0]["artworkUrls"], urls);
-        assert_eq!(restored["settings"]["recentStations"][0]["artworkUrls"], urls);
+        assert_eq!(
+            restored["settings"]["recentStations"][0]["artworkUrls"],
+            urls
+        );
         for invalid in [
             serde_json::json!(["file:///tmp/secret.png"]),
             serde_json::json!([false]),
             serde_json::json!("https://images.example/logo.png"),
-            serde_json::json!(vec!["https://images.example/logo.png"; MAX_STATION_ARTWORK_URLS + 1]),
+            serde_json::json!(vec![
+                "https://images.example/logo.png";
+                MAX_STATION_ARTWORK_URLS + 1
+            ]),
             serde_json::json!([format!("https://images.example/{}.png", "p".repeat(4096))]),
         ] {
             data["stations"][0]["artworkUrls"] = invalid;
@@ -520,7 +693,10 @@ mod tests {
 
     #[test]
     fn recovery_reader_accepts_only_our_numbered_names() {
-        assert_eq!(recovery_name("aerowave.before-restore-20260924-142301-9.json"), Some(("20260924-142301", 9)));
+        assert_eq!(
+            recovery_name("aerowave.before-restore-20260924-142301-9.json"),
+            Some(("20260924-142301", 9))
+        );
         for name in [
             "aerowave.before-restore-20260924-142301-100.json",
             "aerowave.before-restore-20260924-142301-00.json",

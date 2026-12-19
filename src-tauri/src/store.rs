@@ -28,7 +28,11 @@ pub struct Station {
     #[serde(default)]
     pub logo: String,
     /// Alternate directory artwork addresses, retained until playback can try them.
-    #[serde(default, deserialize_with = "read_artwork_urls", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "read_artwork_urls",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub artwork_urls: Vec<String>,
     #[serde(default)]
     pub favorite: bool,
@@ -40,25 +44,41 @@ pub struct Station {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_stream_id: Option<String>,
     /// Radio Browser's listing UUIDs corroborated by exact stream endpoints.
-    #[serde(default, deserialize_with = "read_directory_uuids", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "read_directory_uuids",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub directory_uuids: Vec<String>,
 }
 
-fn read_artwork_urls<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+fn read_artwork_urls<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
     let urls = Vec::<String>::deserialize(deserializer)?;
-    Ok(aerowave_core::directory::station_artwork_urls(urls.iter().map(String::as_str)))
+    Ok(aerowave_core::directory::station_artwork_urls(
+        urls.iter().map(String::as_str),
+    ))
 }
 
-fn read_directory_uuids<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+fn read_directory_uuids<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
     let values = Vec::<String>::deserialize(deserializer)?;
-    Ok(aerowave_core::directory::directory_station_uuids(values.iter().map(String::as_str)))
+    Ok(aerowave_core::directory::directory_station_uuids(
+        values.iter().map(String::as_str),
+    ))
 }
 
 /// Where an alarm gets its sound from. When a station will not play, the
 /// backup folder in `Settings` stands in for it before the native emergency
 /// tone is needed.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum AlarmSource {
     /// A saved station, by id.
     Station { station_id: String },
@@ -175,14 +195,30 @@ pub struct Settings {
     pub minimize_to_tray: bool,
     #[serde(default)]
     pub start_with_windows: bool,
-    #[serde(default = "yes")]
-    pub clock_24h: bool,
-    #[serde(default = "yes")]
-    pub show_metadata: bool,
+    #[serde(flatten)]
+    display: DisplaySettings,
     /// The last alarm setup, kept so the editor can offer it again. None
     /// until an alarm has been saved at least once.
     #[serde(default)]
     pub alarm_defaults: Option<AlarmDefaults>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct DisplaySettings {
+    #[serde(default = "yes")]
+    clock_24h: bool,
+    #[serde(default = "yes")]
+    show_metadata: bool,
+}
+
+impl Default for DisplaySettings {
+    fn default() -> Self {
+        Self {
+            clock_24h: true,
+            show_metadata: true,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -197,36 +233,23 @@ impl Default for Settings {
             shuffle_folder: None,
             minimize_to_tray: true,
             start_with_windows: false,
-            clock_24h: true,
-            show_metadata: true,
+            display: DisplaySettings::default(),
             alarm_defaults: None,
         }
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppData {
+    /// Start with an empty station list so stale seed stations never make a
+    /// fresh install appear broken.
     #[serde(default)]
     pub stations: Vec<Station>,
     #[serde(default)]
     pub alarms: Vec<Alarm>,
     #[serde(default)]
     pub settings: Settings,
-}
-
-impl Default for AppData {
-    fn default() -> Self {
-        AppData {
-            // No stations to begin with. A shipped list is a list of other
-            // people's taste that has to be cleared out before the app is
-            // yours, and it rots besides - a seeded stream that goes off the
-            // air looks like the app is broken on first run.
-            stations: Vec::new(),
-            alarms: Vec::new(),
-            settings: Settings::default(),
-        }
-    }
 }
 
 /// A `data` folder beside the executable makes this a portable install:
@@ -278,7 +301,10 @@ pub struct Store {
 
 impl Alarm {
     fn arm(&self) -> Arm {
-        Arm { alarm_id: self.id.clone(), revision: self.arming_revision.clone() }
+        Arm {
+            alarm_id: self.id.clone(),
+            revision: self.arming_revision.clone(),
+        }
     }
 }
 
@@ -289,7 +315,9 @@ pub fn prepare_alarm_revisions(current: &[Alarm], proposed: &mut [Alarm]) -> Res
         if let Some(old) = current.iter().find(|old| old.id == alarm.id) {
             one_shot::check_revision(&alarm.arming_revision, &old.arming_revision)
                 .map_err(str::to_string)?;
-            if alarm == old { continue; }
+            if alarm == old {
+                continue;
+            }
         }
         alarm.arming_revision = format!("{:032x}", rand::random::<u128>());
     }
@@ -303,11 +331,18 @@ impl Store {
             .unwrap_or_else(|| PathBuf::from("."));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("aerowave.json");
-        let (data, completions, recovery_error, receipts_required) = Self::read_files(&path, true, true);
-        if let Some(note) = &recovery_error { eprintln!("aerowave: {note}"); }
+        let (data, completions, recovery_error, receipts_required) =
+            Self::read_files(&path, true, true);
+        if let Some(note) = &recovery_error {
+            eprintln!("aerowave: {note}");
+        }
         Store {
             path,
-            health: Mutex::new(StoreHealth { recovery_error, receipts_required, completion_error: None }),
+            health: Mutex::new(StoreHealth {
+                recovery_error,
+                receipts_required,
+                completion_error: None,
+            }),
             completions: Mutex::new(completions),
             write_lock: Mutex::new(()),
             data: Mutex::new(data),
@@ -318,7 +353,11 @@ impl Store {
         path.with_file_name("aerowave.one-shot-receipts.json")
     }
 
-    fn read_files(path: &std::path::Path, allow_missing: bool, allow_missing_receipts: bool) -> (AppData, Completions, Option<String>, bool) {
+    fn read_files(
+        path: &std::path::Path,
+        allow_missing: bool,
+        allow_missing_receipts: bool,
+    ) -> (AppData, Completions, Option<String>, bool) {
         let (mut data, mut error) = match aerowave_core::persistence::load_json(fs::read(path), allow_missing) {
             Ok(data) => (data, None),
             Err(error) => (AppData::default(), Some(format!(
@@ -327,14 +366,19 @@ impl Store {
         };
         let receipt_path = Self::receipts_path(path);
         let mut receipts_required = !allow_missing_receipts;
-        let completions = match aerowave_core::persistence::load_json::<Receipts>(fs::read(&receipt_path), allow_missing_receipts) {
+        let completions = match aerowave_core::persistence::load_json::<Receipts>(
+            fs::read(&receipt_path),
+            allow_missing_receipts,
+        ) {
             Ok(receipts) => Completions::from_receipts(receipts),
             Err(receipt_error) => {
                 receipts_required = true;
                 // Unknown receipts must not turn yesterday's consumed one-shot
                 // into today's alarm. Repeating alarms remain available.
                 for alarm in &mut data.alarms {
-                    if alarm.days.is_empty() { alarm.enabled = false; }
+                    if alarm.days.is_empty() {
+                        alarm.enabled = false;
+                    }
                 }
                 let note = format!("Could not load {} ({receipt_error}). One-shot alarms and settings writes are blocked until recovery; the original file is untouched.", receipt_path.display());
                 error = Some(error.map_or_else(|| note.clone(), |old| format!("{old} {note}")));
@@ -360,9 +404,13 @@ impl Store {
         (data, receipts)
     }
 
-    pub fn snapshot(&self) -> AppData { self.snapshot_and_receipts().0 }
+    pub fn snapshot(&self) -> AppData {
+        self.snapshot_and_receipts().0
+    }
 
-    pub fn load_error(&self) -> Option<String> { self.health.lock().unwrap().recovery_error.clone() }
+    pub fn load_error(&self) -> Option<String> {
+        self.health.lock().unwrap().recovery_error.clone()
+    }
 
     pub fn storage_status(&self) -> StorageStatus {
         let completions = self.completions.lock().unwrap();
@@ -370,23 +418,37 @@ impl Store {
         let restart_safe = !completions.has_volatile();
         drop(completions);
         let health = self.health.lock().unwrap();
-        let error = health.recovery_error.clone().or_else(|| health.completion_error.clone());
-        StorageStatus { error, writes_blocked: health.recovery_error.is_some(), pending_completions, restart_safe }
+        let error = health
+            .recovery_error
+            .clone()
+            .or_else(|| health.completion_error.clone());
+        StorageStatus {
+            error,
+            writes_blocked: health.recovery_error.is_some(),
+            pending_completions,
+            restart_safe,
+        }
     }
 
     fn ensure_writable(&self) -> Result<(), String> {
-        aerowave_core::persistence::require_writable(self.health.lock().unwrap().recovery_error.as_deref())
+        aerowave_core::persistence::require_writable(
+            self.health.lock().unwrap().recovery_error.as_deref(),
+        )
     }
 
     /// A recovery retry must read valid files before it changes any live data.
     /// The caller serializes this with the clock and verifies no active ring.
     pub fn retry_load_with<C>(&self, commit: C) -> Result<AppData, String>
-    where C: FnOnce(&mut AppData, AppData),
+    where
+        C: FnOnce(&mut AppData, AppData),
     {
         let _writing = self.write_lock.lock().unwrap();
-        if self.load_error().is_none() { return Ok(self.snapshot()); }
+        if self.load_error().is_none() {
+            return Ok(self.snapshot());
+        }
         let allow_missing_receipts = !self.health.lock().unwrap().receipts_required;
-        let (data, completions, error, receipts_required) = Self::read_files(&self.path, false, allow_missing_receipts);
+        let (data, completions, error, receipts_required) =
+            Self::read_files(&self.path, false, allow_missing_receipts);
         if let Some(error) = error {
             let mut health = self.health.lock().unwrap();
             health.recovery_error = Some(error.clone());
@@ -402,14 +464,17 @@ impl Store {
         let mut health = self.health.lock().unwrap();
         health.recovery_error = None;
         health.receipts_required = false;
-        if !pending { health.completion_error = None; }
+        if !pending {
+            health.completion_error = None;
+        }
         drop(health);
         drop(current);
         Ok(self.snapshot())
     }
 
     pub fn scheduled_enabled(&self, alarm: &Alarm) -> bool {
-        alarm.enabled && (!alarm.days.is_empty() || !self.completions.lock().unwrap().contains(&alarm.arm()))
+        alarm.enabled
+            && (!alarm.days.is_empty() || !self.completions.lock().unwrap().contains(&alarm.arm()))
     }
 
     pub fn claim_one_shot(&self, alarm: &Alarm) {
@@ -418,12 +483,16 @@ impl Store {
             "Saving one-shot completion. It will not repeat in this session; keep Aerowave open until the completion is saved.".into());
     }
 
-    pub fn has_pending_completions(&self) -> bool { self.completions.lock().unwrap().has_pending() }
+    pub fn has_pending_completions(&self) -> bool {
+        self.completions.lock().unwrap().has_pending()
+    }
 
     fn completed_save(&self, receipts: &Receipts) {
         let mut completions = self.completions.lock().unwrap();
         completions.persisted(receipts, false, true);
-        if !completions.has_pending() { self.health.lock().unwrap().completion_error = None; }
+        if !completions.has_pending() {
+            self.health.lock().unwrap().completion_error = None;
+        }
     }
 
     /// Either successful write prevents a repeat after a normal restart. If
@@ -431,13 +500,18 @@ impl Store {
     /// queued for retry; storage failure cannot honestly promise more.
     pub fn retry_completions(&self) -> Result<bool, String> {
         let _writing = self.write_lock.lock().unwrap();
-        if !self.has_pending_completions() { return Ok(false); }
+        if !self.has_pending_completions() {
+            return Ok(false);
+        }
         self.ensure_writable()?;
         let (candidate, receipts) = self.snapshot_and_receipts();
-        let receipt_result = serde_json::to_vec_pretty(&receipts).map_err(|error| error.to_string())
+        let receipt_result = serde_json::to_vec_pretty(&receipts)
+            .map_err(|error| error.to_string())
             .and_then(|bytes| self.write_atomic(&Self::receipts_path(&self.path), &bytes));
         let settings_result = self.write_snapshot(&candidate);
-        if settings_result.is_ok() { *self.data.lock().unwrap() = candidate; }
+        if settings_result.is_ok() {
+            *self.data.lock().unwrap() = candidate;
+        }
         let mut completions = self.completions.lock().unwrap();
         completions.persisted(&receipts, receipt_result.is_ok(), settings_result.is_ok());
         let error = settings_result.err().map(|error| {
@@ -447,7 +521,11 @@ impl Store {
                 format!("The one-shot completion is saved separately and will not repeat after restart, but the settings update failed ({error}). Saving will retry.")
             }
         });
-        self.health.lock().unwrap().completion_error = error.clone();
+        self.health
+            .lock()
+            .unwrap()
+            .completion_error
+            .clone_from(&error);
         error.map_or(Ok(true), Err)
     }
 
@@ -475,22 +553,27 @@ impl Store {
     fn stage_snapshot(&self, data: &AppData) -> Result<PathBuf, String> {
         let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
         let tmp = self.path.with_extension("json.tmp");
-        let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
             .map_err(|e| format!("open {}: {e}", tmp.display()))?;
-        file.write_all(json.as_bytes()).and_then(|_| file.sync_all())
+        file.write_all(json.as_bytes())
+            .and_then(|()| file.sync_all())
             .map_err(|e| format!("write {}: {e}", tmp.display()))?;
         Ok(tmp)
     }
 
     fn commit_staged(&self, tmp: &std::path::Path) -> Result<(), String> {
-        aerowave_core::persistence::replace_synced(
-            || Ok(()),
-            |_| fs::rename(tmp, &self.path).map_err(|error| format!("rename config: {error}")),
-            || self.sync_directory(),
-        ).map_err(|failure| self.write_failure(&self.path, failure))
+        self.replace_settings_file(tmp, &self.path, || Ok(()))
     }
 
-    fn write_failure(&self, path: &std::path::Path, failure: aerowave_core::persistence::ReplaceError<String>) -> String {
+    fn write_failure(
+        &self,
+        path: &std::path::Path,
+        failure: aerowave_core::persistence::ReplaceError<String>,
+    ) -> String {
         use aerowave_core::persistence::ReplaceError;
         match failure {
             ReplaceError::BeforeRename(error) => error,
@@ -509,28 +592,49 @@ impl Store {
         }
     }
 
+    #[cfg(unix)]
     fn sync_directory(&self) -> Result<(), String> {
-        #[cfg(unix)]
         if let Some(directory) = self.path.parent() {
-            fs::File::open(directory).and_then(|file| file.sync_all())
+            fs::File::open(directory)
+                .and_then(|file| file.sync_all())
                 .map_err(|error| format!("sync settings directory: {error}"))?;
         }
         Ok(())
     }
 
+    fn replace_settings_file(
+        &self,
+        tmp: &std::path::Path,
+        path: &std::path::Path,
+        stage: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        aerowave_core::persistence::replace_synced(
+            stage,
+            |()| {
+                fs::rename(tmp, path).map_err(|error| format!("rename {}: {error}", path.display()))
+            },
+            || {
+                #[cfg(unix)]
+                self.sync_directory()?;
+                Ok(())
+            },
+        )
+        .map_err(|failure| self.write_failure(path, failure))
+    }
+
     fn write_atomic(&self, path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
         let tmp = path.with_extension("json.tmp");
-        aerowave_core::persistence::replace_synced(
-            || {
-                let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)
-                    .map_err(|error| format!("open {}: {error}", tmp.display()))?;
-                file.write_all(bytes).and_then(|_| file.sync_all())
-                    .map_err(|error| format!("write {}: {error}", tmp.display()))?;
-                Ok::<_, String>(())
-            },
-            |_| fs::rename(&tmp, path).map_err(|error| format!("rename {}: {error}", path.display())),
-            || self.sync_directory(),
-        ).map_err(|failure| self.write_failure(path, failure))
+        self.replace_settings_file(&tmp, path, || {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)
+                .map_err(|error| format!("open {}: {error}", tmp.display()))?;
+            file.write_all(bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(|error| format!("write {}: {error}", tmp.display()))
+        })
     }
 
     /// A failed Add must not enter memory and hitch a ride on the next save.
@@ -550,7 +654,13 @@ impl Store {
         F: FnOnce(&mut AppData),
         C: FnOnce(&mut AppData, AppData),
     {
-        self.update_checked_with(|candidate| { change(candidate); Ok(()) }, commit)
+        self.update_checked_with(
+            |candidate| {
+                change(candidate);
+                Ok(())
+            },
+            commit,
+        )
     }
 
     /// Validate and stage under the same writer lock as persistence. A rejected
@@ -570,11 +680,10 @@ impl Store {
         aerowave_core::backup::validate_live_edit(&before, &after)?;
         #[cfg(mobile)]
         aerowave_core::backup::validate_live_station_urls(&before, &after)?;
-        aerowave_core::persistence::update_with(
-            &mut staged,
-            |_| {},
+        aerowave_core::persistence::commit_candidate(
+            staged,
             |candidate| self.write_snapshot(candidate),
-            |_, candidate| {
+            |candidate| {
                 let mut data = self.data.lock().unwrap();
                 // Automatic consumption is not a user's enabled-to-disabled
                 // edit. Publish the effective previous state to callbacks so
@@ -599,7 +708,7 @@ impl Store {
         commit: C,
     ) -> Result<(AppData, PathBuf), String>
     where
-        F: FnOnce(&AppData, &PathBuf) -> Result<(), String>,
+        F: FnOnce(&AppData, &std::path::Path) -> Result<(), String>,
         C: FnOnce(&mut AppData, AppData),
     {
         let _writing = self.write_lock.lock().unwrap();
@@ -621,28 +730,39 @@ impl Store {
 
         // A restore is an explicit recovery action, but may not destroy the
         // unreadable/invalid originals that normal saves are protecting.
-        if was_blocked { self.preserve_blocked_originals()?; }
+        if was_blocked {
+            self.preserve_blocked_originals()?;
+        }
         let mut recovery = current.clone();
-        if let Some(alarms) = recovery_alarms { recovery.alarms = alarms; }
+        if let Some(alarms) = recovery_alarms {
+            recovery.alarms = alarms;
+        }
         let recovery_data = serde_json::to_value(&recovery).map_err(|e| e.to_string())?;
         #[cfg(desktop)]
         let recovery_path = {
             use aerowave_core::backup::{recovery_copy, RecoveryCopy};
-            match recovery_copy(&recovery_data, || fs::read(&self.path)
-                .map_err(|error| format!("{}: {error}", self.path.display())))? {
+            match recovery_copy(&recovery_data, || {
+                fs::read(&self.path).map_err(|error| format!("{}: {error}", self.path.display()))
+            })? {
                 RecoveryCopy::Backup(content) => self.write_recovery(content.as_bytes(), false)?,
                 RecoveryCopy::Original(bytes) => self.write_recovery(&bytes, true)?,
             }
         };
         #[cfg(mobile)]
-        let recovery_path = self.write_recovery(aerowave_core::backup::encode(&recovery_data)?.as_bytes(), false)?;
+        let recovery_path = self.write_recovery(
+            aerowave_core::backup::encode(&recovery_data)?.as_bytes(),
+            false,
+        )?;
         // The clock may move backward between restores. Record creation order
         // durably before changing either store, and never rely on file names
         // to find the latest completed recovery copy.
-        self.write_latest_recovery_pointer(&recovery_path).map_err(|e| format!(
-            "{e}. Restore stopped before changing settings or alarms. Recovery backup: {}",
-            recovery_path.display()
-        ))?;
+        self.write_latest_recovery_pointer(&recovery_path)
+            .map_err(|e| {
+                format!(
+                    "{e}. Restore stopped before changing settings or alarms. Recovery backup: {}",
+                    recovery_path.display()
+                )
+            })?;
 
         let staged_path = self.stage_snapshot(&imported).map_err(|e| format!(
             "Restore could not stage settings ({e}). Settings and alarms are unchanged. Recovery backup: {}",
@@ -677,28 +797,51 @@ impl Store {
         for original in [self.path.clone(), Self::receipts_path(&self.path)] {
             match fs::symlink_metadata(&original) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(format!("Cannot preserve {}: {error}. Restore stopped.", original.display())),
+                Err(error) => {
+                    return Err(format!(
+                        "Cannot preserve {}: {error}. Restore stopped.",
+                        original.display()
+                    ))
+                }
                 Ok(_) => {}
             }
             aerowave_core::persistence::preserve_original(
-                || fs::read(&original).map_err(|error| format!("Cannot read and preserve {}: {error}. Restore stopped.", original.display())),
+                || {
+                    fs::read(&original).map_err(|error| {
+                        format!(
+                            "Cannot read and preserve {}: {error}. Restore stopped.",
+                            original.display()
+                        )
+                    })
+                },
                 |bytes| {
                     let name = original.file_stem().unwrap_or_default().to_string_lossy();
                     let stamp = Local::now().format("%Y%m%d-%H%M%S");
                     for suffix in 0..100 {
-                        let kept = original.with_file_name(format!("{name}.before-recovery-{stamp}-{suffix}.json"));
+                        let kept = original.with_file_name(format!(
+                            "{name}.before-recovery-{stamp}-{suffix}.json"
+                        ));
                         match OpenOptions::new().write(true).create_new(true).open(&kept) {
-                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                            Err(error) => return Err(format!("Cannot preserve {}: {error}. Restore stopped.", kept.display())),
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(error) => {
+                                return Err(format!(
+                                    "Cannot preserve {}: {error}. Restore stopped.",
+                                    kept.display()
+                                ))
+                            }
                             Ok(mut file) => {
-                                file.write_all(bytes).and_then(|_| file.sync_all())
+                                file.write_all(bytes).and_then(|()| file.sync_all())
                                     .map_err(|error| format!("Cannot sync original copy {}: {error}. Restore stopped.", kept.display()))?;
+                                #[cfg(unix)]
                                 self.sync_directory()?;
                                 return Ok(());
                             }
                         }
                     }
-                    Err("Cannot choose a unique original recovery filename. Restore stopped.".into())
+                    Err(
+                        "Cannot choose a unique original recovery filename. Restore stopped."
+                            .into(),
+                    )
                 },
             )?;
         }
@@ -709,14 +852,17 @@ impl Store {
         let stamp = Local::now().format("%Y%m%d-%H%M%S");
         let kind = if raw { "raw-" } else { "" };
         for suffix in 0..100 {
-            let path = self.path.with_file_name(format!("aerowave.before-restore-{kind}{stamp}-{suffix}.json"));
+            let path = self.path.with_file_name(format!(
+                "aerowave.before-restore-{kind}{stamp}-{suffix}.json"
+            ));
             let file = OpenOptions::new().write(true).create_new(true).open(&path);
             let mut file = match file {
                 Ok(file) => file,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("Could not create recovery backup: {e}")),
             };
-            file.write_all(content).and_then(|_| file.sync_all())
+            file.write_all(content)
+                .and_then(|()| file.sync_all())
                 .map_err(|e| format!("Could not finish recovery backup {}: {e}", path.display()))?;
             return Ok(path);
         }
@@ -724,7 +870,9 @@ impl Store {
     }
 
     fn write_latest_recovery_pointer(&self, recovery_path: &std::path::Path) -> Result<(), String> {
-        let name = recovery_path.file_name().and_then(|n| n.to_str())
+        let name = recovery_path
+            .file_name()
+            .and_then(|n| n.to_str())
             .filter(|name| aerowave_core::backup::recovery_pointer_target(name).is_some())
             .ok_or_else(|| "Recovery backup name is invalid".to_string())?;
         let pointer = self.path.with_file_name("aerowave.latest-recovery");
@@ -737,16 +885,21 @@ impl Store {
                 "aerowave.latest-recovery-{}-{nonce}-{suffix}.tmp",
                 std::process::id()
             ));
-            let file = OpenOptions::new().write(true).create_new(true).open(&staged);
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staged);
             let mut file = match file {
                 Ok(file) => file,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("Could not stage recovery pointer: {e}")),
             };
-            file.write_all(name.as_bytes()).and_then(|_| file.sync_all())
+            file.write_all(name.as_bytes())
+                .and_then(|()| file.sync_all())
                 .map_err(|e| format!("Could not sync recovery pointer: {e}"))?;
             fs::rename(&staged, &pointer)
                 .map_err(|e| format!("Could not record latest recovery backup: {e}"))?;
+            #[cfg(unix)]
             self.sync_directory()?;
             return Ok(());
         }

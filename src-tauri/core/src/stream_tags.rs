@@ -24,6 +24,7 @@ enum Parser {
 impl StreamTags {
     /// Build a reader when either the response type or final URL identifies a
     /// container whose live tags we understand.
+    #[must_use]
     pub fn for_stream(content_type: &str, url: &str) -> Option<Self> {
         let mime = content_type
             .split(';')
@@ -31,20 +32,17 @@ impl StreamTags {
             .unwrap_or(content_type)
             .trim()
             .to_ascii_lowercase();
-        let path = url
-            .split(['?', '#'])
-            .next()
-            .unwrap_or(url)
-            .to_ascii_lowercase();
+        let path = url.split(['?', '#']).next().unwrap_or(url);
+        let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
         let parser = if mime.contains("ogg")
             || mime.contains("opus")
             || mime.contains("vorbis")
-            || path.ends_with(".ogg")
-            || path.ends_with(".oga")
-            || path.ends_with(".opus")
+            || extension.eq_ignore_ascii_case("ogg")
+            || extension.eq_ignore_ascii_case("oga")
+            || extension.eq_ignore_ascii_case("opus")
         {
             Parser::Ogg(OggTags::default())
-        } else if mime.contains("flac") || path.ends_with(".flac") {
+        } else if mime.contains("flac") || extension.eq_ignore_ascii_case("flac") {
             Parser::Flac(FlacTags::default())
         } else {
             return None;
@@ -63,6 +61,7 @@ impl StreamTags {
 
     /// The first container header has said all it can say. Probes may stop at
     /// this point; the relay keeps the reader alive for later chained headers.
+    #[must_use]
     pub fn initial_done(&self) -> bool {
         match &self.parser {
             Parser::Ogg(parser) => parser.initial_done,
@@ -170,9 +169,9 @@ impl OggTags {
                         if discard_packet {
                             discard_packet = false;
                         } else if !packet.too_large {
-                            if let Some(update) = ogg_packet_title(&packet.bytes) {
+                            if let Some(comments) = ogg_comments(&packet.bytes) {
                                 saw_comments = true;
-                                if let Some(update) = update {
+                                if let Some(update) = title_from_comments(comments) {
                                     updates.push(update);
                                 }
                             }
@@ -190,15 +189,10 @@ impl OggTags {
     }
 }
 
-fn ogg_packet_title(packet: &[u8]) -> Option<Option<String>> {
-    let comments = if packet.starts_with(b"OpusTags") {
-        Some(&packet[8..])
-    } else if packet.starts_with(b"\x03vorbis") {
-        Some(&packet[7..])
-    } else {
-        None
-    }?;
-    Some(title_from_comments(comments))
+fn ogg_comments(packet: &[u8]) -> Option<&[u8]> {
+    packet
+        .strip_prefix(b"OpusTags")
+        .or_else(|| packet.strip_prefix(b"\x03vorbis"))
 }
 
 enum FlacMode {
@@ -252,7 +246,7 @@ impl FlacTags {
                     let first = self.input[at + 4];
                     let length = be24(&self.input[at + 5..at + 8]);
                     if first & 0x7f != 0 || length != 34 {
-                        self.input.drain(..at + 1);
+                        self.input.drain(..=at);
                         continue;
                     }
                     self.input.drain(..at + 4);
@@ -396,11 +390,23 @@ mod tests {
     fn comments(fields: &[&str]) -> Vec<u8> {
         let vendor = b"Aerowave fixture";
         let mut out = Vec::new();
-        out.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        out.extend_from_slice(
+            &u32::try_from(vendor.len())
+                .expect("comment fixture length fits u32")
+                .to_le_bytes(),
+        );
         out.extend_from_slice(vendor);
-        out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+        out.extend_from_slice(
+            &u32::try_from(fields.len())
+                .expect("comment fixture length fits u32")
+                .to_le_bytes(),
+        );
         for field in fields {
-            out.extend_from_slice(&(field.len() as u32).to_le_bytes());
+            out.extend_from_slice(
+                &u32::try_from(field.len())
+                    .expect("comment fixture length fits u32")
+                    .to_le_bytes(),
+            );
             out.extend_from_slice(field.as_bytes());
         }
         out
@@ -408,14 +414,14 @@ mod tests {
 
     fn ogg_page(serial: u32, sequence: u32, packet: &[u8]) -> Vec<u8> {
         let mut laces = vec![255; packet.len() / 255];
-        laces.push((packet.len() % 255) as u8);
+        laces.push(u8::try_from(packet.len() % 255).expect("Ogg lace remainder fits u8"));
         let mut out = vec![0; 27];
         out[..4].copy_from_slice(b"OggS");
         out[4] = 0;
         out[5] = if sequence == 0 { 2 } else { 0 };
         out[14..18].copy_from_slice(&serial.to_le_bytes());
         out[18..22].copy_from_slice(&sequence.to_le_bytes());
-        out[26] = laces.len() as u8;
+        out[26] = u8::try_from(laces.len()).expect("fixture has at most 255 laces");
         out.extend_from_slice(&laces);
         out.extend_from_slice(packet);
         out
@@ -432,7 +438,7 @@ mod tests {
             let remainder = if ends_here { left % 255 } else { 0 };
             let mut laces = vec![255; full_segments];
             if ends_here {
-                laces.push(remainder as u8);
+                laces.push(u8::try_from(remainder).expect("Ogg lace remainder fits u8"));
             }
             let body_len: usize = laces.iter().map(|&lace| lace as usize).sum();
             let mut page = vec![0; 27];
@@ -440,7 +446,7 @@ mod tests {
             page[5] = if sequence == 0 { 2 } else { 1 };
             page[14..18].copy_from_slice(&serial.to_le_bytes());
             page[18..22].copy_from_slice(&sequence.to_le_bytes());
-            page[26] = laces.len() as u8;
+            page[26] = u8::try_from(laces.len()).expect("fixture has at most 255 laces");
             page.extend(laces);
             page.extend_from_slice(&packet[at..at + body_len]);
             out.push(page);
@@ -479,9 +485,9 @@ mod tests {
         if let Some(fields) = fields {
             let body = comments(fields);
             out.push(0x80 | 4);
-            out.push(((body.len() >> 16) & 0xff) as u8);
-            out.push(((body.len() >> 8) & 0xff) as u8);
-            out.push((body.len() & 0xff) as u8);
+            assert!(body.len() < 1 << 24, "fixture fits in the FLAC block size");
+            let size = u32::try_from(body.len()).unwrap().to_be_bytes();
+            out.extend_from_slice(&size[1..]);
             out.extend(body);
         }
         out
@@ -554,7 +560,7 @@ mod tests {
     #[test]
     fn a_flac_stream_without_comments_finishes_initial_metadata() {
         let mut tags = StreamTags::for_stream("audio/flac", "https://x/live").unwrap();
-        assert!(tags.push(&flac(None)).is_empty());
+        assert_eq!(tags.push(&flac(None)), Vec::<String>::new());
         assert!(tags.initial_done());
     }
 
@@ -586,7 +592,11 @@ mod tests {
     fn interleaved_serial_does_not_discard_a_partial_comment_packet() {
         let mut packet = b"OpusTags".to_vec();
         let vendor = vec![b'x'; 70_000];
-        packet.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        packet.extend_from_slice(
+            &u32::try_from(vendor.len())
+                .expect("comment fixture length fits u32")
+                .to_le_bytes(),
+        );
         packet.extend_from_slice(&vendor);
         packet.extend_from_slice(&1u32.to_le_bytes());
         packet.extend_from_slice(&7u32.to_le_bytes());
@@ -614,7 +624,11 @@ mod tests {
     fn a_missing_ogg_page_discards_its_partial_packet_and_recovers() {
         let mut packet = b"OpusTags".to_vec();
         let vendor = vec![b'x'; 70_000];
-        packet.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        packet.extend_from_slice(
+            &u32::try_from(vendor.len())
+                .expect("comment fixture length fits u32")
+                .to_le_bytes(),
+        );
         packet.extend_from_slice(&vendor);
         packet.extend_from_slice(&1u32.to_le_bytes());
         packet.extend_from_slice(&7u32.to_le_bytes());

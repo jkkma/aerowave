@@ -4,6 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use url::Url;
 
 /// Reject local, special-use and multicast addresses before connecting.
+#[must_use]
 pub fn is_public_address(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -32,6 +33,7 @@ pub fn is_public_address(ip: &IpAddr) -> bool {
 
 /// Literal addresses bypass a client's DNS resolver, so both the initial URL
 /// and every redirect must pass this check as well as DNS validation.
+#[must_use]
 pub fn public_http_destination_allowed(scheme: &str, host: &str) -> bool {
     if !matches!(scheme, "http" | "https") || host.is_empty() {
         return false;
@@ -45,6 +47,7 @@ pub fn public_http_destination_allowed(scheme: &str, host: &str) -> bool {
 }
 
 /// Reject mixed DNS answers too: the connector can choose any returned IP.
+#[must_use]
 pub fn public_addresses(addrs: &[SocketAddr]) -> bool {
     !addrs.is_empty() && addrs.iter().all(|addr| is_public_address(&addr.ip()))
 }
@@ -86,6 +89,11 @@ impl StationNetwork {
 
     /// Once a chain reaches a public broadcaster, keep all its later hops
     /// public, including a retry using a different transport.
+    ///
+    /// # Errors
+    ///
+    /// Rejects URLs that lack a host, use a scheme other than HTTP(S), or
+    /// lead a public station to a private destination.
     pub fn admit(&mut self, url: &Url) -> Result<(), &'static str> {
         let host = url.host_str().ok_or("that station URL has no host")?;
         if !matches!(url.scheme(), "http" | "https") {
@@ -101,6 +109,7 @@ impl StationNetwork {
         Ok(())
     }
 
+    #[must_use]
     pub fn addresses_allowed(self, addrs: &[SocketAddr]) -> bool {
         match self {
             Self::Lan => !addrs.is_empty() && addrs.iter().all(|addr| lan_address(addr.ip())),
@@ -119,7 +128,7 @@ fn explicit_lan_host(host: &str) -> bool {
     // hostname, a private DNS answer cannot opt the source into LAN access.
     !name.contains('.')
         || name.ends_with(".localhost")
-        || name.ends_with(".local")
+        || matches!(name.rsplit_once('.'), Some((_, "local")))
         || name.ends_with(".home.arpa")
 }
 
@@ -211,7 +220,10 @@ mod tests {
 
     #[test]
     fn artwork_initial_and_redirect_destinations_use_the_same_public_rule() {
-        assert!(public_http_destination_allowed("https", "images.example.com"));
+        assert!(public_http_destination_allowed(
+            "https",
+            "images.example.com"
+        ));
         for private_target in ["127.0.0.1", "169.254.169.254", "radio.localhost"] {
             assert!(!public_http_destination_allowed("http", private_target));
             assert!(!public_http_destination_allowed("https", private_target));

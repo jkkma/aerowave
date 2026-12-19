@@ -7,7 +7,7 @@ mod android_audio_models;
 use android_audio_models::AlarmState;
 use serde_json::{json, Value};
 
-fn native_state(permissions: Value) -> Value {
+fn native_state(permissions: &Value) -> Value {
     json!({
         "initialized": true,
         "revision": 7,
@@ -21,7 +21,7 @@ fn native_state(permissions: Value) -> Value {
 
 #[test]
 fn permission_snapshot_survives_the_production_bridge_model() {
-    let native = native_state(json!({
+    let native = native_state(&json!({
         "exact": "granted",
         "notifications": "granted",
         "alarmChannel": "high",
@@ -47,7 +47,7 @@ fn permission_snapshot_survives_the_production_bridge_model() {
 
 #[test]
 fn older_permission_snapshot_keeps_unavailable_checks_unknown() {
-    let older = native_state(json!({
+    let older = native_state(&json!({
         "exact": "granted",
         "notifications": "granted",
         "fullScreen": "notRequired",
@@ -65,16 +65,19 @@ fn older_permission_snapshot_keeps_unavailable_checks_unknown() {
     assert_eq!(permissions["alarmScreenOverlay"], "unknown");
     assert_eq!(permissions["dnd"]["access"], "unknown");
     for field in [
-        "active", "alarmBypass", "fullScreenSuppressed", "alarmsAllowed", "mediaAllowed",
+        "active",
+        "alarmBypass",
+        "fullScreenSuppressed",
+        "alarmsAllowed",
+        "mediaAllowed",
     ] {
         assert!(permissions["dnd"][field].is_null(), "{field}");
     }
 }
 
-
 #[test]
 fn media_readiness_snapshot_survives_the_production_bridge_model() {
-    let mut native = native_state(json!({
+    let mut native = native_state(&json!({
         "exact": "granted",
         "notifications": "granted",
         "fullScreen": "notRequired",
@@ -98,7 +101,7 @@ fn media_readiness_snapshot_survives_the_production_bridge_model() {
 #[test]
 fn older_and_null_audio_snapshots_remain_unknown_in_the_webview() {
     for audio in [None, Some(Value::Null)] {
-        let mut native = native_state(json!({
+        let mut native = native_state(&json!({
             "exact": "granted", "notifications": "granted",
             "fullScreen": "notRequired", "batteryOptimized": false
         }));
@@ -113,10 +116,13 @@ fn older_and_null_audio_snapshots_remain_unknown_in_the_webview() {
 
 #[test]
 fn missing_and_null_audio_checks_do_not_become_zero_or_unmuted() {
-    for audio in [json!({}), json!({
-        "mediaVolume": null, "mediaVolumeMax": null, "mediaMuted": null, "outputs": null
-    })] {
-        let mut native = native_state(json!({
+    for audio in [
+        json!({}),
+        json!({
+            "mediaVolume": null, "mediaVolumeMax": null, "mediaMuted": null, "outputs": null
+        }),
+    ] {
+        let mut native = native_state(&json!({
             "exact": "granted", "notifications": "granted",
             "fullScreen": "notRequired", "batteryOptimized": false
         }));
@@ -131,7 +137,7 @@ fn missing_and_null_audio_checks_do_not_become_zero_or_unmuted() {
 
 #[test]
 fn empty_device_inventory_stays_distinct_from_an_unavailable_inventory() {
-    let mut native = native_state(json!({
+    let mut native = native_state(&json!({
         "exact": "granted", "notifications": "granted",
         "fullScreen": "notRequired", "batteryOptimized": false
     }));

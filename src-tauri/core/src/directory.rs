@@ -32,12 +32,13 @@ impl DirectoryPageWindow {
     /// A next request can advance only while this page was full and the offset
     /// cap has not been reached. In particular, a full page at the cap must not
     /// invite the caller to request the same clamped page forever.
+    #[must_use]
     pub fn has_more(self, offered: u32) -> bool {
-        offered >= self.limit
-            && self.offset.saturating_add(offered) <= DIRECTORY_MAX_OFFSET
+        offered >= self.limit && self.offset.saturating_add(offered) <= DIRECTORY_MAX_OFFSET
     }
 }
 
+#[must_use]
 pub fn directory_page_window(limit: u32, offset: u32) -> DirectoryPageWindow {
     DirectoryPageWindow {
         limit: limit.clamp(1, 100),
@@ -53,6 +54,7 @@ pub struct DirectoryTagFilter {
     pub exact: bool,
 }
 
+#[must_use]
 pub fn exact_tag_filter(raw: &str) -> Option<DirectoryTagFilter> {
     let value = raw.trim();
     (!value.is_empty()).then(|| DirectoryTagFilter {
@@ -70,6 +72,7 @@ pub enum DirectoryFailure {
     Json,
 }
 
+#[must_use]
 pub fn directory_failure_forgets_mirror(failure: DirectoryFailure) -> bool {
     match failure {
         DirectoryFailure::Request | DirectoryFailure::Body | DirectoryFailure::Json => true,
@@ -83,6 +86,7 @@ pub fn directory_failure_forgets_mirror(failure: DirectoryFailure) -> bool {
 /// Being a plain hostname is not enough. `127.0.0.1` and `localhost` are both
 /// plain hostnames, so a mirror list or a redirect naming them would otherwise
 /// turn a directory request into one aimed at this machine.
+#[must_use]
 pub fn is_directory_host(name: &str, domain: &str) -> bool {
     if !is_hostname(name) || domain.is_empty() {
         return false;
@@ -92,7 +96,7 @@ pub fn is_directory_host(name: &str, domain: &str) -> bool {
     name == domain
         || name
             .strip_suffix(&domain)
-            .map_or(false, |rest| rest.ends_with('.'))
+            .is_some_and(|rest| rest.ends_with('.'))
 }
 
 /// Valid mirror names under `domain`, once each and in the order the
@@ -125,16 +129,16 @@ where
 /// Choose from an already ordered mirror list, avoiding the failed host when
 /// another one is available. An empty discovery on a retry keeps the previous
 /// host: a temporary failure to list mirrors must not invent a second server.
+#[must_use]
 pub fn select_directory_host(
     candidates: &[String],
     failed_host: Option<&str>,
     fallback_host: &str,
 ) -> String {
-    if let Some(candidate) = candidates.iter().find(|candidate| {
-        failed_host
-            .map(|failed| !candidate.eq_ignore_ascii_case(failed))
-            .unwrap_or(true)
-    }) {
+    if let Some(candidate) = candidates
+        .iter()
+        .find(|candidate| failed_host.is_none_or(|failed| !candidate.eq_ignore_ascii_case(failed)))
+    {
         return candidate.clone();
     }
     candidates
@@ -147,7 +151,8 @@ pub fn select_directory_host(
 /// Collapse a directory name onto one line and cap it at `max` characters.
 ///
 /// Control characters are turned into spaces rather than dropped: a name sent
-/// as "Jazz\nFM" is two words, not "JazzFM".
+/// as "Jazz\nFM" is two words, not "`JazzFM`".
+#[must_use]
 pub fn clean_name(raw: &str, max: usize) -> String {
     let flattened: String = raw
         .chars()
@@ -162,7 +167,12 @@ pub fn clean_name(raw: &str, max: usize) -> String {
     }
     // By characters, not bytes: half of a multi-byte character is not a name.
     if out.chars().count() > max {
-        out = out.chars().take(max).collect::<String>().trim_end().to_string();
+        out = out
+            .chars()
+            .take(max)
+            .collect::<String>()
+            .trim_end()
+            .to_string();
     }
     out
 }
@@ -176,6 +186,7 @@ pub struct DirectoryNameSearch {
 }
 
 impl DirectoryNameSearch {
+    #[must_use]
     pub fn new(raw: &str) -> Self {
         let name = clean_name(raw, usize::MAX);
         let phrase = name.contains(' ').then(|| fold_directory_name(&name));
@@ -193,12 +204,14 @@ impl DirectoryNameSearch {
         Self { pattern, phrase }
     }
 
+    #[must_use]
     pub fn checks_phrase(&self) -> bool {
         self.phrase.is_some()
     }
 
+    #[must_use]
     pub fn matches(&self, name: &str) -> bool {
-        self.phrase.as_ref().map_or(true, |phrase| {
+        self.phrase.as_ref().is_none_or(|phrase| {
             fold_directory_name(&clean_name(name, usize::MAX)).contains(phrase)
         })
     }
@@ -217,6 +230,7 @@ fn fold_directory_name(name: &str) -> String {
 /// Bare years are skipped where there is anything else - the directory is
 /// full of stations tagged "1930,1940,1950,...,jazz", and the genre eleven
 /// entries along says far more than the decade at the front.
+#[must_use]
 pub fn first_tag(raw: &str, max: usize) -> String {
     let mut fallback = String::new();
     for tag in raw.split(',').map(|tag| clean_name(tag, max)) {
@@ -235,15 +249,15 @@ pub fn first_tag(raw: &str, max: usize) -> String {
 
 /// The stream a directory entry stands for, preferring the address the
 /// directory has already followed: two submissions that reach the same stream
-/// through different playlists are one station. Anything that is not http(s)
-/// - a `file:` entry, or a scheme the media element has never heard of - is
-/// refused rather than kept as a station that can only ever fail.
+/// through different playlists are one station. Only HTTP(S) addresses qualify.
+#[must_use]
 pub fn playable_url(url: &str, resolved: &str) -> Option<String> {
     first_http_url([resolved, url])
 }
 
 pub const MAX_STATION_ARTWORK_URLS: usize = 8;
 
+#[must_use]
 pub fn is_station_artwork_url(address: &str) -> bool {
     address.len() <= 4096 && parse_http_url(address).is_some()
 }
@@ -253,8 +267,7 @@ pub fn station_artwork_urls<'a>(addresses: impl IntoIterator<Item = &'a str>) ->
     let mut urls = Vec::new();
     for address in addresses {
         let address = address.trim();
-        if is_station_artwork_url(address) && !urls.iter().any(|url| url == address)
-        {
+        if is_station_artwork_url(address) && !urls.iter().any(|url| url == address) {
             urls.push(address.to_owned());
             if urls.len() == MAX_STATION_ARTWORK_URLS {
                 break;
@@ -272,20 +285,28 @@ pub fn station_artwork_urls<'a>(addresses: impl IntoIterator<Item = &'a str>) ->
 /// checked. The submitted address is what the broadcaster published, and the
 /// player follows its playlist or redirect afresh each time. The resolved form
 /// stands in only when the submitted one is not a valid HTTP(S) URL.
+#[must_use]
 pub fn listen_url(url: &str, resolved: &str) -> Option<String> {
     let address = url.trim();
     if let Some(parsed) = parse_http_url(address) {
         // A directory entry cannot grant the LAN access reserved for a URL
         // the listener entered. Playback still checks DNS and every hop.
-        return StationNetwork::Public.admit(&parsed).ok().map(|()| address.to_string());
+        return StationNetwork::Public
+            .admit(&parsed)
+            .ok()
+            .map(|()| address.to_string());
     }
     resolved_directory_url(resolved)
 }
 
+#[must_use]
 pub fn resolved_directory_url(resolved: &str) -> Option<String> {
     let address = resolved.trim();
     let parsed = parse_http_url(address)?;
-    StationNetwork::Public.admit(&parsed).ok().map(|()| address.to_string())
+    StationNetwork::Public
+        .admit(&parsed)
+        .ok()
+        .map(|()| address.to_string())
 }
 
 fn parse_http_url(address: &str) -> Option<url::Url> {
@@ -295,7 +316,7 @@ fn parse_http_url(address: &str) -> Option<url::Url> {
         && scheme.eq_ignore_ascii_case(parsed.scheme())
         && parsed.host_str().is_some()
         && !address.chars().any(char::is_control))
-        .then_some(parsed)
+    .then_some(parsed)
 }
 
 fn first_http_url(candidates: [&str; 2]) -> Option<String> {
@@ -311,6 +332,7 @@ fn first_http_url(candidates: [&str; 2]) -> Option<String> {
 
 /// Is this an ISO 3166-1 alpha-2 country code? Anything else is refused
 /// rather than passed to the directory as a filter it would have to guess at.
+#[must_use]
 pub fn is_country_code(code: &str) -> bool {
     code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic())
 }
@@ -318,6 +340,7 @@ pub fn is_country_code(code: &str) -> bool {
 /// How a country name sorts. The directory calls a good few of them "The
 /// ..." - a list where a fifth of the world files under T is no use to
 /// anybody looking for one.
+#[must_use]
 pub fn sort_key(name: &str) -> String {
     let lower = name.to_lowercase();
     lower.strip_prefix("the ").unwrap_or(&lower).to_string()
@@ -331,6 +354,7 @@ pub fn sort_key(name: &str) -> String {
 /// labelled `text/html`, `application/octet-stream` and worse. The bytes
 /// themselves are not so easily wrong - and something that is not an image
 /// must not be handed to the webview as one.
+#[must_use]
 pub fn image_kind(bytes: &[u8]) -> Option<&'static str> {
     const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     const JPEG: [u8; 3] = [0xff, 0xd8, 0xff];
@@ -374,7 +398,7 @@ pub fn image_kind(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Formats sent to WebView2. Inspect the payload because favicon hosts
+/// Formats sent to `WebView2`. Inspect the payload because favicon hosts
 /// frequently serve generic, missing or inaccurate Content-Type headers.
 pub fn windows_station_image_kind(bytes: &[u8]) -> Option<&'static str> {
     if let Some(kind) = image_kind(bytes).filter(|kind| *kind != "image/svg+xml") {
@@ -409,14 +433,12 @@ pub fn windows_station_image_kind(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn decode_svg_utf16(
-    payload: &[u8],
-    to_u16: fn([u8; 2]) -> u16,
-) -> Option<String> {
-    if payload.len() % 2 != 0 {
+fn decode_svg_utf16(payload: &[u8], to_u16: fn([u8; 2]) -> u16) -> Option<String> {
+    let (words, remainder) = payload.as_chunks::<2>();
+    if !remainder.is_empty() {
         return None;
     }
-    let words: Vec<_> = payload.chunks_exact(2).map(|word| to_u16([word[0], word[1]])).collect();
+    let words: Vec<_> = words.iter().copied().map(to_u16).collect();
     String::from_utf16(&words).ok()
 }
 
@@ -428,7 +450,9 @@ fn is_avif(bytes: &[u8]) -> bool {
     }
     let size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
     let (offset, size) = if size == 1 {
-        let Some(extended) = bytes.get(8..16) else { return false };
+        let Some(extended) = bytes.get(8..16) else {
+            return false;
+        };
         let Ok(size) = usize::try_from(u64::from_be_bytes(extended.try_into().unwrap())) else {
             return false;
         };
@@ -436,18 +460,22 @@ fn is_avif(bytes: &[u8]) -> bool {
     } else {
         (8, size)
     };
-    let Some(brands) = bytes.get(offset..size) else { return false };
-    if brands.len() < 8 || brands.len() % 4 != 0 {
+    let Some(brands) = bytes.get(offset..size) else {
+        return false;
+    };
+    if brands.len() < 8 {
         return false;
     }
-    let is_brand = |value: &[u8]| matches!(value, b"avif" | b"avis");
-    is_brand(&brands[..4]) || brands[8..].chunks_exact(4).any(is_brand)
+    let (brands, remainder) = brands.as_chunks::<4>();
+    let is_brand = |value: &[u8; 4]| matches!(value, b"avif" | b"avis");
+    remainder.is_empty() && (is_brand(&brands[0]) || brands[2..].iter().any(is_brand))
 }
 
 /// Is this a plain hostname, and so safe to build an API URL out of?
 ///
 /// The mirror list is fetched over the network, and a name carrying a slash
 /// or a scheme would let whatever served it decide which URL this app calls.
+#[must_use]
 pub fn is_hostname(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 253
@@ -470,11 +498,15 @@ pub fn is_hostname(name: &str) -> bool {
 ///
 /// The host folds ASCII case. The path, userinfo and query can distinguish
 /// streams on the same server, so retain their case.
+#[must_use]
 pub fn stream_key(url: &str) -> String {
     let url = url.trim();
     let (address, suffix) = url.split_at(url.find(['?', '#']).unwrap_or(url.len()));
-    let bare = address.split_once("://")
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+    let bare = address
+        .split_once("://")
+        .filter(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        })
         .map_or(address, |(_, rest)| rest);
     let (authority, path) = bare.split_at(bare.find(['/', '\\']).unwrap_or(bare.len()));
     let (userinfo, host) = authority.split_at(authority.rfind('@').map_or(0, |at| at + 1));
@@ -507,39 +539,60 @@ fn fold_percent_escapes(component: &str) -> Cow<'_, str> {
 
 /// Both URLs can establish identity. Directory checks can add a rotating
 /// selector to the resolved address of two otherwise identical submissions.
+#[must_use]
 pub fn directory_stream_keys(url: &str, resolved_url: &str, exact: bool) -> (String, String) {
-    let key = if exact { directory_endpoint_key } else { stream_key };
+    let key = if exact {
+        directory_endpoint_key
+    } else {
+        stream_key
+    };
     (key(url), key(resolved_url))
 }
 
 /// The same endpoint can be written with an uppercase host or an omitted root
 /// slash. The scheme and the complete request target distinguish endpoints.
+#[must_use]
 pub fn directory_endpoint_key(url: &str) -> String {
     let url = url.trim();
     let (scheme, rest) = match url.split_once("://") {
-        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") => (scheme, rest),
+        Some((scheme, rest))
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+        {
+            (scheme, rest)
+        }
         _ => return url.to_string(),
     };
     let (address, suffix) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
     let (authority, path) = address.split_at(address.find(['/', '\\']).unwrap_or(address.len()));
     let (userinfo, host) = authority.split_at(authority.rfind('@').map_or(0, |at| at + 1));
     let path = if path.is_empty() { "/" } else { path };
-    format!("{}://{userinfo}{}{path}{suffix}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase())
+    format!(
+        "{}://{userinfo}{}{path}{suffix}",
+        scheme.to_ascii_lowercase(),
+        host.to_ascii_lowercase()
+    )
 }
 
 pub const MAX_DIRECTORY_UUIDS: usize = 256;
 
+#[must_use]
 pub fn directory_station_uuid(value: &str) -> Option<String> {
     let value = value.trim();
-    (value.len() == 36 && value.bytes().enumerate().all(|(i, byte)| {
-        if matches!(i, 8 | 13 | 18 | 23) { byte == b'-' } else { byte.is_ascii_hexdigit() }
-    }))
+    (value.len() == 36
+        && value.bytes().enumerate().all(|(i, byte)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        }))
     .then(|| value.to_ascii_lowercase())
 }
 
 pub fn directory_station_uuids<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut seen = HashSet::new();
-    values.into_iter()
+    values
+        .into_iter()
         .filter_map(directory_station_uuid)
         .filter(|uuid| seen.insert(uuid.clone()))
         .take(MAX_DIRECTORY_UUIDS)
@@ -562,7 +615,12 @@ impl<'a> DirectoryStreamGroups<'a> {
         self.add_with_uuid(submitted, resolved, None)
     }
 
-    pub fn add_with_uuid(&mut self, submitted: &'a str, resolved: &'a str, uuid: Option<&'a str>) -> usize {
+    pub fn add_with_uuid(
+        &mut self,
+        submitted: &'a str,
+        resolved: &'a str,
+        uuid: Option<&'a str>,
+    ) -> usize {
         let submitted = self.index(submitted);
         if !resolved.is_empty() {
             let resolved = self.index(resolved);
@@ -601,6 +659,7 @@ impl<'a> DirectoryStreamGroups<'a> {
         index
     }
 
+    #[must_use]
     pub fn count(&self) -> u32 {
         self.count
     }
@@ -613,6 +672,7 @@ pub struct DirectoryStreamIdentity {
 }
 
 /// The current identifier used for a new save.
+#[must_use]
 pub fn directory_stream_id(url: &str, resolved_url: &str) -> Option<String> {
     directory_stream_identity(url, resolved_url).map(|identity| identity.id)
 }
@@ -620,9 +680,14 @@ pub fn directory_stream_id(url: &str, resolved_url: &str) -> Option<String> {
 /// Remember a directory match without retaining its checked URL. A permanent
 /// query selector can identify a stream, while a changed signature produces
 /// a different identity and leaves the submitted tuning URL usable.
+#[must_use]
 pub fn directory_stream_identity(url: &str, resolved_url: &str) -> Option<DirectoryStreamIdentity> {
     let submitted = parse_http_url(url)?;
-    let address = if resolved_url.is_empty() { url } else { resolved_url };
+    let address = if resolved_url.is_empty() {
+        url
+    } else {
+        resolved_url
+    };
     let resolved = parse_http_url(address)?;
     // A selector on the submitted wrapper can lead to a stable stream URL.
     // Keep that identity while avoiding anything that requires credentials.
@@ -646,7 +711,10 @@ pub fn directory_stream_identity(url: &str, resolved_url: &str) -> Option<Direct
     if !path.bytes().any(|byte| byte.is_ascii_alphabetic()) {
         legacy_ids.push(format!("{:x}", Sha256::digest(&key)));
         if let Some((authority, query)) = root_query.filter(|_| !address.contains(['/', '\\'])) {
-            legacy_ids.push(format!("{:x}", Sha256::digest(format!("{authority}/?{query}"))));
+            legacy_ids.push(format!(
+                "{:x}",
+                Sha256::digest(format!("{authority}/?{query}"))
+            ));
         }
     }
     Some(DirectoryStreamIdentity {
@@ -655,9 +723,13 @@ pub fn directory_stream_identity(url: &str, resolved_url: &str) -> Option<Direct
     })
 }
 
+#[must_use]
 pub fn is_directory_stream_id(value: &str) -> bool {
     let value = value.strip_prefix("v2:").unwrap_or(value);
-    value.len() == 64 && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -669,6 +741,7 @@ pub struct ArtQueryUrls {
 /// Query the submitted and resolved URLs as saved before trying their other
 /// HTTP scheme. The directory's by-URL search is literal even though these
 /// two schemes identify the same stream for artwork matching.
+#[must_use]
 pub fn art_query_urls(url: &str, resolved_url: &str) -> ArtQueryUrls {
     let mut exact = Vec::new();
     for candidate in [url.trim(), resolved_url.trim()] {
@@ -744,8 +817,9 @@ pub struct DirectoryTagBucket {
 /// Keep the busiest genres and an existing selected genre, then alphabetize.
 /// Omission means zero to the dropdown, so a positive selected bucket must
 /// survive the display limit even when it is less popular than the others.
-pub fn directory_tag_buckets(
-    counts: HashMap<String, u32>,
+#[must_use]
+pub fn directory_tag_buckets<S: std::hash::BuildHasher>(
+    counts: HashMap<String, u32, S>,
     limit: usize,
     retained_tag: &str,
 ) -> Vec<DirectoryTagBucket> {
@@ -758,7 +832,11 @@ pub fn directory_tag_buckets(
         })
         .filter(|tag| !tag.name.is_empty())
         .collect();
-    tags.sort_by(|a, b| b.stations.cmp(&a.stations).then_with(|| a.value.cmp(&b.value)));
+    tags.sort_by(|a, b| {
+        b.stations
+            .cmp(&a.stations)
+            .then_with(|| a.value.cmp(&b.value))
+    });
     let retained = tags
         .iter()
         .position(|tag| tag.value == retained_tag.trim())
@@ -786,18 +864,29 @@ pub fn tally_directory_facets_with_uuids<'a>(
     entries: impl IntoIterator<Item = (DirectoryFacetEntry<'a>, Option<&'a str>)>,
     exact: bool,
 ) -> DirectoryFacetTally {
-    let entries: Vec<_> = entries.into_iter().filter_map(|(entry, uuid)| {
-        let url = listen_url(entry.url, entry.resolved_url)?;
-        if clean_name(entry.name, 60).is_empty() { return None; }
-        let resolved_url = resolved_directory_url(entry.resolved_url).unwrap_or_default();
-        let keys = directory_stream_keys(&url, &resolved_url, exact);
-        let uuid = if exact { uuid.and_then(directory_station_uuid) } else { None };
-        Some((entry, keys, uuid))
-    }).collect();
+    let entries: Vec<_> = entries
+        .into_iter()
+        .filter_map(|(entry, uuid)| {
+            let url = listen_url(entry.url, entry.resolved_url)?;
+            if clean_name(entry.name, 60).is_empty() {
+                return None;
+            }
+            let resolved_url = resolved_directory_url(entry.resolved_url).unwrap_or_default();
+            let keys = directory_stream_keys(&url, &resolved_url, exact);
+            let uuid = if exact {
+                uuid.and_then(directory_station_uuid)
+            } else {
+                None
+            };
+            Some((entry, keys, uuid))
+        })
+        .collect();
     let mut tags = HashMap::<&str, DirectoryStreamGroups<'_>>::new();
     let mut countries = HashMap::<String, (String, DirectoryStreamGroups<'_>)>::new();
-    let mut codecs: [_; DIRECTORY_CODECS.len()] = std::array::from_fn(|_| DirectoryStreamGroups::default());
-    let mut bitrates: [_; BITRATE_BANDS.len()] = std::array::from_fn(|_| DirectoryStreamGroups::default());
+    let mut codecs: [_; DIRECTORY_CODECS.len()] =
+        std::array::from_fn(|_| DirectoryStreamGroups::default());
+    let mut bitrates: [_; BITRATE_BANDS.len()] =
+        std::array::from_fn(|_| DirectoryStreamGroups::default());
 
     for (entry, (submitted, resolved), uuid) in &entries {
         let uuid = uuid.as_deref();
@@ -814,21 +903,32 @@ pub fn tally_directory_facets_with_uuids<'a>(
         for tag in entry.tags.split(',') {
             let value = tag.trim();
             if !value.is_empty() {
-                tags.entry(value).or_default().add_with_uuid(submitted, resolved, uuid);
+                tags.entry(value)
+                    .or_default()
+                    .add_with_uuid(submitted, resolved, uuid);
             }
         }
 
         let code = clean_name(entry.country_code, 2).to_ascii_uppercase();
         let name = clean_name(entry.country_name, 60);
         if is_country_code(&code) && !name.is_empty() {
-            countries.entry(code).or_insert_with(|| (name, DirectoryStreamGroups::default()))
-                .1.add_with_uuid(submitted, resolved, uuid);
+            countries
+                .entry(code)
+                .or_insert_with(|| (name, DirectoryStreamGroups::default()))
+                .1
+                .add_with_uuid(submitted, resolved, uuid);
         }
     }
 
     DirectoryFacetTally {
-        tags: tags.into_iter().map(|(tag, groups)| (tag.to_string(), groups.count())).collect(),
-        countries: countries.into_iter().map(|(code, (name, groups))| (code, (name, groups.count()))).collect(),
+        tags: tags
+            .into_iter()
+            .map(|(tag, groups)| (tag.to_string(), groups.count()))
+            .collect(),
+        countries: countries
+            .into_iter()
+            .map(|(code, (name, groups))| (code, (name, groups.count())))
+            .collect(),
         codecs: codecs.iter().map(DirectoryStreamGroups::count).collect(),
         bitrates: bitrates.iter().map(DirectoryStreamGroups::count).collect(),
     }
@@ -842,6 +942,7 @@ pub fn tally_directory_facets_with_uuids<'a>(
 /// stream, or vice versa; matching only the preferred form would miss that
 /// identity. Names and homepages are deliberately absent from this rule: two
 /// unrelated broadcasters routinely share either one.
+#[must_use]
 pub fn stream_matches(
     entry_url: &str,
     entry_resolved: &str,
@@ -887,23 +988,60 @@ pub struct BitrateBand {
 /// directory stores for a station it has no bitrate for at all - unreported is
 /// not the same as low, and only "any bitrate" keeps those.
 pub const BITRATE_BANDS: [BitrateBand; 9] = [
-    BitrateBand { key: "low", min: 1, max: 47 },
-    BitrateBand { key: "48", min: 48, max: 48 },
-    BitrateBand { key: "64", min: 64, max: 64 },
-    BitrateBand { key: "96", min: 96, max: 96 },
-    BitrateBand { key: "128", min: 128, max: 128 },
-    BitrateBand { key: "192", min: 192, max: 192 },
-    BitrateBand { key: "256", min: 256, max: 256 },
-    BitrateBand { key: "320", min: 320, max: 320 },
+    BitrateBand {
+        key: "low",
+        min: 1,
+        max: 47,
+    },
+    BitrateBand {
+        key: "48",
+        min: 48,
+        max: 48,
+    },
+    BitrateBand {
+        key: "64",
+        min: 64,
+        max: 64,
+    },
+    BitrateBand {
+        key: "96",
+        min: 96,
+        max: 96,
+    },
+    BitrateBand {
+        key: "128",
+        min: 128,
+        max: 128,
+    },
+    BitrateBand {
+        key: "192",
+        min: 192,
+        max: 192,
+    },
+    BitrateBand {
+        key: "256",
+        min: 256,
+        max: 256,
+    },
+    BitrateBand {
+        key: "320",
+        min: 320,
+        max: 320,
+    },
     // No encoder goes near the top of this, but the directory is public and
     // the number it holds is whatever was typed in.
-    BitrateBand { key: "high", min: 321, max: 10_000_000 },
+    BitrateBand {
+        key: "high",
+        min: 321,
+        max: 10_000_000,
+    },
 ];
 
 /// Where in `BITRATE_BANDS` a reported rate falls, or `None` when it falls
 /// between them - including the 0 that means the directory has no bitrate for
 /// the station. The index is what a tally counting into a fixed row of slots
 /// wants; `bitrate_band` is the same answer for anyone who wants the band.
+#[must_use]
 pub fn bitrate_band_index(kbps: u32) -> Option<usize> {
     BITRATE_BANDS
         .iter()
@@ -911,12 +1049,14 @@ pub fn bitrate_band_index(kbps: u32) -> Option<usize> {
 }
 
 /// The band a reported rate falls in, on the same terms.
+#[must_use]
 pub fn bitrate_band(kbps: u32) -> Option<&'static BitrateBand> {
     bitrate_band_index(kbps).map(|slot| &BITRATE_BANDS[slot])
 }
 
 /// The band a dropdown value names, or `None` for "any bitrate" - and for
 /// anything else the webview might send, which is the same answer.
+#[must_use]
 pub fn bitrate_band_by_key(key: &str) -> Option<&'static BitrateBand> {
     BITRATE_BANDS.iter().find(|band| band.key == key)
 }
@@ -927,7 +1067,10 @@ mod tests {
 
     #[test]
     fn reads_an_image_by_its_first_bytes() {
-        assert_eq!(image_kind(&[0x89, b'P', b'N', b'G', 13, 10, 26, 10]), Some("image/png"));
+        assert_eq!(
+            image_kind(&[0x89, b'P', b'N', b'G', 13, 10, 26, 10]),
+            Some("image/png")
+        );
         assert_eq!(image_kind(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
         assert_eq!(image_kind(b"GIF89a...."), Some("image/gif"));
         assert_eq!(image_kind(b"RIFF____WEBPVP8 "), Some("image/webp"));
@@ -948,7 +1091,10 @@ mod tests {
         assert_eq!(image_kind(b""), None);
         assert_eq!(image_kind(b"RIFF____WAVEfmt "), None);
         assert_eq!(image_kind(&[0, 0, 3, 0]), None);
-        assert_eq!(image_kind(br#"<?xml version="1.0"?><rss><channel/></rss>"#), None);
+        assert_eq!(
+            image_kind(br#"<?xml version="1.0"?><rss><channel/></rss>"#),
+            None
+        );
     }
 
     #[test]
@@ -961,17 +1107,29 @@ mod tests {
             windows_station_image_kind(b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1avis"),
             Some("image/avif")
         );
-        assert_eq!(windows_station_image_kind(b"\x00\x00\x00\x14ftypheic\x00\x00\x00\x00heic"), None);
-        assert_eq!(windows_station_image_kind(b"\xff\xff\xff\xffftypavif"), None);
         assert_eq!(
-            windows_station_image_kind(b"\xef\xbb\xbf<!-- logo -->\n<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+            windows_station_image_kind(b"\x00\x00\x00\x14ftypheic\x00\x00\x00\x00heic"),
+            None
+        );
+        assert_eq!(
+            windows_station_image_kind(b"\xff\xff\xff\xffftypavif"),
+            None
+        );
+        assert_eq!(
+            windows_station_image_kind(
+                b"\xef\xbb\xbf<!-- logo -->\n<svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+            ),
             Some("image/svg+xml")
         );
-        let utf16 = [0xff, 0xfe].into_iter()
+        let utf16 = [0xff, 0xfe]
+            .into_iter()
             .chain("<svg/>".encode_utf16().flat_map(u16::to_le_bytes))
             .collect::<Vec<_>>();
         assert_eq!(windows_station_image_kind(&utf16), Some("image/svg+xml"));
-        assert_eq!(windows_station_image_kind(b"<!-- fake --><html><svg/></html>"), None);
+        assert_eq!(
+            windows_station_image_kind(b"<!-- fake --><html><svg/></html>"),
+            None
+        );
     }
 
     #[test]
@@ -1025,7 +1183,10 @@ mod tests {
 
     #[test]
     fn a_country_sorts_under_its_own_name_not_under_the() {
-        assert_eq!(sort_key("The United States Of America"), "united states of america");
+        assert_eq!(
+            sort_key("The United States Of America"),
+            "united states of america"
+        );
         assert_eq!(sort_key("Netherlands"), "netherlands");
         // Not a prefix to strip: this one really is called Theresienstadt.
         assert_eq!(sort_key("Theresienstadt"), "theresienstadt");
@@ -1053,8 +1214,14 @@ mod tests {
 
     #[test]
     fn directory_stream_identity_matches_wrappers_without_storing_the_checked_address() {
-        let first = directory_stream_id("http://first.example/listen?id=1", "http://cdn.example/Live");
-        let second = directory_stream_id("https://second.example/live.m3u", "https://CDN.example/Live/");
+        let first = directory_stream_id(
+            "http://first.example/listen?id=1",
+            "http://cdn.example/Live",
+        );
+        let second = directory_stream_id(
+            "https://second.example/live.m3u",
+            "https://CDN.example/Live/",
+        );
         assert_eq!(first, second);
         assert!(first.as_deref().is_some_and(is_directory_stream_id));
         assert_ne!(first, directory_stream_id("http://cdn.example/other", ""));
@@ -1063,8 +1230,14 @@ mod tests {
     #[test]
     fn directory_stream_identity_matches_exact_queries_and_distinguishes_selectors() {
         let plain = "https://cdn.example/live";
-        let first = directory_stream_id("https://first.example/tune?id=1", "https://cdn.example/Live?station=A");
-        let duplicate = directory_stream_id("https://second.example/tune?id=2", "http://cdn.example/Live?station=A");
+        let first = directory_stream_id(
+            "https://first.example/tune?id=1",
+            "https://cdn.example/Live?station=A",
+        );
+        let duplicate = directory_stream_id(
+            "https://second.example/tune?id=2",
+            "http://cdn.example/Live?station=A",
+        );
         assert!(first.as_deref().is_some_and(is_directory_stream_id));
         assert_eq!(first, duplicate);
         for address in [
@@ -1085,12 +1258,24 @@ mod tests {
         let omitted = "https://cdn.example?station=A";
         let explicit = "http://CDN.example/?station=A";
         assert_eq!(stream_key(omitted), stream_key(explicit));
-        assert_ne!(stream_key(explicit), stream_key("http://cdn.example//?station=A"));
-        assert_ne!(stream_key(explicit), stream_key("http://cdn.example/?station=a"));
+        assert_ne!(
+            stream_key(explicit),
+            stream_key("http://cdn.example//?station=A")
+        );
+        assert_ne!(
+            stream_key(explicit),
+            stream_key("http://cdn.example/?station=a")
+        );
 
         let identity = directory_stream_identity(submitted, omitted).unwrap();
-        assert_eq!(Some(&identity), directory_stream_identity(submitted, explicit).as_ref());
-        assert_eq!(identity.id, format!("v2:{:x}", Sha256::digest("cdn.example?station=A")));
+        assert_eq!(
+            Some(&identity),
+            directory_stream_identity(submitted, explicit).as_ref()
+        );
+        assert_eq!(
+            identity.id,
+            format!("v2:{:x}", Sha256::digest("cdn.example?station=A"))
+        );
         assert_eq!(
             identity.legacy_ids,
             [
@@ -1106,10 +1291,13 @@ mod tests {
         let upper = directory_stream_identity(wrapper, "https://cdn.example/Mount").unwrap();
         let lower = directory_stream_identity(wrapper, "https://cdn.example/mount").unwrap();
         assert_ne!(upper.id, lower.id);
-        assert!(upper.legacy_ids.is_empty());
-        assert!(lower.legacy_ids.is_empty());
+        assert_eq!(upper.legacy_ids, Vec::<String>::new());
+        assert_eq!(lower.legacy_ids, Vec::<String>::new());
         let numeric = directory_stream_identity(wrapper, "https://cdn.example/8000").unwrap();
-        assert_eq!(numeric.legacy_ids, [format!("{:x}", Sha256::digest("cdn.example/8000"))]);
+        assert_eq!(
+            numeric.legacy_ids,
+            [format!("{:x}", Sha256::digest("cdn.example/8000"))]
+        );
     }
 
     #[test]
@@ -1118,7 +1306,10 @@ mod tests {
         let credentials = "https://user:password@cdn.example/live";
         assert_eq!(directory_stream_id(credentials, stable), None);
         assert_eq!(directory_stream_id(stable, credentials), None);
-        assert_eq!(directory_stream_id(stable, "https://cdn.example/live#station"), None);
+        assert_eq!(
+            directory_stream_id(stable, "https://cdn.example/live#station"),
+            None
+        );
     }
 
     #[test]
@@ -1149,13 +1340,18 @@ mod tests {
 
     #[test]
     fn artwork_queries_dedupe_submitted_resolved_and_already_exact_schemes() {
-        let duplicate = art_query_urls("https://radio.example/live", " https://radio.example/live ");
+        let duplicate =
+            art_query_urls("https://radio.example/live", " https://radio.example/live ");
         assert_eq!(duplicate.exact, ["https://radio.example/live"]);
         assert_eq!(duplicate.fallback, ["http://radio.example/live"]);
 
-        let both_schemes = art_query_urls("https://radio.example/live", "http://radio.example/live");
-        assert_eq!(both_schemes.exact, ["https://radio.example/live", "http://radio.example/live"]);
-        assert!(both_schemes.fallback.is_empty());
+        let both_schemes =
+            art_query_urls("https://radio.example/live", "http://radio.example/live");
+        assert_eq!(
+            both_schemes.exact,
+            ["https://radio.example/live", "http://radio.example/live"]
+        );
+        assert_eq!(both_schemes.fallback, Vec::<String>::new());
     }
 
     #[test]
@@ -1163,8 +1359,14 @@ mod tests {
         let queries = art_query_urls("file:///local/live", "https://radio.example/live");
         assert_eq!(queries.exact, ["https://radio.example/live"]);
         assert_eq!(queries.fallback, ["http://radio.example/live"]);
-        assert!(art_query_urls("https://", "rtsp://radio.example/live").exact.is_empty());
-        assert!(art_query_urls("http:/radio.example/live", "").exact.is_empty());
+        assert_eq!(
+            art_query_urls("https://", "rtsp://radio.example/live").exact,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            art_query_urls("http:/radio.example/live", "").exact,
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -1204,7 +1406,11 @@ mod tests {
         ] {
             assert_eq!(listen_url(local, public), None, "{local}");
             assert_eq!(listen_url("", local), None, "{local}");
-            assert_eq!(listen_url(public, local).as_deref(), Some(public), "{local}");
+            assert_eq!(
+                listen_url(public, local).as_deref(),
+                Some(public),
+                "{local}"
+            );
         }
         assert_eq!(listen_url("https://[abc]", public).as_deref(), Some(public));
     }
@@ -1212,28 +1418,48 @@ mod tests {
     #[test]
     fn exact_endpoint_identity_preserves_the_scheme_and_request_target() {
         let base = directory_endpoint_key("https://Radio.example/Mount?selector=A");
-        assert_eq!(base, directory_endpoint_key("HTTPS://radio.example/Mount?selector=A"));
+        assert_eq!(
+            base,
+            directory_endpoint_key("HTTPS://radio.example/Mount?selector=A")
+        );
         for url in [
-            "http://radio.example/Mount?selector=A", "https://radio.example/Mount/?selector=A",
-            "https://radio.example/mount?selector=A", "https://radio.example/Mount?selector=a",
+            "http://radio.example/Mount?selector=A",
+            "https://radio.example/Mount/?selector=A",
+            "https://radio.example/mount?selector=A",
+            "https://radio.example/Mount?selector=a",
         ] {
             assert_ne!(base, directory_endpoint_key(url));
         }
-        assert_ne!(directory_endpoint_key("https://radio.example/Mount/"), directory_endpoint_key("https://radio.example/Mount"));
-        assert_eq!(directory_endpoint_key("https://radio.example?selector=A"), directory_endpoint_key("https://radio.example/?selector=A"));
+        assert_ne!(
+            directory_endpoint_key("https://radio.example/Mount/"),
+            directory_endpoint_key("https://radio.example/Mount")
+        );
+        assert_eq!(
+            directory_endpoint_key("https://radio.example?selector=A"),
+            directory_endpoint_key("https://radio.example/?selector=A")
+        );
     }
 
     #[test]
     fn a_trailing_slash_and_a_host_capital_do_not_make_a_second_station() {
-        assert_eq!(stream_key("HTTP://A.example/Live/"), stream_key("https://a.example/Live"));
-        assert_eq!(stream_key("  http://a.example/live  "), stream_key("http://a.example/live"));
+        assert_eq!(
+            stream_key("HTTP://A.example/Live/"),
+            stream_key("https://a.example/Live")
+        );
+        assert_eq!(
+            stream_key("  http://a.example/live  "),
+            stream_key("http://a.example/live")
+        );
     }
 
     #[test]
     fn path_and_userinfo_case_keep_distinct_stream_keys() {
         let upper = stream_key("HTTP://DJ:Pass@Radio.example/Mount");
         assert_eq!(upper, stream_key("https://DJ:Pass@radio.example/Mount/"));
-        assert_eq!(stream_key("https://radio.example/%C3%96"), stream_key("https://radio.example/%c3%96"));
+        assert_eq!(
+            stream_key("https://radio.example/%C3%96"),
+            stream_key("https://radio.example/%c3%96")
+        );
         for url in [
             "https://DJ:Pass@radio.example/mount",
             "https://dj:Pass@radio.example/Mount",
@@ -1247,11 +1473,23 @@ mod tests {
     fn two_streams_on_one_host_stay_two_streams() {
         // The case that started this: plaza.one serves /ogg and /opus, and
         // they are different streams at different bitrates.
-        assert_ne!(stream_key("http://radio.plaza.one/ogg"), stream_key("http://radio.plaza.one/opus"));
-        assert_ne!(stream_key("http://a.example/one"), stream_key("http://a.example/two"));
+        assert_ne!(
+            stream_key("http://radio.plaza.one/ogg"),
+            stream_key("http://radio.plaza.one/opus")
+        );
+        assert_ne!(
+            stream_key("http://a.example/one"),
+            stream_key("http://a.example/two")
+        );
         // Not normalised, because the sample said neither ever fires.
-        assert_ne!(stream_key("http://a.example:8000/x"), stream_key("http://a.example/x"));
-        assert_ne!(stream_key("http://www.a.example/x"), stream_key("http://a.example/x"));
+        assert_ne!(
+            stream_key("http://a.example:8000/x"),
+            stream_key("http://a.example/x")
+        );
+        assert_ne!(
+            stream_key("http://www.a.example/x"),
+            stream_key("http://a.example/x")
+        );
     }
 
     #[test]
@@ -1326,7 +1564,12 @@ mod tests {
     #[test]
     fn the_bands_do_not_overlap_and_stay_in_order() {
         for pair in BITRATE_BANDS.windows(2) {
-            assert!(pair[0].max < pair[1].min, "{} runs into {}", pair[0].key, pair[1].key);
+            assert!(
+                pair[0].max < pair[1].min,
+                "{} runs into {}",
+                pair[0].key,
+                pair[1].key
+            );
         }
     }
 
@@ -1359,26 +1602,44 @@ mod tests {
         assert!(search.matches("RADIO\t  Cafe\n100%_ FM"));
         assert!(!search.matches("Radio Jazz Café 100%_ FM"));
         assert!(!search.matches("Radio Cafe 100.3 FM"));
-        assert_eq!(DirectoryNameSearch::new(r"100%_\FM").pattern, r"100\%\_\\FM");
+        assert_eq!(
+            DirectoryNameSearch::new(r"100%_\FM").pattern,
+            r"100\%\_\\FM"
+        );
     }
 
     #[test]
     fn rotating_checks_and_shared_checked_addresses_join_inside_each_facet() {
         let entries = [
-            ("http://stream.example/live", "https://checked.example/live?t=one", "rock,jazz"),
-            ("https://stream.example/live", "https://checked.example/live?t=two", "jazz"),
-            ("https://other.example/live", "https://checked.example/live?t=two", "rock,jazz"),
+            (
+                "http://stream.example/live",
+                "https://checked.example/live?t=one",
+                "rock,jazz",
+            ),
+            (
+                "https://stream.example/live",
+                "https://checked.example/live?t=two",
+                "jazz",
+            ),
+            (
+                "https://other.example/live",
+                "https://checked.example/live?t=two",
+                "rock,jazz",
+            ),
         ];
-        let tally = tally_directory_facets(entries.map(|(url, resolved_url, tags)| DirectoryFacetEntry {
-            url,
-            resolved_url,
-            name: "Station",
-            tags,
-            country_code: "DE",
-            country_name: "Germany",
-            codec: "MP3",
-            bitrate: 128,
-        }));
+        let tally =
+            tally_directory_facets(
+                entries.map(|(url, resolved_url, tags)| DirectoryFacetEntry {
+                    url,
+                    resolved_url,
+                    name: "Station",
+                    tags,
+                    country_code: "DE",
+                    country_name: "Germany",
+                    codec: "MP3",
+                    bitrate: 128,
+                }),
+            );
         assert_eq!(tally.tags["jazz"], 1);
         assert_eq!(tally.tags["rock"], 2);
         assert_eq!(tally.countries["DE"].1, 1);
@@ -1389,20 +1650,30 @@ mod tests {
     #[test]
     fn facets_count_case_distinct_mounts_and_collapse_exact_aliases() {
         let entries = [
-            ("http://first.example/playlist", "https://radio.example/Mount"),
-            ("https://second.example/playlist", "https://radio.example/mount"),
-            ("https://alias.example/playlist", "http://RADIO.example/Mount/"),
+            (
+                "http://first.example/playlist",
+                "https://radio.example/Mount",
+            ),
+            (
+                "https://second.example/playlist",
+                "https://radio.example/mount",
+            ),
+            (
+                "https://alias.example/playlist",
+                "http://RADIO.example/Mount/",
+            ),
         ];
-        let tally = tally_directory_facets(entries.map(|(url, resolved_url)| DirectoryFacetEntry {
-            url,
-            resolved_url,
-            name: "Station",
-            tags: "jazz",
-            country_code: "DE",
-            country_name: "Germany",
-            codec: "MP3",
-            bitrate: 128,
-        }));
+        let tally =
+            tally_directory_facets(entries.map(|(url, resolved_url)| DirectoryFacetEntry {
+                url,
+                resolved_url,
+                name: "Station",
+                tags: "jazz",
+                country_code: "DE",
+                country_name: "Germany",
+                codec: "MP3",
+                bitrate: 128,
+            }));
         assert_eq!(tally.tags["jazz"], 2);
         assert_eq!(tally.countries["DE"].1, 2);
         assert_eq!(tally.codecs[0], 2);
@@ -1411,10 +1682,20 @@ mod tests {
 
     #[test]
     fn equal_genre_counts_have_a_stable_cutoff() {
-        let counts = ["alpha", "beta", "gamma"].into_iter().map(|tag| (tag.to_string(), 1));
-        for freq in [counts.clone().collect(), counts.rev().collect()] {
+        let counts = ["alpha", "beta", "gamma"]
+            .into_iter()
+            .map(|tag| (tag.to_string(), 1));
+        let counts_in_order: HashMap<_, _> = counts.clone().collect();
+        let counts_in_reverse = counts.rev().collect();
+        for freq in [counts_in_order, counts_in_reverse] {
             let selected = directory_tag_buckets(freq, 2, "gamma");
-            assert_eq!(selected.iter().map(|tag| tag.value.as_str()).collect::<Vec<_>>(), ["alpha", "beta", "gamma"]);
+            assert_eq!(
+                selected
+                    .iter()
+                    .map(|tag| tag.value.as_str())
+                    .collect::<Vec<_>>(),
+                ["alpha", "beta", "gamma"]
+            );
         }
     }
 
@@ -1513,7 +1794,10 @@ mod tests {
         assert_eq!(tags.first().unwrap().value, "popular 000");
         assert_eq!(tags.last().unwrap().value, "quiet jazz");
         assert_eq!(tags.last().unwrap().stations, 2);
-        assert_eq!(tags.iter().filter(|tag| tag.value == "quiet jazz").count(), 1);
+        assert_eq!(
+            tags.iter().filter(|tag| tag.value == "quiet jazz").count(),
+            1
+        );
         assert!(tags.iter().take(200).all(|tag| tag.stations == 3));
     }
 
@@ -1522,7 +1806,10 @@ mod tests {
         let tags = directory_tag_buckets(crowded_genre_counts(), 200, "popular 000");
 
         assert_eq!(tags.len(), 200);
-        assert_eq!(tags.iter().filter(|tag| tag.value == "popular 000").count(), 1);
+        assert_eq!(
+            tags.iter().filter(|tag| tag.value == "popular 000").count(),
+            1
+        );
         assert_eq!(tags.first().unwrap().stations, 3);
         assert!(!tags.iter().any(|tag| tag.value == "quiet jazz"));
     }
@@ -1603,7 +1890,10 @@ mod tests {
         assert!(is_directory_host("api.radio-browser.info", domain));
         assert!(!is_directory_host("radio-browser.info", domain));
         assert!(!is_directory_host("evil-api.radio-browser.info", domain));
-        assert!(!is_directory_host("de1.api.radio-browser.info/../x", domain));
+        assert!(!is_directory_host(
+            "de1.api.radio-browser.info/../x",
+            domain
+        ));
         assert!(!is_directory_host("", domain));
     }
 

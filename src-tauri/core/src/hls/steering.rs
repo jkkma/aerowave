@@ -65,6 +65,7 @@ struct Replacement {
 }
 
 impl Steering {
+    #[must_use]
     pub fn from_master(resources: &[Resource]) -> Option<Self> {
         let url = &resources
             .iter()
@@ -104,7 +105,7 @@ impl Steering {
                 break;
             }
             let group = pathways.entry(pathway.clone()).or_default();
-            group.push(Track::new(&resource.url, stable_id, false));
+            group.push(Track::new(&resource.url, stable_id.as_deref(), false));
             tracks += 1;
             for (kind, name) in [("AUDIO", audio), ("SUBTITLES", subtitles)] {
                 let Some(renditions) = name
@@ -118,7 +119,7 @@ impl Steering {
                         break;
                     }
                     if attached.insert((pathway, index)) {
-                        group.push(Track::new(url, stable_id, true));
+                        group.push(Track::new(url, stable_id.as_deref(), true));
                         tracks += 1;
                     }
                 }
@@ -131,6 +132,7 @@ impl Steering {
         })
     }
 
+    #[must_use]
     pub fn observes(&self, url: &Url) -> bool {
         self.documents.contains(&steering_identity(url))
     }
@@ -149,7 +151,7 @@ impl Steering {
             .reload
             .filter(|uri| !uri.is_empty() && uri.len() <= MAX_URI_BYTES)
             .and_then(|uri| url.join(&uri).ok())
-            .filter(|url| public_url(url));
+            .filter(public_url);
         let reload = reload.filter(|url| {
             let key = steering_identity(url);
             self.documents.contains(&key)
@@ -192,10 +194,10 @@ impl Steering {
 }
 
 impl Track {
-    fn new(url: &Url, stable_id: &Option<String>, rendition: bool) -> Self {
+    fn new(url: &Url, stable_id: Option<&str>, rendition: bool) -> Self {
         Self {
             url: url.clone(),
-            stable_id: stable_id.clone(),
+            stable_id: stable_id.map(str::to_owned),
             rendition,
             suppress_userinfo: false,
         }
@@ -229,6 +231,7 @@ impl Track {
     }
 }
 
+#[must_use]
 pub fn steering_identity(url: &Url) -> Url {
     if url.scheme() == "data" {
         return super::resource_identity(url);
@@ -238,6 +241,7 @@ pub fn steering_identity(url: &Url) -> Url {
     })
 }
 
+#[must_use]
 pub fn inline_steering_document(url: &Url) -> Option<Vec<u8>> {
     let data = super::resource_identity(url);
     let data = data.as_str().strip_prefix("data:")?;
@@ -391,7 +395,7 @@ mod tests {
     #[test]
     fn explicit_replacements_inherit_authentication_only_on_the_same_origin() {
         let url = Url::parse("https://u:p@radio.example/main.m3u8").unwrap();
-        let track = Track::new(&url, &Some("v1".into()), false);
+        let track = Track::new(&url, Some("v1"), false);
         for (destination, expected) in [
             ("https://radio.example/new.m3u8", "u"),
             ("https://cdn.example/new.m3u8", ""),

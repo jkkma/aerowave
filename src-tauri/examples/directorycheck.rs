@@ -12,6 +12,7 @@ mod hls;
 #[path = "../src/stream.rs"]
 mod stream;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -73,7 +74,9 @@ async fn check_collapsed_artwork() {
     let task = tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let Some(request) = read_request(&mut socket).await else { continue; };
+            let Some(request) = read_request(&mut socket).await else {
+                continue;
+            };
             let body = if request.starts_with("GET /json/servers ") {
                 r#"[{"name":"good.example"}]"#
             } else {
@@ -90,15 +93,41 @@ async fn check_collapsed_artwork() {
     });
     let client_origin = origin.clone();
     let client = browse::DirectoryClient::with_endpoints(
-        format!("{origin}/json/servers"), "good.example", "example", Arc::new(move |_| client_origin.clone()),
-    ).unwrap();
-    let page = browse::search_with(&client, browse::Query { limit: 40, ..Default::default() }).await.unwrap();
+        format!("{origin}/json/servers"),
+        "good.example",
+        "example",
+        Arc::new(move |_| client_origin.clone()),
+    )
+    .unwrap();
+    let page = browse::search_with(
+        &client,
+        browse::Query {
+            limit: 40,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(page.stations.len(), 2);
-    let winner = page.stations.iter().find(|station| station.name == "Winner").unwrap();
+    let winner = page
+        .stations
+        .iter()
+        .find(|station| station.name == "Winner")
+        .unwrap();
     assert_eq!(winner.favicon, "https://images.example/dead.png");
-    assert_eq!(winner.artwork_urls, ["https://images.example/First.png", "https://images.example/second.png"]);
-    let unrelated = page.stations.iter().find(|station| station.name == "Unrelated").unwrap();
-    assert!(unrelated.artwork_urls.is_empty());
+    assert_eq!(
+        winner.artwork_urls,
+        [
+            "https://images.example/First.png",
+            "https://images.example/second.png"
+        ]
+    );
+    let unrelated = page
+        .stations
+        .iter()
+        .find(|station| station.name == "Unrelated")
+        .unwrap();
+    assert_eq!(unrelated.artwork_urls, Vec::<String>::new());
     task.abort();
     println!("PASS: collapsed submissions keep alternate favicons for their stream only");
 }
@@ -114,20 +143,39 @@ async fn check_thumbnail_cancellation() {
         let id = format!("old{index}");
         let request = client.get(format!("{origin}/{id}")).send();
         let router = requests.clone();
-        old.push((id.clone(), tokio::spawn(async move { router.run(id, request).await })));
-        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
-        assert!(read_request(&mut socket).await.unwrap().contains(&format!("/old{index}")));
+        old.push((
+            id.clone(),
+            tokio::spawn(async move { router.run(id, request).await }),
+        ));
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(read_request(&mut socket)
+            .await
+            .unwrap()
+            .contains(&format!("/old{index}")));
         sockets.push(socket);
     }
     let new_get = client.get(format!("{origin}/replacement")).send();
     let router = requests.clone();
     let new = tokio::spawn(async move { router.run("new".into(), new_get).await });
-    assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
     for (id, _) in &old {
         requests.cancel(id);
     }
-    let (mut replacement, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
-    assert!(read_request(&mut replacement).await.unwrap().contains("/replacement"));
+    let (mut replacement, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read_request(&mut replacement)
+        .await
+        .unwrap()
+        .contains("/replacement"));
     reply(&mut replacement, 200, "{}").await;
     assert!(new.await.unwrap().unwrap().unwrap().status().is_success());
     for (_, task) in old {
@@ -135,27 +183,24 @@ async fn check_thumbnail_cancellation() {
     }
     for mut socket in sockets {
         let mut byte = [0; 1];
-        assert!(matches!(tokio::time::timeout(Duration::from_secs(2), socket.read(&mut byte)).await, Ok(Ok(0) | Err(_))));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), socket.read(&mut byte)).await,
+            Ok(Ok(0) | Err(_))
+        ));
     }
     requests.cancel("early");
-    let unwanted = async { panic!("cancellation arriving before work must prevent it from running") };
-    assert!(matches!(requests.run("early".into(), unwanted).await, Err("Thumbnail canceled")));
+    let unwanted =
+        async { panic!("cancellation arriving before work must prevent it from running") };
+    assert!(matches!(
+        requests.run("early".into(), unwanted).await,
+        Err("Thumbnail canceled")
+    ));
     println!("PASS: canceled thumbnail HTTP work releases all four admissions for a replacement");
 }
 
 #[cfg(windows)]
 async fn check_windows_logo_payloads() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-
-    let exact = "https://radio.example/mount";
-    for distinct in ["http://radio.example/mount", "https://radio.example/mount/", "https://radio.example/mount?source=other"] {
-        assert!(!browse::artwork_stream_matches(distinct, "", exact, ""));
-    }
-    assert!(browse::artwork_stream_matches("https://radio.example/playlist", exact, exact, ""));
-    assert!(!std::ptr::eq(
-        artwork_requests::for_id("playbackfixture"),
-        artwork_requests::for_id("rowfixture")
-    ));
 
     // A 32x32 AV1 still image, decoded by ffmpeg before recording the fixture.
     const AVIF: &str = concat!(
@@ -166,6 +211,26 @@ async fn check_windows_logo_payloads() {
         "bWEAAAAAAAAAAQABBAECgwQAAAAqbWRhdAoKAAAAAif+fXzAIDIUEADAAAACgAAAAuXXO98WvcwYXMg="
     );
     const SVG: &[u8] = b"\xef\xbb\xbf<!-- logo -->\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"32\"><rect width=\"32\" height=\"32\"/></svg>";
+
+    let exact = "https://radio.example/mount";
+    for distinct in [
+        "http://radio.example/mount",
+        "https://radio.example/mount/",
+        "https://radio.example/mount?source=other",
+    ] {
+        assert!(!browse::artwork_stream_matches(distinct, "", exact, ""));
+    }
+    assert!(browse::artwork_stream_matches(
+        "https://radio.example/playlist",
+        exact,
+        exact,
+        ""
+    ));
+    assert!(!std::ptr::eq(
+        artwork_requests::for_id("playbackfixture"),
+        artwork_requests::for_id("rowfixture")
+    ));
+
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -181,21 +246,32 @@ async fn check_windows_logo_payloads() {
             socket.write_all(&bytes).await.unwrap();
         }
     });
-    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
-    let avif = browse::logo_response(client.get(&origin).send().await.unwrap()).await.unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let avif = browse::logo_response(client.get(&origin).send().await.unwrap())
+        .await
+        .unwrap();
     assert_eq!(avif, format!("data:image/avif;base64,{AVIF}"));
-    let svg = browse::logo_response(client.get(&origin).send().await.unwrap()).await.unwrap();
-    assert_eq!(svg, format!("data:image/svg+xml;base64,{}", STANDARD.encode(SVG)));
-    let failure = browse::logo_response(client.get(&origin).send().await.unwrap()).await.unwrap_err();
+    let svg = browse::logo_response(client.get(&origin).send().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        svg,
+        format!("data:image/svg+xml;base64,{}", STANDARD.encode(SVG))
+    );
+    let failure = browse::logo_response(client.get(&origin).send().await.unwrap())
+        .await
+        .unwrap_err();
     assert!(!failure.retryable);
     server.await.unwrap();
     println!("PASS: Windows artwork uses exact stream endpoints, separate playback slots and byte-detected AVIF/SVG");
 }
 
-async fn check_visible_names() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
+fn visible_name_fixture(listener: TcpListener) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         let candidates = [
             serde_json::json!({"name":"Radio Lounge Café", "url":"https://noise.example/live", "codec":"FLAC"}),
             serde_json::json!({"name":"RadioCafé", "url":"https://noise.example/second", "codec":"FLAC"}),
@@ -205,14 +281,17 @@ async fn check_visible_names() {
         ];
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let Some(request) = read_request(&mut socket).await else { continue; };
+            let Some(request) = read_request(&mut socket).await else {
+                continue;
+            };
             let target = request.split_whitespace().nth(1).unwrap();
             let parsed = reqwest::Url::parse(&format!("http://example.test{target}")).unwrap();
             if parsed.path() == "/json/servers" {
                 reply(&mut socket, 200, r#"[{"name":"good.example"}]"#).await;
                 continue;
             }
-            let query: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+            let query: std::collections::HashMap<_, _> =
+                parsed.query_pairs().into_owned().collect();
             match query["name"].as_str() {
                 "Radio%Café" => {
                     let offset = query.get("offset").map_or(0, |offset| offset.parse::<usize>().unwrap());
@@ -247,13 +326,38 @@ async fn check_visible_names() {
                 _ => reply(&mut socket, 400, "[]").await,
             }
         }
-    });
+    })
+}
+
+async fn check_visible_names() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let task = visible_name_fixture(listener);
     let client_origin = origin.clone();
     let client = browse::DirectoryClient::with_endpoints(
-        format!("{origin}/json/servers"), "good.example", "example", Arc::new(move |_| client_origin.clone()),
-    ).unwrap();
-    let query = |offset| browse::Query { name: "Radio Café".into(), limit: 2, offset, ..Default::default() };
-    let first = browse::search_with(&client, query(0)).await.unwrap();
+        format!("{origin}/json/servers"),
+        "good.example",
+        "example",
+        Arc::new(move |_| client_origin.clone()),
+    )
+    .unwrap();
+    check_displayed_name_pages(&client).await;
+    check_distinct_station_mounts(&client).await;
+    check_invalid_station_continuation(&client).await;
+    check_station_uuid_deduplication(&client).await;
+    check_literal_percent_and_search_cap(&client).await;
+    task.abort();
+    println!("PASS: displayed names, literal percent, raw offsets, deduplication, facets and the cap agree");
+}
+
+async fn check_displayed_name_pages(client: &browse::DirectoryClient) {
+    let query = |offset| browse::Query {
+        name: "Radio Café".into(),
+        limit: 2,
+        offset,
+        ..Default::default()
+    };
+    let first = browse::search_with(client, query(0)).await.unwrap();
     assert_eq!(first.offered, 4);
     assert!(first.has_more);
     if cfg!(windows) {
@@ -263,70 +367,171 @@ async fn check_visible_names() {
     } else {
         assert_eq!(first.stations.len(), 1);
         assert_eq!(first.stations[0].name, "Radio Cafe Europe");
-        assert!(first.stations[0].aliases.iter().any(|url| url.ends_with("?t=one")));
+        assert!(first.stations[0]
+            .aliases
+            .iter()
+            .any(|url| url.ends_with("?t=one")));
     }
-    let second = browse::search_with(&client, query(first.offered)).await.unwrap();
+    let second = browse::search_with(client, query(first.offered))
+        .await
+        .unwrap();
     assert_eq!(second.offered, 1);
     assert!(!second.has_more);
     assert_eq!(second.stations[0].name, "Radio Café Extra");
-    let facets = browse::facets_with(&client, query(0)).await.unwrap();
-    assert_eq!(facets.codecs.iter().find(|entry| entry.key == "MP3").unwrap().stations, if cfg!(windows) { 3 } else { 2 });
-    assert_eq!(facets.codecs.iter().find(|entry| entry.key == "FLAC").unwrap().stations, 0);
-    let mounted = || browse::Query { name: "Mounted Station".into(), limit: 40, ..Default::default() };
-    let page = browse::search_with(&client, mounted()).await.unwrap();
+    let facets = browse::facets_with(client, query(0)).await.unwrap();
+    assert_eq!(
+        facets
+            .codecs
+            .iter()
+            .find(|entry| entry.key == "MP3")
+            .unwrap()
+            .stations,
+        if cfg!(windows) { 3 } else { 2 }
+    );
+    assert_eq!(
+        facets
+            .codecs
+            .iter()
+            .find(|entry| entry.key == "FLAC")
+            .unwrap()
+            .stations,
+        0
+    );
+}
+
+async fn check_distinct_station_mounts(client: &browse::DirectoryClient) {
+    let mounted = || browse::Query {
+        name: "Mounted Station".into(),
+        limit: 40,
+        ..Default::default()
+    };
+    let page = browse::search_with(client, mounted()).await.unwrap();
     let mounts = if cfg!(windows) { 3 } else { 2 };
     assert_eq!(page.stations.len(), mounts);
     let upper = &page.stations[0];
     let lower = &page.stations[1];
-    assert_eq!(upper.url, if cfg!(windows) { "https://upper.example/listen" } else { "https://alias.example/listen" });
+    assert_eq!(
+        upper.url,
+        if cfg!(windows) {
+            "https://upper.example/listen"
+        } else {
+            "https://alias.example/listen"
+        }
+    );
     if cfg!(windows) {
-        assert!(upper.aliases.is_empty());
+        assert_eq!(upper.aliases, Vec::<String>::new());
         assert_eq!(page.stations[2].url, "https://alias.example/listen");
     } else {
-        assert!(upper.aliases.contains(&"https://upper.example/listen".to_string()));
+        assert!(upper
+            .aliases
+            .contains(&"https://upper.example/listen".to_string()));
     }
     assert_eq!(lower.url, "https://lower.example/listen");
     assert_ne!(upper.directory_stream_id, lower.directory_stream_id);
-    assert!(upper.legacy_directory_stream_ids.is_empty() && lower.legacy_directory_stream_ids.is_empty());
-    let facets = browse::facets_with(&client, mounted()).await.unwrap();
-    assert_eq!(facets.codecs.iter().find(|entry| entry.key == "MP3").unwrap().stations, mounts as u32);
+    assert!(
+        upper.legacy_directory_stream_ids.is_empty()
+            && lower.legacy_directory_stream_ids.is_empty()
+    );
+    let facets = browse::facets_with(client, mounted()).await.unwrap();
+    assert_eq!(
+        facets
+            .codecs
+            .iter()
+            .find(|entry| entry.key == "MP3")
+            .unwrap()
+            .stations,
+        u32::try_from(mounts).expect("fixture station count fits u32")
+    );
+}
 
-    let continuation = |offset| browse::Query { name: "Continuation".into(), limit: 2, offset, ..Default::default() };
-    let empty = browse::search_with(&client, continuation(0)).await.unwrap();
+async fn check_invalid_station_continuation(client: &browse::DirectoryClient) {
+    let continuation = |offset| browse::Query {
+        name: "Continuation".into(),
+        limit: 2,
+        offset,
+        ..Default::default()
+    };
+    let empty = browse::search_with(client, continuation(0)).await.unwrap();
     assert!(empty.stations.is_empty() && empty.has_more && !empty.limited);
     assert_eq!(empty.offered, 2);
-    let populated = browse::search_with(&client, continuation(empty.offered)).await.unwrap();
+    let populated = browse::search_with(client, continuation(empty.offered))
+        .await
+        .unwrap();
     assert_eq!(populated.stations[0].name, "Continuation Radio");
     assert!(!populated.has_more);
+}
 
-    let uuid_query = || browse::Query { name: "Directory UUID".into(), limit: 40, ..Default::default() };
-    let page = browse::search_with(&client, uuid_query()).await.unwrap();
-    let facets = browse::facets_with(&client, uuid_query()).await.unwrap();
+async fn check_station_uuid_deduplication(client: &browse::DirectoryClient) {
+    let uuid_query = || browse::Query {
+        name: "Directory UUID".into(),
+        limit: 40,
+        ..Default::default()
+    };
+    let page = browse::search_with(client, uuid_query()).await.unwrap();
+    let facets = browse::facets_with(client, uuid_query()).await.unwrap();
     let count = if cfg!(windows) { 1 } else { 2 };
     assert_eq!(page.stations.len(), count);
-    assert_eq!(facets.codecs.iter().find(|entry| entry.key == "MP3").unwrap().stations, count as u32);
+    assert_eq!(
+        facets
+            .codecs
+            .iter()
+            .find(|entry| entry.key == "MP3")
+            .unwrap()
+            .stations,
+        u32::try_from(count).expect("fixture station count fits u32")
+    );
     if cfg!(windows) {
         assert_eq!(page.stations[0].url, "https://new.example/live");
-        assert_eq!(page.stations[0].uuid, "00000000-0000-4000-8000-000000000002");
-        assert_eq!(page.stations[0].alias_uuids, ["00000000-0000-4000-8000-000000000001"]);
+        assert_eq!(
+            page.stations[0].uuid,
+            "00000000-0000-4000-8000-000000000002"
+        );
+        assert_eq!(
+            page.stations[0].alias_uuids,
+            ["00000000-0000-4000-8000-000000000001"]
+        );
     }
-    let percent = browse::search_with(&client, browse::Query {
-        name: "100%".into(), limit: 40, ..Default::default()
-    }).await.unwrap();
+}
+
+async fn check_literal_percent_and_search_cap(client: &browse::DirectoryClient) {
+    let percent = browse::search_with(
+        client,
+        browse::Query {
+            name: "100%".into(),
+            limit: 40,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(percent.stations[0].name, "100% Radio");
-    let distant = browse::search_with(&client, browse::Query {
-        name: "Distant Station".into(), limit: 2, offset: 1000, ..Default::default()
-    }).await.unwrap();
+    let distant = browse::search_with(
+        client,
+        browse::Query {
+            name: "Distant Station".into(),
+            limit: 2,
+            offset: 1000,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(distant.offered, 3);
     assert_eq!(distant.stations[0].name, "Distant Station");
     assert!(!distant.has_more && !distant.limited);
-    let capped = browse::search_with(&client, browse::Query {
-        name: "100%".into(), limit: 1, offset: 1000, ..Default::default()
-    }).await.unwrap();
+    let capped = browse::search_with(
+        client,
+        browse::Query {
+            name: "100%".into(),
+            limit: 1,
+            offset: 1000,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(capped.offered, 1);
     assert!(!capped.has_more && capped.limited);
-    task.abort();
-    println!("PASS: displayed names, literal percent, raw offsets, deduplication, facets and the cap agree");
 }
 
 async fn fixture(
@@ -397,7 +602,7 @@ async fn fixture(
                     Failure::Oversized => reply(&mut socket, 200, &"x".repeat(2048)).await,
                     Failure::Status(status) => reply(&mut socket, status, "[]").await,
                     Failure::SlowRetry | Failure::DiscoveryUnavailable => {
-                        reply(&mut socket, 503, "[]").await
+                        reply(&mut socket, 503, "[]").await;
                     }
                     Failure::Slow => {
                         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -416,6 +621,11 @@ async fn fixture(
     (origin, observed, task)
 }
 
+enum Expected {
+    Success(usize),
+    Failure(usize),
+}
+
 async fn check_case(
     label: &str,
     failure: Failure,
@@ -423,9 +633,12 @@ async fn check_case(
     persistent: bool,
     slow_discovery: bool,
     seconds: u64,
-    expected_requests: usize,
-    success: bool,
+    expected: Expected,
 ) {
+    let (expected_requests, success) = match expected {
+        Expected::Success(requests) => (requests, true),
+        Expected::Failure(requests) => (requests, false),
+    };
     let (origin, observed, task) = fixture(failure, alternate, persistent, slow_discovery).await;
     let discovery = format!("{origin}/json/servers");
     let client = browse::DirectoryClient::with_endpoints(
@@ -487,44 +700,59 @@ async fn check_artwork_does_not_share_private_dns_names() {
     let (origin, observed, task) = fixture(Failure::Status(200), false, true, false).await;
     let discovery = format!("{origin}/json/servers");
     let client = browse::DirectoryClient::with_endpoints(
-        discovery, "bad.example", "example", Arc::new(move |host| format!("{origin}/{host}")),
-    ).unwrap();
+        discovery,
+        "bad.example",
+        "example",
+        Arc::new(move |host| format!("{origin}/{host}")),
+    )
+    .unwrap();
     let url = "https://station.example/live";
-    for answers in [vec![], vec!["192.168.2.20:0"], vec!["8.8.8.8:0", "127.0.0.1:0"]] {
-        let mut public_hosts = Default::default();
+    for answers in [
+        vec![],
+        vec!["192.168.2.20:0"],
+        vec!["8.8.8.8:0", "127.0.0.1:0"],
+    ] {
+        let mut public_hosts = HashMap::new();
         browse::art_candidates(&client, url, url, "", &mut public_hosts, |_| async move {
-            Ok(answers.into_iter().map(|answer| answer.parse().unwrap()).collect())
-        }).await.unwrap();
+            Ok(answers
+                .into_iter()
+                .map(|answer| answer.parse().unwrap())
+                .collect())
+        })
+        .await
+        .unwrap();
         assert_eq!(observed.discoveries.load(Ordering::SeqCst), 0);
         assert!(observed.requests.lock().unwrap().is_empty());
     }
-    let mut public_hosts = Default::default();
+    let mut public_hosts = HashMap::new();
     let failure = browse::art_candidates(&client, url, url, "", &mut public_hosts, |_| async {
         Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
-    }).await;
-    assert!(failure.is_err(), "temporary DNS failure must leave artwork retryable");
+    })
+    .await;
+    assert!(
+        failure.is_err(),
+        "temporary DNS failure must leave artwork retryable"
+    );
     assert_eq!(observed.discoveries.load(Ordering::SeqCst), 0);
     assert!(observed.requests.lock().unwrap().is_empty());
 
     // A later artwork retry has fresh DNS results.
-    let mut public_hosts = Default::default();
+    let mut public_hosts = HashMap::new();
     browse::art_candidates(&client, url, url, "", &mut public_hosts, |_| async {
         Ok(vec!["8.8.8.8:0".parse().unwrap()])
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let requests = observed.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].starts_with("GET /bad.example/json/stations/byurl?url=https%3A%2F%2Fstation.example%2Flive "));
+    assert!(requests[0].starts_with(
+        "GET /bad.example/json/stations/byurl?url=https%3A%2F%2Fstation.example%2Flive "
+    ));
     task.abort();
     println!("PASS: artwork lookup only submits URLs with exclusively public DNS answers");
 }
 
-#[tokio::main]
-async fn main() {
-    check_artwork_does_not_share_private_dns_names().await;
-    check_collapsed_artwork().await;
-    check_thumbnail_cancellation().await;
-    #[cfg(windows)]
-    check_windows_logo_payloads().await;
+async fn check_retry_cases() {
     check_case(
         "closed connection retries the sole mirror",
         Failure::Closed,
@@ -532,65 +760,18 @@ async fn main() {
         false,
         false,
         5,
-        2,
-        true,
+        Expected::Success(2),
     )
     .await;
-    check_case(
-        "truncated body switches mirrors",
-        Failure::Truncated,
-        true,
-        false,
-        false,
-        5,
-        2,
-        true,
-    )
-    .await;
-    check_case(
-        "malformed JSON retries",
-        Failure::Json,
-        true,
-        false,
-        false,
-        5,
-        2,
-        true,
-    )
-    .await;
-    check_case(
-        "wrong JSON shape retries",
-        Failure::Shape,
-        true,
-        false,
-        false,
-        5,
-        2,
-        true,
-    )
-    .await;
-    check_case(
-        "oversized body retries within its cap",
-        Failure::Oversized,
-        true,
-        false,
-        false,
-        5,
-        2,
-        true,
-    )
-    .await;
-    check_case(
-        "server error retries",
-        Failure::Status(503),
-        true,
-        false,
-        false,
-        5,
-        2,
-        true,
-    )
-    .await;
+    for (label, failure) in [
+        ("truncated body switches mirrors", Failure::Truncated),
+        ("malformed JSON retries", Failure::Json),
+        ("wrong JSON shape retries", Failure::Shape),
+        ("oversized body retries within its cap", Failure::Oversized),
+        ("server error retries", Failure::Status(503)),
+    ] {
+        check_case(label, failure, true, false, false, 5, Expected::Success(2)).await;
+    }
     check_case(
         "404 does not retry",
         Failure::Status(404),
@@ -598,8 +779,7 @@ async fn main() {
         false,
         false,
         5,
-        1,
-        false,
+        Expected::Failure(1),
     )
     .await;
     check_case(
@@ -609,8 +789,7 @@ async fn main() {
         false,
         false,
         5,
-        1,
-        false,
+        Expected::Failure(1),
     )
     .await;
     check_case(
@@ -620,8 +799,7 @@ async fn main() {
         true,
         false,
         5,
-        2,
-        false,
+        Expected::Failure(2),
     )
     .await;
     check_case(
@@ -631,10 +809,12 @@ async fn main() {
         false,
         false,
         5,
-        2,
-        true,
+        Expected::Success(2),
     )
     .await;
+}
+
+async fn check_deadline_cases() {
     check_case(
         "stalled headers respect the total deadline and leave time for Windows failover",
         Failure::Slow,
@@ -642,8 +822,11 @@ async fn main() {
         false,
         false,
         2,
-        if cfg!(windows) { 2 } else { 1 },
-        cfg!(windows),
+        if cfg!(windows) {
+            Expected::Success(2)
+        } else {
+            Expected::Failure(1)
+        },
     )
     .await;
     check_case(
@@ -653,8 +836,11 @@ async fn main() {
         false,
         false,
         2,
-        if cfg!(windows) { 2 } else { 1 },
-        cfg!(windows),
+        if cfg!(windows) {
+            Expected::Success(2)
+        } else {
+            Expected::Failure(1)
+        },
     )
     .await;
     check_case(
@@ -664,8 +850,7 @@ async fn main() {
         false,
         false,
         1,
-        2,
-        false,
+        Expected::Failure(2),
     )
     .await;
     check_case(
@@ -675,113 +860,161 @@ async fn main() {
         false,
         true,
         1,
-        0,
-        false,
+        Expected::Failure(0),
     )
     .await;
+}
+
+#[tokio::main]
+async fn main() {
+    check_artwork_does_not_share_private_dns_names().await;
+    check_collapsed_artwork().await;
+    check_thumbnail_cancellation().await;
+    #[cfg(windows)]
+    check_windows_logo_payloads().await;
+    check_retry_cases().await;
+    check_deadline_cases().await;
     println!("All directory regression fixtures passed.");
     check_visible_names().await;
 
     if std::env::args().any(|arg| arg == "--live") {
-        let (page, countries, tags) = tokio::try_join!(
-            browse::search(browse::Query {
-                limit: 40,
-                ..Default::default()
-            }),
-            browse::countries(),
-            browse::tags(),
-        )
-        .expect("live directory check failed");
-        assert!(!page.stations.is_empty() && !countries.is_empty() && !tags.is_empty());
+        check_live_directory().await;
+        check_live_facet_agreement().await;
+    }
+}
+
+async fn check_live_directory() {
+    let (page, countries, tags) = tokio::try_join!(
+        browse::search(browse::Query {
+            limit: 40,
+            ..Default::default()
+        }),
+        browse::countries(),
+        browse::tags(),
+    )
+    .expect("live directory check failed");
+    assert!(!page.stations.is_empty() && !countries.is_empty() && !tags.is_empty());
+    println!(
+        "PASS: live directory returned {} stations ({} offered), {} countries and {} genres",
+        page.stations.len(),
+        page.offered,
+        countries.len(),
+        tags.len()
+    );
+    let normalized_name = browse::search(browse::Query {
+        name: "[REE] Radio Exterior de España".into(),
+        limit: 20,
+        ..Default::default()
+    })
+    .await
+    .expect("live displayed-name check failed");
+    let percentages = browse::search(browse::Query {
+        name: "100%".into(),
+        limit: 10,
+        ..Default::default()
+    })
+    .await
+    .expect("live literal-percent check failed");
+    assert!(normalized_name
+        .stations
+        .iter()
+        .any(|station| station.name == "[REE] Radio Exterior de España"));
+    assert!(!percentages.stations.is_empty());
+    assert!(percentages
+        .stations
+        .iter()
+        .all(|station| station.name.contains("100%")));
+    println!("PASS: live displayed-name and literal-percent searches");
+    let germany = browse::search(browse::Query {
+        country_code: "DE".into(),
+        offset: 300,
+        limit: 100,
+        ..Default::default()
+    })
+    .await
+    .expect("live duplicate check failed");
+    let laut: Vec<_> = germany
+        .stations
+        .iter()
+        .filter(|station| station.url.ends_with("//stream.laut.fm/1-4-1"))
+        .collect();
+    assert!(laut.len() <= 1);
+    if laut.first().is_some_and(|station| {
+        station
+            .aliases
+            .iter()
+            .any(|address| address.contains("1-4-1.stream.laut.fm/1-4-1?"))
+    }) {
         println!(
-            "PASS: live directory returned {} stations ({} offered), {} countries and {} genres",
-            page.stations.len(),
-            page.offered,
-            countries.len(),
-            tags.len()
+            "PASS: live 1-4-1 laut.fm submissions collapse across different checked addresses"
         );
-        let normalized_name = browse::search(browse::Query {
-            name: "[REE] Radio Exterior de España".into(), limit: 20, ..Default::default()
-        }).await.expect("live displayed-name check failed");
-        let percentages = browse::search(browse::Query {
-            name: "100%".into(), limit: 10, ..Default::default()
-        }).await.expect("live literal-percent check failed");
-        assert!(normalized_name.stations.iter().any(|station| station.name == "[REE] Radio Exterior de España"));
-        assert!(!percentages.stations.is_empty());
-        assert!(percentages.stations.iter().all(|station| station.name.contains("100%")));
-        println!("PASS: live displayed-name and literal-percent searches");
-        let germany = browse::search(browse::Query {
-            country_code: "DE".into(), offset: 300, limit: 100, ..Default::default()
-        }).await.expect("live duplicate check failed");
-        let laut: Vec<_> = germany.stations.iter().filter(|station| {
-            station.url.ends_with("//stream.laut.fm/1-4-1")
-        }).collect();
-        assert!(laut.len() <= 1);
-        if laut.first().is_some_and(|station| station.aliases.iter().any(|address| address.contains("1-4-1.stream.laut.fm/1-4-1?"))) {
-            println!("PASS: live 1-4-1 laut.fm submissions collapse across different checked addresses");
-        } else {
-            println!("SKIP: the sampled German page did not contain both 1-4-1 submissions");
+    } else {
+        println!("SKIP: the sampled German page did not contain both 1-4-1 submissions");
+    }
+}
+
+async fn check_live_facet_agreement() {
+    for (codec, bitrate) in [("OGG", ""), ("AAC", "192")] {
+        let query = || browse::Query {
+            name: "techno".into(),
+            country_code: "DE".into(),
+            codec: codec.into(),
+            bitrate: bitrate.into(),
+            limit: 100,
+            ..Default::default()
+        };
+        let (formats, countries, rates, page) = tokio::try_join!(
+            browse::facets(browse::Query {
+                codec: String::new(),
+                ..query()
+            }),
+            browse::facets(browse::Query {
+                country_code: String::new(),
+                ..query()
+            }),
+            browse::facets(browse::Query {
+                bitrate: String::new(),
+                ..query()
+            }),
+            browse::search(query()),
+        )
+        .expect("live name-filtered check failed");
+        if formats.sampled || countries.sampled || rates.sampled || page.has_more {
+            println!("SKIP: exact count comparison for {codec}/{bitrate} needs more than one tally or page");
+            continue;
         }
-        for (codec, bitrate) in [("OGG", ""), ("AAC", "192")] {
-            let query = || browse::Query {
-                name: "techno".into(),
-                country_code: "DE".into(),
-                codec: codec.into(),
-                bitrate: bitrate.into(),
-                limit: 100,
-                ..Default::default()
-            };
-            let (formats, countries, rates, page) = tokio::try_join!(
-                browse::facets(browse::Query {
-                    codec: String::new(),
-                    ..query()
-                }),
-                browse::facets(browse::Query {
-                    country_code: String::new(),
-                    ..query()
-                }),
-                browse::facets(browse::Query {
-                    bitrate: String::new(),
-                    ..query()
-                }),
-                browse::search(query()),
-            )
-            .expect("live name-filtered check failed");
-            if formats.sampled || countries.sampled || rates.sampled || page.has_more {
-                println!("SKIP: exact count comparison for {codec}/{bitrate} needs more than one tally or page");
-                continue;
-            }
-            let expected = page.stations.len() as u32;
-            let format_count = formats
-                .codecs
+        let expected = u32::try_from(page.stations.len()).expect("directory page size fits u32");
+        let format_count = formats
+            .codecs
+            .iter()
+            .find(|bucket| bucket.key == codec)
+            .map_or(0, |bucket| bucket.stations);
+        let country_count = countries
+            .countries
+            .iter()
+            .find(|country| country.code == "DE")
+            .map_or(0, |country| country.stations);
+        assert_eq!(
+            format_count, expected,
+            "selected format must match the search"
+        );
+        assert_eq!(
+            country_count, expected,
+            "selected country must match the search"
+        );
+        if !bitrate.is_empty() {
+            let rate_count = rates
+                .bitrates
                 .iter()
-                .find(|bucket| bucket.key == codec)
+                .find(|bucket| bucket.key == bitrate)
                 .map_or(0, |bucket| bucket.stations);
-            let country_count = countries
-                .countries
-                .iter()
-                .find(|country| country.code == "DE")
-                .map_or(0, |country| country.stations);
             assert_eq!(
-                format_count, expected,
-                "selected format must match the search"
+                rate_count, expected,
+                "selected bitrate must match the search"
             );
-            assert_eq!(
-                country_count, expected,
-                "selected country must match the search"
-            );
-            if !bitrate.is_empty() {
-                let rate_count = rates
-                    .bitrates
-                    .iter()
-                    .find(|bucket| bucket.key == bitrate)
-                    .map_or(0, |bucket| bucket.stations);
-                assert_eq!(
-                    rate_count, expected,
-                    "selected bitrate must match the search"
-                );
-            }
-            println!("PASS: live techno/DE/{codec}/{bitrate} counts agree with {expected} search results");
         }
+        println!(
+            "PASS: live techno/DE/{codec}/{bitrate} counts agree with {expected} search results"
+        );
     }
 }

@@ -74,7 +74,7 @@ jobs:
   native-check:
     name: Native compile check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -92,10 +92,29 @@ jobs:
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev
       - name: Select stable Rust on the hosted runner
         run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Install Rustfmt and Clippy
+        if: runner.os == 'Windows'
+        run: rustup component add --toolchain stable rustfmt clippy
+      - name: Check Rust formatting
+        if: runner.os == 'Windows'
+        run: cargo +stable fmt --manifest-path src-tauri/Cargo.toml --all --check
+      - name: Lint the Rust workspace with pedantic checks
+        if: runner.os == 'Windows'
+        run: cargo +stable clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings -D clippy::pedantic
       # The app crate has test=false: GUI dependencies are compile-checked,
       # while runnable Rust regression tests belong in aerowave-core.
       - name: Compile-check the workspace without packaging or launching the app
         run: cargo +stable check --manifest-path src-tauri/Cargo.toml --workspace --locked
+      - name: Compile-check the workspace on its minimum supported Rust toolchain
+        shell: pwsh
+        run: |
+          $metadata = cargo +stable metadata --manifest-path src-tauri/Cargo.toml --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $minimum = $metadata.packages | Where-Object name -eq 'aerowave' | Select-Object -ExpandProperty rust_version
+          if (-not $minimum) { throw 'The workspace does not declare a minimum Rust version.' }
+          rustup toolchain install $minimum --profile minimal --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo "+$minimum" check --manifest-path src-tauri/Cargo.toml --workspace --all-targets --locked
       - name: Run Windows radio fixtures over loopback
         if: runner.os == 'Windows'
         shell: pwsh
@@ -109,6 +128,8 @@ jobs:
           cargo +stable run --manifest-path src-tauri/Cargo.toml --locked --offline --example networkcheck
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo +stable run --manifest-path src-tauri/Cargo.toml --locked --offline --example directorycheck
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable run --manifest-path src-tauri/Cargo.toml --locked --offline --example sourcecheck
       - name: Install Linux media-session test dependencies
         if: runner.os == 'Linux'
         run: |

@@ -5,6 +5,7 @@
 //! backup-folder worker each have one queued job. A stalled preferred share
 //! cannot consume the backup worker; callers have their own five-second limit.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
@@ -19,16 +20,19 @@ pub struct Pick {
     pub completed_at: Instant,
 }
 
+type ScanResult = Result<Vec<PathBuf>, String>;
+type AuthorizeTrack = Box<dyn FnOnce(&Path) -> Result<(), String> + Send>;
+
 enum Job {
     Scan {
         path: PathBuf,
-        reply: oneshot::Sender<Vec<PathBuf>>,
+        reply: oneshot::Sender<ScanResult>,
     },
     Pick {
         path: PathBuf,
         held: Option<PathBuf>,
         recent: Arc<RecentTracks>,
-        authorize: Box<dyn FnOnce(&Path) -> Result<(), String> + Send>,
+        authorize: AuthorizeTrack,
         reply: oneshot::Sender<Result<Option<Pick>, String>>,
     },
 }
@@ -47,6 +51,13 @@ pub struct Scanner {
     backup: mpsc::SyncSender<Job>,
 }
 
+fn queue_error(error: &mpsc::TrySendError<Job>) -> String {
+    match error {
+        mpsc::TrySendError::Full(_) => "folder scanner is busy".into(),
+        mpsc::TrySendError::Disconnected(_) => "folder scanner stopped".into(),
+    }
+}
+
 impl Scanner {
     pub fn new() -> Self {
         Self::with_scan(library::scan)
@@ -54,82 +65,77 @@ impl Scanner {
 
     /// The injected scanner lets the non-disruptive probe hold one lane open
     /// without depending on a real network filesystem or touching app data.
-    pub fn with_scan(scan: impl Fn(&Path) -> Vec<PathBuf> + Send + Sync + 'static) -> Self {
-        let scan = Arc::new(scan);
+    pub fn with_scan(
+        scan: impl Fn(&Path) -> io::Result<Vec<PathBuf>> + Send + Sync + 'static,
+    ) -> Self {
         fn worker(
             name: &str,
-            scan: Arc<impl Fn(&Path) -> Vec<PathBuf> + Send + Sync + 'static>,
+            scan: Arc<impl Fn(&Path) -> io::Result<Vec<PathBuf>> + Send + Sync + 'static>,
         ) -> mpsc::SyncSender<Job> {
             let (jobs, receiver) = mpsc::sync_channel::<Job>(1);
             std::thread::Builder::new()
                 .name(format!("aerowave-folder-{name}"))
-                .spawn(move || loop {
-                    let job = match receiver.recv() {
-                        Ok(job) => job,
-                        Err(_) => break,
+                .spawn(move || {
+                    let scan_folder = |path: &Path| {
+                        scan(path).map_err(|error| format!("Could not scan folder: {error}"))
                     };
-                    // A timed-out or dismissed request has no consumer. It may
-                    // still finish in the OS, but cannot modify alarm state.
-                    if job.abandoned() {
-                        continue;
-                    }
-                    match job {
-                        Job::Scan { path, reply } => {
-                            let _ = reply.send(scan(&path));
+                    while let Ok(job) = receiver.recv() {
+                        // Skip queued work after the consumer has gone away.
+                        if job.abandoned() {
+                            continue;
                         }
-                        Job::Pick {
-                            path,
-                            held,
-                            recent,
-                            authorize,
-                            reply,
-                        } => {
-                            let files = scan(&path);
-                            // Cancellation can arrive while the filesystem is
-                            // inside scan(). Do not then enter scope's own
-                            // canonicalization for an obsolete request.
-                            if reply.is_closed() {
-                                continue;
+                        match job {
+                            Job::Scan { path, reply } => {
+                                let _ = reply.send(scan_folder(&path));
                             }
-                            let track = held
-                                .filter(|track| files.contains(track))
-                                .or_else(|| library::choose_random(&files, &recent));
-                            let result = track
-                                .map(|track| {
-                                    authorize(&track)?;
-                                    Ok(Pick {
-                                        path: track,
-                                        total: files.len(),
-                                        completed_at: Instant::now(),
-                                    })
-                                })
-                                .transpose();
-                            let _ = reply.send(result);
+                            Job::Pick {
+                                path,
+                                held,
+                                recent,
+                                authorize,
+                                reply,
+                            } => {
+                                let files = scan_folder(&path);
+                                // Cancellation can arrive during the scan. Skip
+                                // canonicalization for an obsolete request.
+                                if reply.is_closed() {
+                                    continue;
+                                }
+                                let result = files.and_then(|files| {
+                                    let track = held
+                                        .filter(|track| files.contains(track))
+                                        .or_else(|| library::choose_random(&files, &recent));
+                                    track
+                                        .map(|track| {
+                                            authorize(&track)?;
+                                            Ok(Pick {
+                                                path: track,
+                                                total: files.len(),
+                                                completed_at: Instant::now(),
+                                            })
+                                        })
+                                        .transpose()
+                                });
+                                let _ = reply.send(result);
+                            }
                         }
                     }
                 })
                 .expect("start folder scanner");
             jobs
         }
+        let scan = Arc::new(scan);
         Self {
             preferred: worker("preferred", scan.clone()),
             backup: worker("backup", scan),
         }
     }
 
-    pub fn scan(&self, path: PathBuf) -> Result<oneshot::Receiver<Vec<PathBuf>>, String> {
+    pub fn scan(&self, path: PathBuf) -> Result<oneshot::Receiver<ScanResult>, String> {
         let (reply, receiver) = oneshot::channel();
         self.preferred
             .try_send(Job::Scan { path, reply })
-            .map_err(|_| "folder scanner is busy".to_string())?;
-        Ok(receiver)
-    }
-
-    pub fn scan_backup(&self, path: PathBuf) -> Result<oneshot::Receiver<Vec<PathBuf>>, String> {
-        let (reply, receiver) = oneshot::channel();
-        self.backup
-            .try_send(Job::Scan { path, reply })
-            .map_err(|_| "backup folder scanner is busy".to_string())?;
+            .map_err(|error| queue_error(&error))?;
         Ok(receiver)
     }
 
@@ -154,7 +160,7 @@ impl Scanner {
             authorize: Box::new(authorize),
             reply,
         })
-        .map_err(|_| "folder scanner is busy".to_string())?;
+        .map_err(|error| queue_error(&error))?;
         Ok(receiver)
     }
 }

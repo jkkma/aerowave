@@ -38,22 +38,28 @@ pub enum WakePolicy {
     ImportantOnly,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Standby {
+    #[default]
+    Traditional,
+    Modern {
+        wake_alarm_present: bool,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PowerFacts {
     pub known: bool,
-    pub sleep_s1: bool,
-    pub sleep_s2: bool,
-    pub sleep_s3: bool,
-    pub hibernate: bool,
+    pub deepest_sleep: Option<SleepState>,
     pub rtc_wake: Option<SleepState>,
-    pub modern_standby: bool,
-    pub wake_alarm_present: bool,
+    pub standby: Standby,
     pub on_battery: Option<bool>,
     pub policy: WakePolicy,
 }
 
 /// Windows absolute timer deadlines are positive 100 ns ticks since 1601.
 /// Zero and negative values would instead describe an immediate/relative timer.
+#[must_use]
 pub fn unix_ms_to_filetime(at_ms: i64) -> Option<i64> {
     at_ms
         .checked_add(11_644_473_600_000)
@@ -63,39 +69,38 @@ pub fn unix_ms_to_filetime(at_ms: i64) -> Option<i64> {
 
 /// Chooses the native sleep path only from a successful capability query.
 /// Unknown facts and a known machine with no sleep state both return `None`.
+#[must_use]
 pub fn sleep_method(facts: PowerFacts) -> Option<SleepMethod> {
     if !facts.known {
-        None
-    } else if facts.modern_standby {
-        Some(SleepMethod::ModernStandby)
-    } else if facts.sleep_s1 || facts.sleep_s2 || facts.sleep_s3 {
-        Some(SleepMethod::Suspend)
-    } else {
-        None
+        return None;
+    }
+    match (facts.standby, facts.deepest_sleep) {
+        (Standby::Modern { .. }, _) => Some(SleepMethod::ModernStandby),
+        (
+            Standby::Traditional,
+            Some(SleepState::Sleep1 | SleepState::Sleep2 | SleepState::Sleep3),
+        ) => Some(SleepMethod::Suspend),
+        _ => None,
     }
 }
 
+#[must_use]
 pub fn classify_capabilities(facts: PowerFacts) -> PowerCapabilities {
     let sleep_supported = sleep_method(facts).is_some();
     // A machine capable of S3 normally sleeps there. RTC support for a
     // shallower state alone must not be presented as support for that sleep.
-    let deepest = if facts.sleep_s3 {
-        Some(SleepState::Sleep3)
-    } else if facts.sleep_s2 {
-        Some(SleepState::Sleep2)
-    } else if facts.sleep_s1 {
-        Some(SleepState::Sleep1)
-    } else if facts.hibernate {
-        Some(SleepState::Hibernate)
-    } else {
-        None
-    };
-    let rtc_wake = match (deepest, facts.rtc_wake) {
+    let rtc_wake = match (facts.deepest_sleep, facts.rtc_wake) {
         (Some(sleep), Some(wake)) => wake >= sleep,
         _ => false,
     };
-    let wake_supported =
-        facts.known && (rtc_wake || (facts.modern_standby && facts.wake_alarm_present));
+    let modern_standby = matches!(facts.standby, Standby::Modern { .. });
+    let standby_wake = matches!(
+        facts.standby,
+        Standby::Modern {
+            wake_alarm_present: true
+        }
+    );
+    let wake_supported = facts.known && (rtc_wake || standby_wake);
     let supply = match facts.on_battery {
         Some(true) => "on battery",
         Some(false) => "while plugged in",
@@ -116,12 +121,12 @@ pub fn classify_capabilities(facts: PowerFacts) -> PowerCapabilities {
         match facts.policy {
             WakePolicy::Disabled => (Some(false), format!("Windows wake timers are disabled {supply}. Choose Enable under Sleep > Allow wake timers for Aerowave alarms.")),
             WakePolicy::ImportantOnly => (Some(false), format!("Windows allows only important wake timers {supply}. Choose Enable under Sleep > Allow wake timers for Aerowave alarms.")),
-            WakePolicy::Enabled if facts.modern_standby => (None, format!("Windows wake timers are enabled {supply}.")),
+            WakePolicy::Enabled if modern_standby => (None, format!("Windows wake timers are enabled {supply}.")),
             WakePolicy::Enabled => (Some(true), format!("Windows wake timers are enabled {supply}. Keep Aerowave running, including in the tray, for alarms to wake this PC.")),
             WakePolicy::Unknown => (None, format!("Windows could not confirm whether alarm wake timers are allowed {supply}. Check Sleep > Allow wake timers in your power plan.")),
         }
     };
-    if facts.modern_standby {
+    if modern_standby {
         message.push_str(" This PC uses Modern Standby. Windows can pause desktop apps, so automatic alarm wake is unverified and not guaranteed. Keep this PC awake for dependable alarms.");
     }
     message.push_str(" Alarms cannot turn on a shut-down PC.");
@@ -142,7 +147,7 @@ mod tests {
     fn traditional() -> PowerFacts {
         PowerFacts {
             known: true,
-            sleep_s3: true,
+            deepest_sleep: Some(SleepState::Sleep3),
             rtc_wake: Some(SleepState::Hibernate),
             on_battery: Some(false),
             policy: WakePolicy::Enabled,
@@ -172,15 +177,15 @@ mod tests {
     fn sleep_method_selects_the_supported_windows_path() {
         for sleep in [
             PowerFacts {
-                sleep_s1: true,
+                deepest_sleep: Some(SleepState::Sleep1),
                 ..PowerFacts::default()
             },
             PowerFacts {
-                sleep_s2: true,
+                deepest_sleep: Some(SleepState::Sleep2),
                 ..PowerFacts::default()
             },
             PowerFacts {
-                sleep_s3: true,
+                deepest_sleep: Some(SleepState::Sleep3),
                 ..PowerFacts::default()
             },
         ] {
@@ -196,7 +201,9 @@ mod tests {
         assert_eq!(
             sleep_method(PowerFacts {
                 known: true,
-                modern_standby: true,
+                standby: Standby::Modern {
+                    wake_alarm_present: false
+                },
                 ..PowerFacts::default()
             }),
             Some(SleepMethod::ModernStandby)
@@ -212,8 +219,10 @@ mod tests {
                 ..PowerFacts::default()
             },
             PowerFacts {
-                modern_standby: true,
-                sleep_s3: true,
+                standby: Standby::Modern {
+                    wake_alarm_present: false,
+                },
+                deepest_sleep: Some(SleepState::Sleep3),
                 ..PowerFacts::default()
             },
         ] {
@@ -226,8 +235,10 @@ mod tests {
     fn modern_standby_takes_precedence_over_legacy_sleep_states() {
         let facts = PowerFacts {
             known: true,
-            sleep_s3: true,
-            modern_standby: true,
+            deepest_sleep: Some(SleepState::Sleep3),
+            standby: Standby::Modern {
+                wake_alarm_present: false,
+            },
             ..PowerFacts::default()
         };
         assert_eq!(sleep_method(facts), Some(SleepMethod::ModernStandby));
@@ -262,8 +273,9 @@ mod tests {
         ] {
             let result = classify_capabilities(PowerFacts {
                 known: true,
-                modern_standby: true,
-                wake_alarm_present: true,
+                standby: Standby::Modern {
+                    wake_alarm_present: true,
+                },
                 policy,
                 ..PowerFacts::default()
             });
@@ -291,7 +303,9 @@ mod tests {
         assert_eq!(no_rtc.wake_allowed, Some(false));
         let modern_no_alarm = classify_capabilities(PowerFacts {
             known: true,
-            modern_standby: true,
+            standby: Standby::Modern {
+                wake_alarm_present: false,
+            },
             policy: WakePolicy::Enabled,
             ..PowerFacts::default()
         });
@@ -304,7 +318,6 @@ mod tests {
         for wake in [SleepState::Sleep1, SleepState::Sleep2] {
             assert!(
                 !classify_capabilities(PowerFacts {
-                    sleep_s1: true,
                     rtc_wake: Some(wake),
                     ..traditional()
                 })
@@ -325,8 +338,7 @@ mod tests {
             );
         }
         let hibernate_only = PowerFacts {
-            sleep_s3: false,
-            hibernate: true,
+            deepest_sleep: Some(SleepState::Hibernate),
             ..traditional()
         };
         let result = classify_capabilities(hibernate_only);
@@ -340,7 +352,7 @@ mod tests {
             .wake_supported
         );
         let no_sleep = classify_capabilities(PowerFacts {
-            sleep_s3: false,
+            deepest_sleep: None,
             ..traditional()
         });
         assert!(!no_sleep.wake_supported);

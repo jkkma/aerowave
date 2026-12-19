@@ -6,5 +6,5 @@ fn main() {
     {
         println!("cargo:rustc-cdylib-link-arg=-Wl,--exclude-all-symbols");
     }
-    tauri_build::build()
+    tauri_build::build();
 }

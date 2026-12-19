@@ -1,6 +1,12 @@
 //! Playback time at ICY byte boundaries. Radio servers can deliver many
 //! seconds in one burst, and a nominal bitrate need not describe VBR audio.
 
+use num_traits::ToPrimitive;
+
+const ADTS_FREQUENCIES: [u32; 13] = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+];
+
 #[derive(Clone, Copy)]
 struct Frame {
     length: usize,
@@ -47,6 +53,7 @@ fn mp3(header: &[u8]) -> Option<Frame> {
 }
 
 /// Used by the relay diagnostic to check that stripped frames still align.
+#[must_use]
 pub fn mp3_frame_length(header: &[u8]) -> Option<usize> {
     if header.len() < 4 || header[0] != 0xff || header[1] & 0xe0 != 0xe0 {
         return None;
@@ -61,10 +68,7 @@ fn frame(header: &[u8]) -> Option<Frame> {
     if header[1] & 0xf6 != 0xf0 {
         return mp3(header);
     }
-    const FREQUENCIES: [u32; 13] = [
-        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
-    ];
-    let frequency = *FREQUENCIES.get(((header[2] >> 2) & 15) as usize)?;
+    let frequency = *ADTS_FREQUENCIES.get(usize::from((header[2] >> 2) & 15))?;
     let samples = 1024 * (u32::from(header[6] & 3) + 1);
     let length = (usize::from(header[3] & 3) << 11)
         | (usize::from(header[4]) << 3)
@@ -130,16 +134,19 @@ impl RadioClock {
         }
     }
 
+    #[must_use]
     pub fn byte_position(&self) -> u64 {
         self.bytes
     }
 
+    #[must_use]
     pub fn seconds(&self, kbps: Option<u32>) -> Option<f64> {
         if self.synchronized {
             return Some(self.seconds);
         }
-        kbps.filter(|&rate| rate > 0)
-            .map(|rate| self.bytes as f64 / (125.0 * f64::from(rate)))
+        let rate = kbps.filter(|&rate| rate > 0)?;
+        // Byte position stays exact while playback time is an estimate.
+        Some(self.bytes.to_f64()? / (125.0 * f64::from(rate)))
     }
 }
 
@@ -156,17 +163,10 @@ mod tests {
             let mut packet = vec![0; mp3_frame_length(&header).unwrap()];
             packet[..4].copy_from_slice(&header);
             mp3.extend(packet);
-            let size: usize = if i % 2 == 0 { 210 } else { 480 };
-            let mut packet = vec![0; size];
-            packet[..7].copy_from_slice(&[
-                255,
-                241,
-                0x50,
-                0x80,
-                (size >> 3) as u8,
-                ((size & 7) << 5) as u8,
-                0,
-            ]);
+            let size: u16 = if i % 2 == 0 { 210 } else { 480 };
+            let [size_hi, size_lo] = (size << 5).to_be_bytes();
+            let mut packet = vec![0; usize::from(size)];
+            packet[..7].copy_from_slice(&[255, 241, 0x50, 0x80, size_hi, size_lo, 0]);
             adts.extend(packet);
         }
         for (data, samples) in [(mp3, 1152), (adts, 1024)] {
@@ -176,7 +176,7 @@ mod tests {
             }
             assert_eq!(clock.byte_position(), data.len() as u64);
             assert!(
-                (clock.seconds(Some(64)).unwrap() - 100.0 * samples as f64 / 44100.0).abs()
+                (clock.seconds(Some(64)).unwrap() - 100.0 * f64::from(samples) / 44100.0).abs()
                     < 0.00001
             );
         }

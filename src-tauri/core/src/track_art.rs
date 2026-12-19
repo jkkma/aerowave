@@ -239,7 +239,11 @@ mod tests {
             frame.extend_from_slice(data);
 
             tag.extend_from_slice(b"APIC");
-            tag.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+            tag.extend_from_slice(
+                &u32::try_from(frame.len())
+                    .expect("fixture length fits u32")
+                    .to_be_bytes(),
+            );
             tag.extend_from_slice(&[0, 0]);
             tag.extend_from_slice(&frame);
         }
@@ -272,15 +276,15 @@ mod tests {
     fn m4a_with_picture(data: &[u8]) -> Vec<u8> {
         let mut data_payload = vec![0, 0, 0, 14, 0, 0, 0, 0]; // PNG, locale 0
         data_payload.extend_from_slice(data);
-        let covr = atom(b"covr", &atom(b"data", &data_payload));
-        let ilst = atom(b"ilst", &covr);
+        let covr = atom(*b"covr", &atom(*b"data", &data_payload));
+        let ilst = atom(*b"ilst", &covr);
         let mut meta_payload = vec![0; 4]; // Full-atom version and flags
         meta_payload.extend_from_slice(&ilst);
-        let meta = atom(b"meta", &meta_payload);
-        let udta = atom(b"udta", &meta);
-        let moov = atom(b"moov", &udta);
+        let meta = atom(*b"meta", &meta_payload);
+        let udta = atom(*b"udta", &meta);
+        let moov = atom(*b"moov", &udta);
         let ftyp_payload = b"M4A \x00\x00\x00\x00M4A isom".to_vec();
-        let mut out = atom(b"ftyp", &ftyp_payload);
+        let mut out = atom(*b"ftyp", &ftyp_payload);
         out.extend_from_slice(&moov);
         out
     }
@@ -293,7 +297,11 @@ mod tests {
         tags.extend_from_slice(&8u32.to_le_bytes());
         tags.extend_from_slice(b"Aerowave");
         tags.extend_from_slice(&1u32.to_le_bytes());
-        tags.extend_from_slice(&(comment.len() as u32).to_le_bytes());
+        tags.extend_from_slice(
+            &u32::try_from(comment.len())
+                .expect("fixture length fits u32")
+                .to_le_bytes(),
+        );
         tags.extend_from_slice(comment.as_bytes());
 
         let mut out = ogg_page(head, 2, 0);
@@ -311,29 +319,37 @@ mod tests {
         picture.extend_from_slice(&1u32.to_be_bytes()); // Height
         picture.extend_from_slice(&32u32.to_be_bytes()); // Color depth
         picture.extend_from_slice(&0u32.to_be_bytes()); // Indexed colors
-        picture.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        picture.extend_from_slice(
+            &u32::try_from(data.len())
+                .expect("fixture length fits u32")
+                .to_be_bytes(),
+        );
         picture.extend_from_slice(data);
         picture
     }
 
-    fn atom(name: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    fn atom(name: [u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(payload.len() + 8);
-        out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
-        out.extend_from_slice(name);
+        out.extend_from_slice(
+            &u32::try_from(payload.len() + 8)
+                .expect("atom size fits u32")
+                .to_be_bytes(),
+        );
+        out.extend_from_slice(&name);
         out.extend_from_slice(payload);
         out
     }
 
     fn ogg_page(packet: &[u8], header_type: u8, sequence: u32) -> Vec<u8> {
         let mut lacing = vec![255; packet.len() / 255];
-        lacing.push((packet.len() % 255) as u8);
+        lacing.push(u8::try_from(packet.len() % 255).expect("Ogg lace remainder fits u8"));
         let mut page = b"OggS\x00".to_vec();
         page.push(header_type);
         page.extend_from_slice(&0u64.to_le_bytes());
         page.extend_from_slice(&1u32.to_le_bytes());
         page.extend_from_slice(&sequence.to_le_bytes());
         page.extend_from_slice(&0u32.to_le_bytes());
-        page.push(lacing.len() as u8);
+        page.push(u8::try_from(lacing.len()).expect("fixture has at most 255 laces"));
         page.extend_from_slice(&lacing);
         page.extend_from_slice(packet);
         let checksum = ogg_crc(&page);
@@ -357,19 +373,16 @@ mod tests {
     }
 
     fn synchsafe(value: usize) -> [u8; 4] {
-        [
-            ((value >> 21) & 0x7f) as u8,
-            ((value >> 14) & 0x7f) as u8,
-            ((value >> 7) & 0x7f) as u8,
-            (value & 0x7f) as u8,
-        ]
+        assert!(value < 1 << 28, "fixture fits in a synchsafe integer");
+        [21, 14, 7, 0].map(|shift| u8::try_from((value >> shift) & 0x7f).unwrap())
     }
 
     fn u24(value: usize) -> [u8; 3] {
-        [
-            ((value >> 16) & 0xff) as u8,
-            ((value >> 8) & 0xff) as u8,
-            (value & 0xff) as u8,
-        ]
+        assert!(
+            value < 1 << 24,
+            "fixture fits in an unsigned 24-bit integer"
+        );
+        let [_, high, middle, low] = u32::try_from(value).unwrap().to_be_bytes();
+        [high, middle, low]
     }
 }

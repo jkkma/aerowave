@@ -7,8 +7,9 @@ npm test
 ```
 
 Use Node.js 24, Python 3.12 (available as `python`), Git, and a current stable
-Rust toolchain. The tests use Node and Python's standard libraries; `npm ci` is
-only needed for the Tauri development/build commands, not these regressions.
+Rust toolchain. The workspace declares its minimum supported Rust version in
+`src-tauri/Cargo.toml`. The tests use Node and Python's standard libraries.
+`npm ci` installs dependencies for the Tauri development and build commands.
 Rust dependencies come from the committed Cargo lockfile. A missing toolchain
 is a failed check, never an implicit skip.
 
@@ -35,6 +36,14 @@ npm run test:core
 
 ```sh
 cargo test --manifest-path src-tauri/Cargo.toml --locked -p aerowave-core
+```
+
+Run the workspace tests, formatting check, and pedantic Clippy from the repository root.
+
+```sh
+cargo test --manifest-path src-tauri/Cargo.toml --workspace --locked
+cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings -D clippy::pedantic
 ```
 
 `npm test` stops at the first failed suite. If Rust is unavailable, run the
@@ -73,10 +82,12 @@ The workflow separates these jobs on Ubuntu 24.04 and Windows Server 2022:
 
 1. Frontend and repository regressions, using Node 24 and Python 3.12.
 2. Rust core tests on stable Rust, with the committed lockfile.
-3. Native workspace `cargo check`, with Linux development headers installed on
-   the hosted runner. This verifies platform-specific Rust compilation and the
-   Tauri command boundary, but does not link an installer, launch the app or
-   qualify playback.
+3. Native workspace `cargo check` on stable and the declared minimum Rust
+   version, with Linux development headers installed on the hosted runner.
+   These compile checks cover the platform-specific Rust code and the Tauri
+   command boundary. The Windows job also checks formatting, treats Clippy
+   warnings including the pedantic lint group as errors, and runs the loopback
+   and folder fixtures.
 
 Check jobs have bounded timeouts, read-only repository permissions and no
 retained checkout credentials. Actions are pinned to release commits. No

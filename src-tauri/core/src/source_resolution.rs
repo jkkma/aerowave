@@ -11,6 +11,7 @@ pub enum Decision<T> {
 /// Saving a disabled/deleted alarm cancels only a ring still waiting for its
 /// source. Once published, the user must dismiss that already audible ring.
 /// A TEST preview is independent of the saved record with the same id.
+#[must_use]
 pub fn cancel_unresolved_ring(
     ringing_id: Option<&str>,
     changed_id: &str,
@@ -21,6 +22,7 @@ pub fn cancel_unresolved_ring(
 }
 
 /// A slow result may only publish into the exact occurrence that requested it.
+#[must_use]
 pub fn accepts_result(
     ringing_id: Option<&str>,
     expected_id: &str,
@@ -33,43 +35,70 @@ pub fn accepts_result(
 pub struct Resolution<T> {
     fallback_at_ms: u64,
     deadline_ms: u64,
-    preferred: Option<Option<T>>,
-    backup: Option<Option<T>>,
+    preferred: FolderResult<T>,
+    backup: FolderResult<T>,
+}
+
+enum FolderResult<T> {
+    Pending,
+    Missing,
+    Found(T),
+}
+
+impl<T> FolderResult<T> {
+    fn complete(&mut self, tracks: Option<T>) {
+        *self = tracks.map_or(Self::Missing, Self::Found);
+    }
+
+    fn take_track(&mut self) -> Option<T> {
+        match std::mem::replace(self, Self::Missing) {
+            Self::Found(track) => Some(track),
+            state => {
+                *self = state;
+                None
+            }
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        !matches!(self, Self::Pending)
+    }
 }
 
 impl<T> Resolution<T> {
+    #[must_use]
     pub fn new(start_ms: u64) -> Self {
         Self {
             fallback_at_ms: start_ms.saturating_add(2_000),
             deadline_ms: start_ms.saturating_add(5_000),
-            preferred: None,
-            backup: None,
+            preferred: FolderResult::Pending,
+            backup: FolderResult::Pending,
         }
     }
 
     pub fn preferred(&mut self, result: Option<T>, completed_ms: u64) {
         if completed_ms <= self.deadline_ms {
-            self.preferred = Some(result);
+            self.preferred.complete(result);
         }
     }
 
     pub fn backup(&mut self, result: Option<T>, completed_ms: u64) {
         if completed_ms <= self.deadline_ms {
-            self.backup = Some(result);
+            self.backup.complete(result);
         }
     }
 
     pub fn decide(&mut self, now_ms: u64) -> Option<Decision<T>> {
-        if let Some(track) = self.preferred.as_mut().and_then(Option::take) {
+        if let Some(track) = self.preferred.take_track() {
             return Some(Decision::Preferred(track));
         }
-        let preferred_failed = self.preferred.is_some();
+        let preferred_failed = self.preferred.is_complete();
         if preferred_failed || now_ms >= self.fallback_at_ms {
-            if let Some(track) = self.backup.as_mut().and_then(Option::take) {
+            if let Some(track) = self.backup.take_track() {
                 return Some(Decision::Backup(track));
             }
         }
-        if preferred_failed && self.backup.is_some() || now_ms >= self.deadline_ms {
+        if preferred_failed && self.backup.is_complete() || now_ms >= self.deadline_ms {
             return Some(Decision::Unavailable);
         }
         None
@@ -102,6 +131,15 @@ mod tests {
         r.preferred(None::<&str>, 11);
         r.backup(Some("backup"), 11);
         assert_eq!(r.decide(11), Some(Decision::Backup("backup")));
+    }
+
+    #[test]
+    fn one_missing_folder_still_leaves_the_other_pending() {
+        let mut resolution = Resolution::<&str>::new(10);
+        resolution.backup(None, 11);
+        assert_eq!(resolution.decide(11), None);
+        resolution.preferred(None, 12);
+        assert_eq!(resolution.decide(12), Some(Decision::Unavailable));
     }
 
     #[test]

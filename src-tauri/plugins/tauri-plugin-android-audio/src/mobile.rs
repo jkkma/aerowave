@@ -1,6 +1,7 @@
 use tauri::{
+    ipc::{CommandArg, CommandItem, InvokeError},
     plugin::{PluginApi, PluginHandle},
-    AppHandle, Runtime,
+    Runtime, State,
 };
 
 use crate::models::{
@@ -48,13 +49,16 @@ const PLUGIN_IDENTIFIER: &str = "com.aerowave.audio";
 
 pub struct AndroidAudio<R: Runtime>(PluginHandle<R>);
 
-pub fn init<R: Runtime>(
-    _app: &AppHandle<R>,
-    api: PluginApi<R, ()>,
-) -> Result<AndroidAudio<R>, String> {
+pub(super) fn init<R: Runtime>(api: PluginApi<R, ()>) -> Result<AndroidAudio<R>, String> {
     api.register_android_plugin(PLUGIN_IDENTIFIER, "AndroidAudioPlugin")
         .map(AndroidAudio)
         .map_err(|error| error.to_string())
+}
+
+impl<'de, R: Runtime> CommandArg<'de, R> for &'de AndroidAudio<R> {
+    fn from_command(command: CommandItem<'de, R>) -> Result<Self, InvokeError> {
+        State::<AndroidAudio<R>>::from_command(command).map(|state| state.inner())
+    }
 }
 
 impl<R: Runtime> AndroidAudio<R> {
@@ -221,18 +225,208 @@ impl<R: Runtime> AndroidAudio<R> {
             .map_err(|e| e.to_string())
     }
 
-    pub fn read_backup_file(&self) -> Result<Option<String>, String> {
+    pub async fn read_backup_file(&self) -> Result<Option<String>, String> {
         self.0
-            .run_mobile_plugin("readBackupFile", ())
+            .run_mobile_plugin_async("readBackupFile", ())
+            .await
             .map_err(|e| e.to_string())
     }
 
-    pub fn save_backup_file(
+    pub async fn save_backup_file(
         &self,
         payload: SaveBackupFilePayload,
     ) -> Result<Option<String>, String> {
         self.0
-            .run_mobile_plugin("saveBackupFile", payload)
+            .run_mobile_plugin_async("saveBackupFile", payload)
+            .await
             .map_err(|e| e.to_string())
     }
+}
+
+#[tauri::command]
+pub(super) fn play<R: Runtime>(
+    audio: &AndroidAudio<R>,
+    payload: PlayPayload,
+) -> Result<PlaybackState, String> {
+    audio.play(payload)
+}
+
+#[tauri::command]
+pub(super) fn pause<R: Runtime>(audio: &AndroidAudio<R>) -> Result<PlaybackState, String> {
+    audio.pause()
+}
+
+#[tauri::command]
+pub(super) fn resume<R: Runtime>(audio: &AndroidAudio<R>) -> Result<PlaybackState, String> {
+    audio.resume()
+}
+
+#[tauri::command]
+pub(super) fn stop<R: Runtime>(audio: &AndroidAudio<R>) -> Result<PlaybackState, String> {
+    audio.stop()
+}
+
+#[tauri::command]
+pub(super) fn get_state<R: Runtime>(audio: &AndroidAudio<R>) -> Result<PlaybackState, String> {
+    audio.get_state()
+}
+
+#[tauri::command]
+pub(super) fn set_volume<R: Runtime>(
+    audio: &AndroidAudio<R>,
+    payload: VolumePayload,
+) -> Result<PlaybackState, String> {
+    audio.set_volume(payload)
+}
+
+#[tauri::command]
+pub(super) fn set_player_fullscreen<R: Runtime>(
+    audio: &AndroidAudio<R>,
+    payload: SetPlayerFullscreenPayload,
+) -> Result<(), String> {
+    audio.set_player_fullscreen(payload)
+}
+
+#[tauri::command]
+pub(super) fn update_artwork<R: Runtime>(
+    audio: &AndroidAudio<R>,
+    payload: ArtworkPayload,
+) -> Result<PlaybackState, String> {
+    audio.update_artwork(payload)
+}
+
+#[tauri::command]
+pub(super) fn set_metadata_enabled<R: Runtime>(
+    audio: &AndroidAudio<R>,
+    payload: MetadataEnabledPayload,
+) -> Result<PlaybackState, String> {
+    audio.set_metadata_enabled(payload)
+}
+
+#[tauri::command]
+pub(super) fn set_sleep_timer<R: Runtime>(
+    audio: &AndroidAudio<R>,
+    payload: SleepTimerPayload,
+) -> Result<SleepTimerSnapshot, String> {
+    audio.set_sleep_timer(payload)
+}
+
+#[tauri::command]
+pub(super) fn cancel_sleep_timer<R: Runtime>(
+    audio: &AndroidAudio<R>,
+) -> Result<SleepTimerSnapshot, String> {
+    audio.cancel_sleep_timer()
+}
+
+#[tauri::command]
+pub(super) fn get_sleep_timer<R: Runtime>(
+    audio: &AndroidAudio<R>,
+) -> Result<SleepTimerSnapshot, String> {
+    audio.get_sleep_timer()
+}
+
+#[tauri::command]
+pub(super) fn sync_alarms<R: Runtime>(
+    audio: &AndroidAudio<R>,
+    payload: SyncAlarmsPayload,
+) -> Result<AlarmState, String> {
+    audio.sync_alarms(payload)
+}
+
+#[tauri::command]
+pub(super) fn get_alarm_state<R: Runtime>(audio: &AndroidAudio<R>) -> Result<AlarmState, String> {
+    audio.get_alarm_state()
+}
+
+#[tauri::command]
+pub(super) fn restore_alarms<R: Runtime>(
+    audio: &AndroidAudio<R>,
+    payload: SyncAlarmsPayload,
+) -> Result<AlarmState, String> {
+    audio.restore_alarms(payload)
+}
+
+#[tauri::command]
+pub(super) fn skip_alarm<R: Runtime>(
+    audio: &AndroidAudio<R>,
+    payload: SkipAlarmPayload,
+) -> Result<AlarmState, String> {
+    audio.skip_alarm(payload)
+}
+
+#[tauri::command]
+pub(super) fn snooze_alarm<R: Runtime>(
+    audio: &AndroidAudio<R>,
+    payload: AlarmIdPayload,
+) -> Result<AlarmState, String> {
+    audio.snooze_alarm(payload)
+}
+
+#[tauri::command]
+pub(super) fn dismiss_alarm<R: Runtime>(
+    audio: &AndroidAudio<R>,
+    payload: AlarmIdPayload,
+) -> Result<AlarmState, String> {
+    audio.dismiss_alarm(payload)
+}
+
+#[tauri::command]
+pub(super) fn test_alarm<R: Runtime>(
+    audio: &AndroidAudio<R>,
+    payload: TestAlarmPayload,
+) -> Result<AlarmState, String> {
+    audio.test_alarm(payload)
+}
+
+#[tauri::command]
+pub(super) fn open_alarm_settings<R: Runtime>(
+    audio: &AndroidAudio<R>,
+    payload: AlarmSettingsPayload,
+) -> Result<AlarmState, String> {
+    audio.open_alarm_settings(payload)
+}
+
+#[tauri::command]
+pub(super) fn export_alarm_logs<R: Runtime>(
+    audio: &AndroidAudio<R>,
+) -> Result<Option<AlarmLogExport>, String> {
+    audio.export_alarm_logs()
+}
+
+#[tauri::command]
+pub(super) fn pick_folder<R: Runtime>(
+    audio: &AndroidAudio<R>,
+) -> Result<Option<FolderInfo>, String> {
+    audio.pick_folder()
+}
+
+#[tauri::command]
+pub(super) fn folder_info<R: Runtime>(
+    audio: &AndroidAudio<R>,
+    payload: FolderPathPayload,
+) -> Result<FolderInfo, String> {
+    audio.folder_info(payload)
+}
+
+#[tauri::command]
+pub(super) fn random_track<R: Runtime>(
+    audio: &AndroidAudio<R>,
+    payload: RandomTrackPayload,
+) -> Result<TrackPick, String> {
+    audio.random_track(payload)
+}
+
+#[tauri::command]
+pub(super) async fn read_backup_file<R: Runtime>(
+    audio: &AndroidAudio<R>,
+) -> Result<Option<String>, String> {
+    audio.read_backup_file().await
+}
+
+#[tauri::command]
+pub(super) async fn save_backup_file<R: Runtime>(
+    audio: &AndroidAudio<R>,
+    payload: SaveBackupFilePayload,
+) -> Result<Option<String>, String> {
+    audio.save_backup_file(payload).await
 }

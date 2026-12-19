@@ -18,6 +18,7 @@ pub struct Request {
 
 /// Accept only opaque relay routes and an explicit loopback Host, preventing
 /// a web page's DNS name from being used to reach the local listener.
+#[must_use]
 pub fn request(head: &str) -> Option<Request> {
     let mut lines = head.split("\r\n");
     let mut parts = lines.next()?.split_whitespace();
@@ -75,9 +76,10 @@ pub fn request(head: &str) -> Option<Request> {
 
 /// Bound the PNG header before letting the native decoder allocate pixels.
 /// The player has already decoded its source and encoded a small PNG thumbnail.
+#[must_use]
 pub fn artwork_png(picture: &str) -> Option<Vec<u8>> {
     const MAX_BYTES: usize = 512 * 1024;
-    const MAX_ENCODED: usize = ((MAX_BYTES + 2) / 3) * 4;
+    const MAX_ENCODED: usize = MAX_BYTES.div_ceil(3) * 4;
     let encoded = picture.strip_prefix("data:image/png;base64,")?;
     if encoded.len() > MAX_ENCODED {
         return None;
@@ -100,6 +102,7 @@ pub enum ByteRange {
 
 /// Media elements ask for one interval at a time. Unsupported or malformed
 /// ranges are ignored; a valid interval outside the file gets HTTP 416.
+#[must_use]
 pub fn byte_range(header: Option<&str>, length: u64) -> ByteRange {
     let Some(value) = header.and_then(|value| value.strip_prefix("bytes=")) else {
         return ByteRange::Full;
@@ -149,6 +152,7 @@ pub fn byte_range(header: Option<&str>, length: u64) -> ByteRange {
 
 /// Kept in one place so folder picks cannot choose a format the relay refuses.
 /// WMA and AIFF are absent because the player cannot reliably decode them.
+#[must_use]
 pub fn content_type(extension: &str) -> Option<&'static str> {
     match extension.to_ascii_lowercase().as_str() {
         "mp3" => Some("audio/mpeg"),

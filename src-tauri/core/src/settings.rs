@@ -1,5 +1,7 @@
 //! Decide whether a settings save should change the operating-system startup entry.
 
+use std::io;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum AutostartAction {
     Enable,
@@ -8,6 +10,7 @@ pub enum AutostartAction {
     Keep,
 }
 
+#[must_use]
 pub fn autostart_action(
     want: bool,
     explicit: Option<bool>,
@@ -21,6 +24,24 @@ pub fn autostart_action(
         None if disabled_externally => AutostartAction::ReflectDisabled,
         None if !entry_matches => AutostartAction::Enable,
         None => AutostartAction::Keep,
+    }
+}
+
+/// Clear an external startup override only if removing the startup entry
+/// succeeded or the entry was already absent.
+///
+/// # Errors
+///
+/// Returns the removal error unless the entry was missing, or the error from
+/// clearing the override if that step fails.
+pub fn finish_disabling_autostart(
+    remove_entry: io::Result<()>,
+    clear_override: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    match remove_entry {
+        Ok(()) => clear_override(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => clear_override(),
+        Err(error) => Err(format!("cannot remove the Run entry: {error}")),
     }
 }
 
@@ -62,5 +83,26 @@ mod tests {
             autostart_action(true, None, true, false),
             AutostartAction::Keep
         );
+    }
+
+    #[test]
+    fn disabling_autostart_respects_absence_and_rejects_permission_failure() {
+        for remove_entry in [Ok(()), Err(io::ErrorKind::NotFound.into())] {
+            let mut cleared = false;
+            assert_eq!(
+                finish_disabling_autostart(remove_entry, || {
+                    cleared = true;
+                    Ok(())
+                }),
+                Ok(())
+            );
+            assert!(cleared, "a missing or removed entry can clear its override");
+        }
+
+        let denied = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+        let result = finish_disabling_autostart(Err(denied), || {
+            panic!("a failed removal must keep the previous startup override")
+        });
+        assert_eq!(result, Err("cannot remove the Run entry: denied".into()));
     }
 }

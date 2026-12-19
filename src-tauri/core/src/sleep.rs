@@ -9,6 +9,7 @@ const POWER_DISPATCH_GRACE_MS: u64 = 5_000;
 
 /// A power countdown must have recent elapsed-clock ticks before it can
 /// dispatch. Wall-clock corrections must not look like a resume or hide one.
+#[must_use]
 pub fn power_clock_interrupted(last_tick_ms: u64, now_ms: u64) -> bool {
     now_ms.saturating_sub(last_tick_ms) > POWER_DISPATCH_GRACE_MS
 }
@@ -69,10 +70,26 @@ pub enum SleepEffect {
 impl SleepSnapshot {
     /// Compatibility with fixed-clock callers. The desktop passes an elapsed
     /// clock through `start_monotonic` so wall corrections cannot move a timer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the duration is outside 1 minute to 24 hours or
+    /// the deadline cannot be represented.
     pub fn start(&mut self, now_ms: i64, minutes: u32, action: SleepAction) -> Result<(), String> {
-        self.start_monotonic(now_ms, now_ms.max(0) as u64, minutes, action)
+        self.start_monotonic(
+            now_ms,
+            u64::try_from(now_ms).unwrap_or_default(),
+            minutes,
+            action,
+        )
     }
 
+    /// Starts a timer with independent wall-clock and elapsed-clock readings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the duration is outside 1 minute to 24 hours or
+    /// either deadline cannot be represented.
     pub fn start_monotonic(
         &mut self,
         wall_ms: i64,
@@ -83,12 +100,12 @@ impl SleepSnapshot {
         if !(1..=1440).contains(&minutes) {
             return Err("Choose a sleep timer between 1 minute and 24 hours".into());
         }
-        let duration_ms = i64::from(minutes) * 60_000;
+        let duration_ms = minutes * 60_000;
         let ends_at_ms = wall_ms
-            .checked_add(duration_ms)
+            .checked_add(i64::from(duration_ms))
             .ok_or("The sleep timer deadline is out of range")?;
         let ends_at_elapsed_ms = elapsed_ms
-            .checked_add(duration_ms as u64)
+            .checked_add(u64::from(duration_ms))
             .ok_or("The sleep timer deadline is out of range")?;
         self.revision += 1;
         self.timer = Some(SleepTimer {
@@ -96,7 +113,7 @@ impl SleepSnapshot {
             action,
             ends_at_ms,
             execute_at_ms: None,
-            remaining_ms: duration_ms,
+            remaining_ms: i64::from(duration_ms),
             execute_remaining_ms: None,
             ends_at_elapsed_ms,
             execute_at_elapsed_ms: None,
@@ -113,11 +130,11 @@ impl SleepSnapshot {
         self.sampled_at_ms = self.sampled_at_ms.saturating_add(1).max(elapsed_ms);
         if let Some(timer) = self.timer.as_mut() {
             let remaining = timer.ends_at_elapsed_ms.saturating_sub(elapsed_ms);
-            timer.remaining_ms = remaining.min(i64::MAX as u64) as i64;
+            timer.remaining_ms = i64::try_from(remaining).unwrap_or(i64::MAX);
             timer.ends_at_ms = wall_ms.saturating_add(timer.remaining_ms);
             timer.execute_remaining_ms = timer
                 .execute_at_elapsed_ms
-                .map(|at| at.saturating_sub(elapsed_ms).min(i64::MAX as u64) as i64);
+                .map(|at| i64::try_from(at.saturating_sub(elapsed_ms)).unwrap_or(i64::MAX));
             timer.execute_at_ms = timer
                 .execute_remaining_ms
                 .map(|remaining| wall_ms.saturating_add(remaining));
@@ -145,7 +162,7 @@ impl SleepSnapshot {
     ) -> SleepEffect {
         self.advance_monotonic(
             now_ms,
-            now_ms.max(0) as u64,
+            u64::try_from(now_ms).unwrap_or_default(),
             ringing,
             alarm_imminent,
             resumed,
@@ -161,7 +178,7 @@ impl SleepSnapshot {
         resumed: bool,
     ) -> SleepEffect {
         self.sample(wall_ms, elapsed_ms);
-        let Some(timer) = self.timer.as_ref() else {
+        let Some(timer) = self.timer.as_mut() else {
             return SleepEffect::None;
         };
         if ringing || (alarm_imminent && timer.action != SleepAction::Stop) {
@@ -188,7 +205,7 @@ impl SleepSnapshot {
                     return SleepEffect::Changed;
                 }
             } else {
-                self.timer.as_mut().unwrap().execute_at_elapsed_ms =
+                timer.execute_at_elapsed_ms =
                     Some(elapsed_ms.saturating_add(POWER_COUNTDOWN_MS as u64));
                 self.sample(wall_ms, elapsed_ms);
                 self.revision += 1;
@@ -255,6 +272,7 @@ impl AlarmWakeHold {
         self.active |= wake_enabled;
     }
 
+    #[must_use]
     pub fn active(&self) -> bool {
         self.active
     }
@@ -307,6 +325,7 @@ impl AlarmWakeHold {
 /// Windows and its display awake until the alarm rings. An unattended wake
 /// leaves the display off unless requested; the alarm must surface on it.
 /// Snoozes use the same deadline rule.
+#[must_use]
 pub fn wake_plan(now_ms: i64, next_alarm_ms: Option<i64>, ringing: bool) -> WakePlan {
     match next_alarm_ms {
         Some(at) if at > now_ms + WAKE_LEAD_MS => WakePlan {
@@ -387,14 +406,15 @@ mod tests {
             );
             let revision = s.revision;
             let mut last_tick = 109_000;
-            for now in [110_000, 111_000, 112_000, 113_000, 114_000, 115_000] {
-                assert!(!power_clock_interrupted(last_tick, now));
+            for now in [110_000_u32, 111_000, 112_000, 113_000, 114_000, 115_000] {
+                let now_elapsed = u64::from(now);
+                assert!(!power_clock_interrupted(last_tick, now_elapsed));
                 assert_eq!(
-                    s.advance_monotonic(now as i64, now, false, false, false),
+                    s.advance_monotonic(i64::from(now), now_elapsed, false, false, false),
                     SleepEffect::Execute(action)
                 );
                 assert_eq!(s.revision, revision);
-                last_tick = now;
+                last_tick = now_elapsed;
             }
             assert!(!power_clock_interrupted(last_tick, 115_001));
             assert_eq!(
@@ -763,7 +783,11 @@ mod tests {
         // Automatic give-up can schedule another snooze from this ring.
         let again = hold.plan(snooze_at + 1, Some(2 * snooze_at), false, true, true);
         assert!(again.keep_awake && !again.keep_display_awake);
-        assert!(!hold.plan(2 * snooze_at + 1, None, false, false, true).keep_awake);
+        assert!(
+            !hold
+                .plan(2 * snooze_at + 1, None, false, false, true)
+                .keep_awake
+        );
     }
 
     #[test]
@@ -786,21 +810,35 @@ mod tests {
         let mut hold = AlarmWakeHold::default();
         hold.alarm_fired(true);
         let snooze_at = 600_000;
-        assert!(hold.plan(61_000, Some(snooze_at), false, true, true).keep_awake);
+        assert!(
+            hold.plan(61_000, Some(snooze_at), false, true, true)
+                .keep_awake
+        );
         let imminent = wake_plan(61_000, Some(snooze_at), false).keep_awake;
         assert!(!imminent);
 
         let mut sleep = timer(SleepAction::Sleep);
-        assert_eq!(sleep.advance(61_000, false, imminent, false), SleepEffect::Countdown);
+        assert_eq!(
+            sleep.advance(61_000, false, imminent, false),
+            SleepEffect::Countdown
+        );
         assert_eq!(
             sleep.advance(91_000, false, imminent, false),
             SleepEffect::Execute(SleepAction::Sleep)
         );
         assert!(sleep.commit_power(sleep.revision));
         let saved = std::mem::take(&mut hold);
-        assert!(!hold.plan(91_000, Some(snooze_at), false, true, true).keep_awake);
+        assert!(
+            !hold
+                .plan(91_000, Some(snooze_at), false, true, true)
+                .keep_awake
+        );
         hold.finish_power_action(saved, SleepAction::Sleep, true, true, true);
-        assert!(!hold.plan(92_000, Some(snooze_at), false, true, true).keep_awake);
+        assert!(
+            !hold
+                .plan(92_000, Some(snooze_at), false, true, true)
+                .keep_awake
+        );
     }
 
     #[test]
@@ -831,7 +869,13 @@ mod tests {
         let (_, stale) = next_due_snooze(&mut pending, 20_000, false);
         assert_eq!(stale, vec!["first"]);
         // Another scheduled alarm can be earlier than the surviving snooze.
-        let plan = hold.plan(20_000_000, Some(21_000_000), false, !pending.is_empty(), true);
+        let plan = hold.plan(
+            20_000_000,
+            Some(21_000_000),
+            false,
+            !pending.is_empty(),
+            true,
+        );
         assert!(plan.keep_awake && !plan.keep_display_awake);
         assert_eq!(plan.arm_at_ms, Some(20_955_000));
 
@@ -853,7 +897,10 @@ mod tests {
             let saved = std::mem::take(&mut hold);
             assert!(!hold.plan(0, Some(600_000), false, true, true).keep_awake);
             hold.finish_power_action(saved, action, succeeded, true, true);
-            assert_eq!(hold.plan(0, Some(600_000), false, true, true).keep_awake, restore);
+            assert_eq!(
+                hold.plan(0, Some(600_000), false, true, true).keep_awake,
+                restore
+            );
 
             let mut ended = AlarmWakeHold::default();
             ended.finish_power_action(saved, action, succeeded, false, true);
@@ -887,9 +934,13 @@ mod tests {
         actions.begin("alarm", 7, false, 1);
         let mut hold = AlarmWakeHold::default();
         hold.alarm_fired(true);
-        assert!(actions.complete("alarm", 7, RingAction::Dismiss, true).unwrap());
+        assert!(actions
+            .complete("alarm", 7, RingAction::Dismiss, true)
+            .unwrap());
         assert!(!hold.plan(0, None, false, false, true).keep_awake);
-        assert!(actions.complete("alarm", 7, RingAction::Snooze, false).unwrap());
+        assert!(actions
+            .complete("alarm", 7, RingAction::Snooze, false)
+            .unwrap());
         hold.alarm_fired(true);
         let snoozed = hold.plan(1, Some(600_000), false, true, true);
         assert!(snoozed.keep_awake && !snoozed.keep_display_awake);

@@ -3,7 +3,7 @@
 //!     cargo run --example relaycheck [url ...]
 //!
 //! `relay.rs` and `stream.rs` touch no Tauri, so they can be pulled into a
-//! plain binary that links neither WebView2 nor the Win32 GUI stack - which is
+//! plain binary that links neither `WebView2` nor the Win32 GUI stack - which is
 //! the only reason this can run outside a real app process at all.
 //!
 //! Checks that a routed station actually delivers audio bytes through the
@@ -58,9 +58,8 @@ async fn fetch(url: &str, want: usize) -> Result<(String, Vec<u8>), String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while buf.len() < want {
         let mut chunk = [0u8; 8192];
-        let read = match tokio::time::timeout_at(deadline, socket.read(&mut chunk)).await {
-            Ok(Ok(n)) => n,
-            _ => break,
+        let Ok(Ok(read)) = tokio::time::timeout_at(deadline, socket.read(&mut chunk)).await else {
+            break;
         };
         if read == 0 {
             break;
@@ -70,8 +69,7 @@ async fn fetch(url: &str, want: usize) -> Result<(String, Vec<u8>), String> {
     let split = buf
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4)
-        .unwrap_or(buf.len());
+        .map_or(buf.len(), |i| i + 4);
     let head = String::from_utf8_lossy(&buf[..split]).to_string();
     Ok((head, buf[split..].to_vec()))
 }
@@ -142,7 +140,10 @@ async fn main() {
     let heard: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let recorder = heard.clone();
     let on_event: relay::EventSink = Arc::new(move |event| {
-        if let relay::RelayEvent::Title { station_url, title, .. } = event {
+        if let relay::RelayEvent::Title {
+            station_url, title, ..
+        } = event
+        {
             recorder
                 .lock()
                 .unwrap()
@@ -164,12 +165,12 @@ async fn main() {
     // --serve: route the given stations, print the table, and stay up, so a
     // real browser can pull from the real relay. Verification wants a media
     // element on the other end, not another Rust client.
-    if args.first().map(|a| a == "--serve").unwrap_or(false) {
+    if args.first().is_some_and(|a| a == "--serve") {
         args.remove(0);
         let hls_port = serve_hls_for_testing().await;
         println!("{{");
         println!("  \"port\": {},", relay.port);
-        println!("  \"hlsPort\": {},", hls_port);
+        println!("  \"hlsPort\": {hls_port},");
         println!("  \"routes\": {{");
         let last = args.len().saturating_sub(1);
         for (i, url) in args.iter().enumerate() {
@@ -197,41 +198,7 @@ async fn main() {
     ];
     let urls = if args.is_empty() { defaults } else { args };
 
-    let mut played = 0;
-    for url in &urls {
-        let local = relay.route(url);
-        let label = url.split('/').next_back().unwrap_or(url);
-        match fetch(&local, 64 * 1024).await {
-            Ok((head, audio)) => {
-                let bytes = audio.len();
-                let status = head.lines().next().unwrap_or("(no status)").trim();
-                let ctype = head
-                    .lines()
-                    .find(|l| l.to_ascii_lowercase().starts_with("content-type:"))
-                    .unwrap_or("(no content-type)")
-                    .trim();
-                let verdict = if bytes > 16 * 1024 { "AUDIO" } else { "no audio" };
-                if bytes > 16 * 1024 {
-                    played += 1;
-                }
-                // What the strip has to guarantee: no metadata left in the
-                // audio, and frames that still chain end to end.
-                let intact = match mpeg_frames(&audio) {
-                    _ if audio.windows(12).any(|w| w == b"StreamTitle=") => {
-                        "METADATA IN THE AUDIO".to_string()
-                    }
-                    Some((frames, None)) => format!("{frames} frames chain"),
-                    Some((frames, Some(at))) => {
-                        format!("LOST SYNC after {frames} frames, at byte {at}")
-                    }
-                    None => "not MPEG - frames not walked".to_string(),
-                };
-                println!("{verdict:9} {bytes:>7} B  {status}  {ctype}  <- {label}");
-                println!("{:9} {intact}", "");
-            }
-            Err(e) => println!("{:9} {label}: {e}", "FAILED"),
-        }
-    }
+    let played = check_audio_routes(&relay, &urls).await;
 
     // A title needs a metadata block to have gone past, which is one
     // `icy-metaint` in - 16 KB on most stations, so the 64 KB read above is
@@ -251,11 +218,26 @@ async fn main() {
 
     println!("\nrefusals:");
     for (what, request) in [
-        ("unknown token", "GET /s/deadbeef HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
-        ("non-hex token", "GET /s/../../etc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
-        ("wrong path", "GET /admin HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
-        ("POST", "POST /s/deadbeef HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
-        ("foreign Host", "GET /s/deadbeef HTTP/1.1\r\nHost: evil.example\r\n\r\n"),
+        (
+            "unknown token",
+            "GET /s/deadbeef HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        ),
+        (
+            "non-hex token",
+            "GET /s/../../etc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        ),
+        (
+            "wrong path",
+            "GET /admin HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        ),
+        (
+            "POST",
+            "POST /s/deadbeef HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        ),
+        (
+            "foreign Host",
+            "GET /s/deadbeef HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+        ),
     ] {
         println!("  {:14} -> {}", what, raw(relay.port, request).await);
     }
@@ -266,6 +248,49 @@ async fn main() {
     probe_checks().await;
     facet_checks().await;
     agreement_checks().await;
+}
+
+async fn check_audio_routes(relay: &relay::Relay, urls: &[String]) -> usize {
+    let mut played = 0;
+    for url in urls {
+        let local = relay.route(url);
+        let label = url.split('/').next_back().unwrap_or(url);
+        match fetch(&local, 64 * 1024).await {
+            Ok((head, audio)) => {
+                let bytes = audio.len();
+                let status = head.lines().next().unwrap_or("(no status)").trim();
+                let content_type = head
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("content-type:"))
+                    .unwrap_or("(no content-type)")
+                    .trim();
+                let verdict = if bytes > 16 * 1024 {
+                    "AUDIO"
+                } else {
+                    "no audio"
+                };
+                if bytes > 16 * 1024 {
+                    played += 1;
+                }
+                // What the strip has to guarantee: no metadata left in the
+                // audio, and frames that still chain end to end.
+                let intact = match mpeg_frames(&audio) {
+                    _ if audio.windows(12).any(|w| w == b"StreamTitle=") => {
+                        "METADATA IN THE AUDIO".to_string()
+                    }
+                    Some((frames, None)) => format!("{frames} frames chain"),
+                    Some((frames, Some(at))) => {
+                        format!("LOST SYNC after {frames} frames, at byte {at}")
+                    }
+                    None => "not MPEG - frames not walked".to_string(),
+                };
+                println!("{verdict:9} {bytes:>7} B  {status}  {content_type}  <- {label}");
+                println!("{:9} {intact}", "");
+            }
+            Err(e) => println!("{:9} {label}: {e}", "FAILED"),
+        }
+    }
+    played
 }
 
 /// The number on a dropdown is a promise about the list underneath it. This
@@ -279,13 +304,7 @@ async fn agreement_checks() {
         ("IS / MP3 / any", "IS", "MP3", ""),
         ("IS / any / 128k", "IS", "", "128"),
     ] {
-        let mut fq = browse::Query::default();
-        fq.country_code = country.into();
-        fq.bitrate = bitrate.into();
-        // The country facet is counted without its own filter, so ask the way
-        // the format dropdown does: country applied, format left out.
-        fq.codec = codec.into();
-
+        // The country facet counts all countries for the chosen format and bitrate.
         let counted = match browse::facets(browse::Query {
             country_code: country.into(),
             bitrate: bitrate.into(),
@@ -298,8 +317,7 @@ async fn agreement_checks() {
                 .countries
                 .iter()
                 .find(|c| c.code == country)
-                .map(|c| c.stations)
-                .unwrap_or(0),
+                .map_or(0, |c| c.stations),
             Err(e) => {
                 println!("  {label:<22} facet FAILED: {e}");
                 continue;
@@ -314,14 +332,18 @@ async fn agreement_checks() {
         };
         sq.limit = 100;
         let listed = match browse::search(sq).await {
-            Ok(page) => page.stations.len() as u32,
+            Ok(page) => u32::try_from(page.stations.len()).expect("directory page size fits u32"),
             Err(e) => {
                 println!("  {label:<22} search FAILED: {e}");
                 continue;
             }
         };
 
-        let verdict = if counted == listed { "agree" } else { "MISMATCH" };
+        let verdict = if counted == listed {
+            "agree"
+        } else {
+            "MISMATCH"
+        };
         println!("  {label:<22} count={counted:<4} search returns={listed:<4} {verdict}");
     }
 }
@@ -355,17 +377,22 @@ async fn facet_checks() {
 
     // Iceland: small enough that the whole country fits inside the tally limit,
     // so the counts are exact and the arithmetic below is checkable by eye.
-    let build = |bitrate: &str, codec: &str| {
-        let mut q = browse::Query::default();
-        q.country_code = "IS".into();
-        q.bitrate = bitrate.into();
-        q.codec = codec.into();
-        q
+    let build = |bitrate: &str, codec: &str| browse::Query {
+        country_code: "IS".into(),
+        bitrate: bitrate.into(),
+        codec: codec.into(),
+        ..Default::default()
     };
     for (label, query) in [
         ("country=IS, nothing else", build("", "")),
-        ("country=IS, bitrate=128 (formats must shrink)", build("128", "")),
-        ("country=IS, format=MP3 (bitrates must shrink)", build("", "MP3")),
+        (
+            "country=IS, bitrate=128 (formats must shrink)",
+            build("128", ""),
+        ),
+        (
+            "country=IS, format=MP3 (bitrates must shrink)",
+            build("", "MP3"),
+        ),
     ] {
         match browse::facets(query).await {
             Ok(f) => show(label, &f),
@@ -390,9 +417,17 @@ async fn probe_checks() {
             Ok(info) => println!(
                 "  {:<28} name={:<22} br={:<5} genre={:<14} title={}",
                 label,
-                info.name.unwrap_or_else(|| "-".into()).chars().take(20).collect::<String>(),
+                info.name
+                    .unwrap_or_else(|| "-".into())
+                    .chars()
+                    .take(20)
+                    .collect::<String>(),
                 info.bitrate.unwrap_or_else(|| "-".into()),
-                info.genre.unwrap_or_else(|| "-".into()).chars().take(12).collect::<String>(),
+                info.genre
+                    .unwrap_or_else(|| "-".into())
+                    .chars()
+                    .take(12)
+                    .collect::<String>(),
                 info.title.unwrap_or_else(|| "(none)".into())
             ),
             Err(e) => println!("  {label:<28} FAILED: {e}"),
@@ -528,11 +563,31 @@ async fn hls_checks() {
     let station = "https://stream.radiofrance.fr/franceinter/franceinter_hifi.m3u8";
     let session = sessions.open(station).unwrap_or_default();
     let cases: Vec<(&str, String, String)> = vec![
-        ("unknown session", "0000000000000000".to_string(), station.to_string()),
-        ("untrusted origin", session.clone(), "https://example.com/evil.m3u8".to_string()),
-        ("loopback target", session.clone(), "http://127.0.0.1:9/x.ts".to_string()),
-        ("private LAN target", session.clone(), "http://192.168.1.1/x.ts".to_string()),
-        ("file scheme", session.clone(), "file:///etc/passwd".to_string()),
+        (
+            "unknown session",
+            "0000000000000000".to_string(),
+            station.to_string(),
+        ),
+        (
+            "untrusted origin",
+            session.clone(),
+            "https://example.com/evil.m3u8".to_string(),
+        ),
+        (
+            "loopback target",
+            session.clone(),
+            "http://127.0.0.1:9/x.ts".to_string(),
+        ),
+        (
+            "private LAN target",
+            session.clone(),
+            "http://192.168.1.1/x.ts".to_string(),
+        ),
+        (
+            "file scheme",
+            session.clone(),
+            "file:///etc/passwd".to_string(),
+        ),
         ("closed session", session.clone(), station.to_string()),
     ];
     for (what, sess, url) in cases {
@@ -540,8 +595,12 @@ async fn hls_checks() {
             sessions.close(&session);
         }
         match sessions.fetch(&sess, &url, None).await {
-            Ok(got) => println!("  {:20} -> ALLOWED ({} B) <-- SHOULD NOT HAPPEN", what, got.body.len()),
-            Err(e) => println!("  {:20} -> refused: {}", what, e),
+            Ok(got) => println!(
+                "  {:20} -> ALLOWED ({} B) <-- SHOULD NOT HAPPEN",
+                what,
+                got.body.len()
+            ),
+            Err(e) => println!("  {what:20} -> refused: {e}"),
         }
     }
 }
@@ -573,7 +632,11 @@ async fn walk(station: &str) {
                 return;
             }
         };
-        let cross = if host_of(&url) == label { "" } else { "  CROSS-HOST" };
+        let cross = if host_of(&url) == label {
+            ""
+        } else {
+            "  CROSS-HOST"
+        };
         let text = String::from_utf8_lossy(&got.body).to_string();
 
         if !text.starts_with("#EXTM3U") {
@@ -586,7 +649,11 @@ async fn walk(station: &str) {
             };
             println!(
                 "    segment   {} {:>7} B  {:<28} {}{}",
-                got.status, got.body.len(), got.content_type, kind, cross
+                got.status,
+                got.body.len(),
+                got.content_type,
+                kind,
+                cross
             );
             return;
         }
@@ -602,21 +669,19 @@ async fn walk(station: &str) {
             cross
         );
 
-        let base = match reqwest::Url::parse(&got.final_url) {
-            Ok(b) => b,
-            Err(_) => return,
+        let Ok(base) = reqwest::Url::parse(&got.final_url) else {
+            return;
         };
         let next = text
             .lines()
             .map(str::trim)
             .find(|l| !l.is_empty() && !l.starts_with('#'))
             .and_then(|l| base.join(l).ok());
-        match next {
-            Some(n) => url = n.to_string(),
-            None => {
-                println!("    (nothing to follow)");
-                return;
-            }
+        if let Some(next) = next {
+            url = next.to_string();
+        } else {
+            println!("    (nothing to follow)");
+            return;
         }
     }
 }

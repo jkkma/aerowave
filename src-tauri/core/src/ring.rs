@@ -12,11 +12,12 @@
 
 use std::collections::HashMap;
 
-/// Keep a ring's original stop deadline across WebView reloads. A negative
+/// Keep a ring's original stop deadline across `WebView` reloads. A negative
 /// remainder tells the page how much of the final fade has already elapsed.
+#[must_use]
 pub fn deadline_remaining_ms(deadline_ms: u64, now_ms: u64) -> i64 {
-    (i128::from(deadline_ms) - i128::from(now_ms))
-        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    let remaining = i128::from(deadline_ms) - i128::from(now_ms);
+    i64::try_from(remaining).unwrap_or(if remaining < 0 { i64::MIN } else { i64::MAX })
 }
 
 /// The trigger string that means "this alarm is coming back", as opposed to
@@ -52,13 +53,22 @@ impl RingActions {
         } else {
             0
         };
-        self.occurrences.insert(alarm_id.to_string(), Occurrence {
-            id, used, allowance, completed: None,
-        });
+        self.occurrences.insert(
+            alarm_id.to_string(),
+            Occurrence {
+                id,
+                used,
+                allowance,
+                completed: None,
+            },
+        );
     }
 
+    #[must_use]
     pub fn used(&self, alarm_id: &str, id: u64) -> u32 {
-        self.occurrences.get(alarm_id).filter(|ring| ring.id == id)
+        self.occurrences
+            .get(alarm_id)
+            .filter(|ring| ring.id == id)
             .map_or(0, |ring| ring.used)
     }
 
@@ -68,6 +78,11 @@ impl RingActions {
 
     /// Returns whether the caller needs to apply a scheduling change. Repeating
     /// an accepted action is harmless and does not consume another allowance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the occurrence changed, the action conflicts with
+    /// a completed action, or the automatic snooze allowance is exhausted.
     pub fn complete(
         &mut self,
         alarm_id: &str,
@@ -75,7 +90,9 @@ impl RingActions {
         action: RingAction,
         automatic: bool,
     ) -> Result<bool, &'static str> {
-        let ring = self.occurrences.get_mut(alarm_id)
+        let ring = self
+            .occurrences
+            .get_mut(alarm_id)
             .filter(|ring| ring.id == id)
             .ok_or("that alarm occurrence is no longer current")?;
         if let Some((previous, was_automatic)) = ring.completed {
@@ -87,7 +104,9 @@ impl RingActions {
             if previous == action {
                 // A manual confirmation makes this decision final even when
                 // the automatic reply was still pending in the page.
-                if !automatic { ring.completed = Some((action, false)); }
+                if !automatic {
+                    ring.completed = Some((action, false));
+                }
                 return Ok(false);
             }
             if automatic || !was_automatic {
@@ -125,12 +144,13 @@ impl RingHolds {
     /// own. `None` too when the alarm now points at a different folder than
     /// the held track came out of, since the answer to "play that one again"
     /// is no longer in the folder being asked about.
+    #[must_use]
     pub fn held_for(&self, alarm_id: &str, trigger: &str, folder: &str) -> Option<&str> {
         if trigger != SNOOZE {
             return None;
         }
         let held = self.held.get(alarm_id)?;
-        (held.folder == folder).then(|| held.track.as_str())
+        (held.folder == folder).then_some(held.track.as_str())
     }
 
     /// Hold the track a fresh draw landed on, so the snoozes after it get the
@@ -169,8 +189,10 @@ mod tests {
 
     #[test]
     fn manual_choice_overrides_only_the_same_automatic_occurrence() {
-        for (automatic, manual) in [(RingAction::Snooze, RingAction::Dismiss),
-            (RingAction::Dismiss, RingAction::Snooze)] {
+        for (automatic, manual) in [
+            (RingAction::Snooze, RingAction::Dismiss),
+            (RingAction::Dismiss, RingAction::Snooze),
+        ] {
             let mut actions = RingActions::default();
             actions.begin("a1", 1, false, 1);
             assert_eq!(actions.complete("a1", 1, automatic, true), Ok(true));
@@ -187,43 +209,78 @@ mod tests {
     fn automatic_budget_survives_snoozes_and_duplicate_requests() {
         let mut actions = RingActions::default();
         actions.begin("a1", 1, false, 1);
-        assert_eq!(actions.complete("a1", 1, RingAction::Snooze, true), Ok(true));
-        assert_eq!(actions.complete("a1", 1, RingAction::Snooze, true), Ok(false));
+        assert_eq!(
+            actions.complete("a1", 1, RingAction::Snooze, true),
+            Ok(true)
+        );
+        assert_eq!(
+            actions.complete("a1", 1, RingAction::Snooze, true),
+            Ok(false)
+        );
         assert_eq!(actions.used("a1", 1), 1);
         actions.begin("a2", 2, false, 2);
         actions.begin("a1", 3, true, 1);
         assert_eq!(actions.used("a1", 3), 1);
         assert!(actions.complete("a1", 3, RingAction::Snooze, true).is_err());
-        assert_eq!(actions.complete("a1", 3, RingAction::Dismiss, true), Ok(true));
+        assert_eq!(
+            actions.complete("a1", 3, RingAction::Dismiss, true),
+            Ok(true)
+        );
         actions.begin("a1", 4, false, 1);
         assert_eq!(actions.used("a1", 4), 0);
-        assert_eq!(actions.complete("a1", 4, RingAction::Snooze, true), Ok(true));
+        assert_eq!(
+            actions.complete("a1", 4, RingAction::Snooze, true),
+            Ok(true)
+        );
     }
 
     #[test]
     fn manual_snooze_does_not_spend_the_automatic_budget() {
         let mut actions = RingActions::default();
         actions.begin("a1", 1, false, 1);
-        assert_eq!(actions.complete("a1", 1, RingAction::Dismiss, true), Ok(true));
-        assert_eq!(actions.complete("a1", 1, RingAction::Snooze, false), Ok(true));
+        assert_eq!(
+            actions.complete("a1", 1, RingAction::Dismiss, true),
+            Ok(true)
+        );
+        assert_eq!(
+            actions.complete("a1", 1, RingAction::Snooze, false),
+            Ok(true)
+        );
         actions.begin("a1", 2, true, 1);
         assert_eq!(actions.used("a1", 2), 0);
-        assert_eq!(actions.complete("a1", 2, RingAction::Snooze, true), Ok(true));
+        assert_eq!(
+            actions.complete("a1", 2, RingAction::Snooze, true),
+            Ok(true)
+        );
         actions.cancel("a1");
-        assert!(actions.complete("a1", 2, RingAction::Dismiss, false).is_err());
+        assert!(actions
+            .complete("a1", 2, RingAction::Dismiss, false)
+            .is_err());
     }
 
     #[test]
     fn manual_confirmation_refunds_an_automatic_snooze_only_once() {
         let mut actions = RingActions::default();
         actions.begin("a1", 1, false, 1);
-        assert_eq!(actions.complete("a1", 1, RingAction::Snooze, true), Ok(true));
+        assert_eq!(
+            actions.complete("a1", 1, RingAction::Snooze, true),
+            Ok(true)
+        );
         assert_eq!(actions.used("a1", 1), 1);
-        assert_eq!(actions.complete("a1", 1, RingAction::Snooze, false), Ok(false));
+        assert_eq!(
+            actions.complete("a1", 1, RingAction::Snooze, false),
+            Ok(false)
+        );
         assert_eq!(actions.used("a1", 1), 0);
-        assert_eq!(actions.complete("a1", 1, RingAction::Snooze, false), Ok(false));
+        assert_eq!(
+            actions.complete("a1", 1, RingAction::Snooze, false),
+            Ok(false)
+        );
         actions.begin("a1", 2, true, 1);
-        assert_eq!(actions.complete("a1", 2, RingAction::Snooze, true), Ok(true));
+        assert_eq!(
+            actions.complete("a1", 2, RingAction::Snooze, true),
+            Ok(true)
+        );
     }
 
     fn holds() -> RingHolds {
