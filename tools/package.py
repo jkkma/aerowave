@@ -60,16 +60,27 @@ def version() -> str:
 
 
 def find_webview2_loader() -> pathlib.Path:
-    """The x64 loader DLL, which the exe imports and cannot start without."""
-    beside = RELEASE / "WebView2Loader.dll"
-    if beside.is_file():
-        return beside
-    # Fall back to the copy the webview2-com-sys build script unpacked. There
-    # are arm64 and x86 builds in there too, so be explicit about which.
-    matches = sorted((RELEASE / "build").glob("webview2-com-sys-*/out/x64/WebView2Loader.dll"))
-    if not matches:
-        sys.exit("WebView2Loader.dll not found - has the release build run?")
-    return matches[-1]
+    """Locate the x64 DLL in the Windows build's locked WebView2 dependency."""
+    metadata = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--locked", "--offline",
+         "--filter-platform", "x86_64-pc-windows-msvc"],
+        cwd=TAURI, check=True, stdout=subprocess.PIPE, encoding="utf-8",
+    )
+    graph = json.loads(metadata.stdout)
+    resolved = {node["id"] for node in graph["resolve"]["nodes"]}
+    packages = [
+        item for item in graph["packages"]
+        if item["id"] in resolved and item["name"] == "webview2-com-sys"
+    ]
+    if len(packages) != 1 or packages[0]["source"] != "registry+https://github.com/rust-lang/crates.io-index":
+        raise ValueError("Expected one locked crates.io webview2-com-sys dependency")
+
+    # The dependency ships three architectures. Read the x64 source file
+    # directly because Tauri and Cargo can place build output elsewhere.
+    loader = pathlib.Path(packages[0]["manifest_path"]).parent / "x64" / "WebView2Loader.dll"
+    if not loader.is_file():
+        raise FileNotFoundError(f"Locked WebView2 x64 loader not found at {loader}")
+    return loader
 
 
 def sha256(path: pathlib.Path) -> str:

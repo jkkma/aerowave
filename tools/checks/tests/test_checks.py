@@ -2,10 +2,12 @@
 
 import contextlib
 import io
+import json
 import pathlib
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import warnings
@@ -249,6 +251,35 @@ class RepositoryChecksTests(unittest.TestCase):
 
 
 class WindowsReleaseTests(unittest.TestCase):
+    def test_portable_loader_comes_from_the_locked_windows_dependency(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = pathlib.Path(temp) / "webview2-com-sys"
+            loader = source / "x64" / "WebView2Loader.dll"
+            loader.parent.mkdir(parents=True)
+            loader.write_bytes(self.pe(dll=True))
+            package = {
+                "id": "locked-webview2", "name": "webview2-com-sys",
+                "source": "registry+https://github.com/rust-lang/crates.io-index",
+                "manifest_path": str(source / "Cargo.toml"),
+            }
+            payload = {
+                "packages": [package, {**package, "id": "other-webview2"}],
+                "resolve": {"nodes": [{"id": package["id"]}]},
+            }
+            packager = release_windows.portable_package
+            with patch.object(packager.subprocess, "run") as cargo:
+                cargo.return_value.stdout = json.dumps(payload)
+                self.assertEqual(packager.find_webview2_loader(), loader)
+                args = cargo.call_args.args[0]
+                self.assertIn("--locked", args)
+                self.assertIn("--offline", args)
+                self.assertEqual(args[args.index("--filter-platform") + 1], "x86_64-pc-windows-msvc")
+
+                package["source"] = None
+                cargo.return_value.stdout = json.dumps(payload)
+                with self.assertRaisesRegex(ValueError, "locked crates.io"):
+                    packager.find_webview2_loader()
+
     @staticmethod
     def pe(*, dll=False, machine=0x8664):
         data = bytearray(128)
