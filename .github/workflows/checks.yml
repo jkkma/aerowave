@@ -28,6 +28,9 @@ jobs:
     name: Frontend and repository (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    outputs:
+      # Only Linux emits a value. Empty matrix outputs do not overwrite it.
+      skip-rust: ${{ steps.rust-scope.outputs.skip }}
     strategy:
       fail-fast: false
       matrix:
@@ -37,45 +40,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: '3.12'
-      # The frontend harness uses Node built-ins and the tracked app files.
-      # It needs neither npm dependencies nor a browser/audio device.
-      - name: Frontend regressions
-        run: npm run test:frontend
-      - name: Version, IPC, checker regressions and changed vendor paths
-        if: ${{ !cancelled() }}
-        env:
-          AEROWAVE_CHECK_BASE: ${{ inputs.base || github.event.pull_request.base.sha || github.event.before }}
-        run: npm run check:repository
-
-  rust-core:
-    name: Rust core (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2022]
-    steps:
-      - &checkout-rust
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          # Include the PR merge parents and the usual single-commit push base.
-          fetch-depth: 2
-          persist-credentials: false
-      - &rust-scope
-        name: Check for documentation and contributor guidance changes only
+      - name: Check for documentation and contributor guidance changes only
         id: rust-scope
         if: >-
-          github.event_name == 'pull_request' ||
+          runner.os == 'Linux' && (github.event_name == 'pull_request' ||
           (github.event_name == 'push' && toJSON(github.event.forced) == 'false' &&
-           github.event.head_commit.message && !startsWith(github.event.head_commit.message, 'Release '))
+           github.event.head_commit.message && !startsWith(github.event.head_commit.message, 'Release ')))
         continue-on-error: true
         shell: bash
         env:
@@ -97,50 +67,85 @@ jobs:
               ':(top,exclude,glob).agents/skills/**' ':(top,exclude,glob).codex/agents/**'; then
             echo 'skip=true' >> "$GITHUB_OUTPUT"
           fi
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      # The frontend harness uses Node built-ins and the tracked app files.
+      # It needs neither npm dependencies nor a browser/audio device.
+      - name: Frontend regressions
+        run: npm run test:frontend
+      - name: Version, IPC, checker regressions and changed vendor paths
+        if: ${{ !cancelled() }}
+        env:
+          AEROWAVE_CHECK_BASE: ${{ inputs.base || github.event.pull_request.base.sha || github.event.before }}
+        run: npm run check:repository
+
+  # Keep the platform check names even when the job condition prevents scheduling.
+  rust-core:
+    name: Rust core (ubuntu-24.04)
+    needs: regressions
+    if: &run-rust >-
+      ${{ !cancelled() &&
+      (needs.regressions.result != 'success' || needs.regressions.outputs.skip-rust != 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps: &rust-core-steps
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
       - name: Select stable Rust on the hosted runner
-        if: steps.rust-scope.outputs.skip != 'true'
         run: rustup toolchain install stable --profile minimal --no-self-update
       - name: Test GUI-independent core with the committed lockfile
-        if: steps.rust-scope.outputs.skip != 'true'
         run: cargo +stable test --manifest-path src-tauri/Cargo.toml --locked -p aerowave-core
 
+  rust-core-windows:
+    name: Rust core (windows-2022)
+    needs: regressions
+    if: *run-rust
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps: *rust-core-steps
+
   native-check:
-    name: Native compile check (${{ matrix.os }})
+    name: Native compile check (ubuntu-24.04)
+    needs: regressions
+    if: *run-rust
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
-      fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022]
-    steps:
-      - *checkout-rust
-      - *rust-scope
+        os: [ubuntu-24.04]
+    steps: &native-steps
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
       - name: Linux compilation prerequisites
-        if: steps.rust-scope.outputs.skip != 'true' && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             build-essential pkg-config libssl-dev libxdo-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev
       - name: Select stable Rust on the hosted runner
-        if: steps.rust-scope.outputs.skip != 'true'
         run: rustup toolchain install stable --profile minimal --no-self-update
       - name: Install Rustfmt and Clippy
-        if: steps.rust-scope.outputs.skip != 'true' && runner.os == 'Windows'
+        if: runner.os == 'Windows'
         run: rustup component add --toolchain stable rustfmt clippy
       - name: Check Rust formatting
-        if: steps.rust-scope.outputs.skip != 'true' && runner.os == 'Windows'
+        if: runner.os == 'Windows'
         run: cargo +stable fmt --manifest-path src-tauri/Cargo.toml --all --check
       - name: Lint the Rust workspace with pedantic checks
-        if: steps.rust-scope.outputs.skip != 'true' && runner.os == 'Windows'
+        if: runner.os == 'Windows'
         run: cargo +stable clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings -D clippy::pedantic
       # The app crate has test=false: GUI dependencies are compile-checked,
       # while runnable Rust regression tests belong in aerowave-core.
       - name: Compile-check the workspace without packaging or launching the app
-        if: steps.rust-scope.outputs.skip != 'true'
         run: cargo +stable check --manifest-path src-tauri/Cargo.toml --workspace --locked
       - name: Compile-check the workspace on its minimum supported Rust toolchain
-        if: steps.rust-scope.outputs.skip != 'true'
         shell: pwsh
         run: |
           $metadata = cargo +stable metadata --manifest-path src-tauri/Cargo.toml --locked --no-deps --format-version 1 | ConvertFrom-Json
@@ -151,7 +156,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo "+$minimum" check --manifest-path src-tauri/Cargo.toml --workspace --all-targets --locked
       - name: Run Windows radio fixtures over loopback
-        if: steps.rust-scope.outputs.skip != 'true' && runner.os == 'Windows'
+        if: runner.os == 'Windows'
         shell: pwsh
         env:
           NO_PROXY: 127.0.0.1,localhost,::1
@@ -166,7 +171,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo +stable run --manifest-path src-tauri/Cargo.toml --locked --offline --example sourcecheck
       - name: Install Linux media-session test dependencies
-        if: steps.rust-scope.outputs.skip != 'true' && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get install --no-install-recommends -y \
             dbus-daemon gir1.2-webkit2-4.1 gstreamer1.0-plugins-good \
@@ -176,7 +181,7 @@ jobs:
             gst-inspect-1.0 "$element" > /dev/null
           done
       - name: Verify Linux MPRIS artwork on a private session bus
-        if: steps.rust-scope.outputs.skip != 'true' && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         run: |
           cargo +stable build --manifest-path src-tauri/Cargo.toml --locked --example networkcheck
           timeout 90s dbus-run-session -- xvfb-run -a bash -eu -c '
@@ -186,9 +191,20 @@ jobs:
               src-tauri/target/debug/examples/networkcheck
           '
 
+  native-check-windows:
+    name: Native compile check (windows-2022)
+    needs: regressions
+    if: *run-rust
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        os: [windows-2022]
+    steps: *native-steps
+
   prerelease-0-16-0:
     name: Publish Windows 0.16.0 prerelease
-    needs: [regressions, rust-core, native-check]
+    needs: [regressions, rust-core, rust-core-windows, native-check, native-check-windows]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'jkkma/aerowave' && startsWith(github.event.head_commit.message, 'Release Aerowave 0.16.0 prerelease')
     # Serialize publication attempts after all of this push's checks succeed.
     concurrency: checks-${{ github.workflow }}-windows-prerelease-0-16-0
