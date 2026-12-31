@@ -670,6 +670,11 @@ npm run dev          # tauri dev
 npm run build        # NSIS installer in src-tauri/target/release/bundle
 ```
 
+Desktop debug builds start the Tauri MCP Bridge on `127.0.0.1:9223`. If that
+port is busy, use the port printed at startup. With `npm run dev` running,
+start a Tauri MCP driver session to inspect the webview or monitor IPC.
+Release and Android builds do not start the bridge.
+
 There is no bundler and no frontend framework: `src/` is plain HTML, CSS and JS
 served straight from disk, and the Tauri API is reached through `window.__TAURI__`.
 Three.js is vendored into `src/vendor/` rather than fetched from a CDN, because the

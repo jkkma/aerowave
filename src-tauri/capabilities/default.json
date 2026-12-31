@@ -16,6 +16,7 @@
     "core:window:allow-set-focus",
     "core:window:allow-close",
     "core:event:default",
-    "core:app:default"
+    "core:app:default",
+    "mcp-bridge:default"
   ]
 }

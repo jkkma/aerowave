@@ -66,6 +66,8 @@ futures-util = "0.3"
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-autostart = "2"
+# Later 0.13 releases require Rust 1.90 and Tauri 2.12.
+tauri-plugin-mcp-bridge = "=0.13.0"
 tauri-plugin-single-instance = "2"
 # Synthesized emergency alarms need only native output, never a media decoder.
 rodio = { version = "=0.20.1", default-features = false }

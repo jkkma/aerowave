@@ -1628,6 +1628,12 @@ fn platform_builder() -> tauri::Builder<tauri::Wry> {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ));
+    #[cfg(all(desktop, debug_assertions))]
+    let builder = builder.plugin(
+        tauri_plugin_mcp_bridge::Builder::new()
+            .bind_address("127.0.0.1")
+            .build(),
+    );
     #[cfg(target_os = "android")]
     let builder = builder.plugin(tauri_plugin_android_audio::init());
     builder
