@@ -87,7 +87,8 @@ The workflow separates these jobs on Ubuntu 24.04 and Windows Server 2022:
    These compile checks cover the platform-specific Rust code and the Tauri
    command boundary. The Windows job also checks formatting, treats Clippy
    warnings including the pedantic lint group as errors, and runs the loopback
-   and folder fixtures.
+   and folder fixtures. Those live in the `aerowave-fixtures` crate, which
+   compiles the app's source files without depending on Tauri.
 
 Check jobs have bounded timeouts, read-only repository permissions and no
 retained checkout credentials. Actions are pinned to release commits. No

@@ -123,13 +123,13 @@ jobs:
         run: |
           cargo +stable fetch --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo +stable test --manifest-path src-tauri/Cargo.toml --locked --offline --example networkcheck -- --test-threads=1
+          cargo +stable test --manifest-path src-tauri/Cargo.toml --locked --offline -p aerowave-fixtures --example networkcheck -- --test-threads=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo +stable run --manifest-path src-tauri/Cargo.toml --locked --offline --example networkcheck
+          cargo +stable run --manifest-path src-tauri/Cargo.toml --locked --offline -p aerowave-fixtures --example networkcheck
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo +stable run --manifest-path src-tauri/Cargo.toml --locked --offline --example directorycheck
+          cargo +stable run --manifest-path src-tauri/Cargo.toml --locked --offline -p aerowave-fixtures --example directorycheck
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo +stable run --manifest-path src-tauri/Cargo.toml --locked --offline --example sourcecheck
+          cargo +stable run --manifest-path src-tauri/Cargo.toml --locked --offline -p aerowave-fixtures --example sourcecheck
       - name: Install Linux media-session test dependencies
         if: runner.os == 'Linux'
         run: |
@@ -143,7 +143,7 @@ jobs:
       - name: Verify Linux MPRIS artwork on a private session bus
         if: runner.os == 'Linux'
         run: |
-          cargo +stable build --manifest-path src-tauri/Cargo.toml --locked --example networkcheck
+          cargo +stable build --manifest-path src-tauri/Cargo.toml --locked -p aerowave-fixtures --example networkcheck
           timeout 90s dbus-run-session -- xvfb-run -a bash -eu -c '
             pulseaudio --start --exit-idle-time=-1
             pactl load-module module-null-sink sink_name=aerowave-ci

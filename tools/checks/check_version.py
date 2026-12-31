@@ -1,6 +1,6 @@
 """Check that the release version agrees across manifests and the Cargo lockfile.
 
-The version lives in five files, and nothing in the build fails when they
+The version lives in six files, and nothing in the build fails when they
 disagree - the installer just ships a number that its own About box and the
 Scoop manifest contradict. `tauri.conf.json` is treated as the truth because
 that is the one `tools/package.py` reads when it names the zip.
@@ -14,6 +14,9 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 TAURI = ROOT / "src-tauri"
+# The fixtures compile the app's own sources, and stream.rs puts its crate
+# version in the User-Agent, so they have to carry the release version too.
+LOCK_PACKAGES = ("aerowave", "aerowave-core", "aerowave-fixtures")
 
 
 def json_version(path, *keys):
@@ -39,7 +42,7 @@ def cargo_package_version(path):
 
 
 def cargo_lock_versions(path):
-    """The two entries cargo rewrites for this workspace's own crates."""
+    """The entries cargo rewrites for this workspace's own versioned crates."""
     found = {}
     name = None
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -49,7 +52,7 @@ def cargo_lock_versions(path):
             name = match.group(1)
             continue
         match = re.match(r'version\s*=\s*"([^"]+)"', stripped)
-        if match and name in ("aerowave", "aerowave-core"):
+        if match and name in LOCK_PACKAGES:
             found[name] = match.group(1)
             name = None
     return found
@@ -69,6 +72,7 @@ def main(argv=None):
         ),
         "src-tauri/Cargo.toml": cargo_package_version(TAURI / "Cargo.toml"),
         "src-tauri/core/Cargo.toml": cargo_package_version(TAURI / "core" / "Cargo.toml"),
+        "src-tauri/examples/Cargo.toml": cargo_package_version(TAURI / "examples" / "Cargo.toml"),
     }
 
     wrong = {name: got for name, got in others.items() if got != want}
@@ -80,7 +84,7 @@ def main(argv=None):
         lines += [f"  {name}: {got}" for name, got in wrong.items()]
         lines += [
             "",
-            "All five files carry the version and nothing fails the build when they",
+            "All six files carry the version and nothing fails the build when they",
             "disagree. Set them all to the same value before finishing.",
         ]
         print("\n".join(lines), file=sys.stderr)
@@ -89,8 +93,7 @@ def main(argv=None):
     # Cargo.lock is only rewritten by a build, so a lag here is a reminder
     # rather than a mistake - but it has to be gone before the commit.
     lock = cargo_lock_versions(TAURI / "Cargo.lock")
-    stale = {name: lock.get(name) for name in ("aerowave", "aerowave-core")
-             if lock.get(name) != want}
+    stale = {name: lock.get(name) for name in LOCK_PACKAGES if lock.get(name) != want}
     if stale:
         listed = ", ".join(f"{name} {got}" for name, got in stale.items())
         message = (f"Cargo.lock has {listed} while the source says {want}. "

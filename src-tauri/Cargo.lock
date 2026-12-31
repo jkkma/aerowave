@@ -16,6 +16,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "futures-util",
+ "image",
  "num-traits",
  "rand 0.8.8",
  "reqwest 0.12.28",
@@ -51,6 +52,25 @@ dependencies = [
  "sha2",
  "unicode-normalization",
  "url",
+]
+
+[[package]]
+name = "aerowave-fixtures"
+version = "1.0.0"
+dependencies = [
+ "aerowave-core",
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "image",
+ "num-traits",
+ "rand 0.8.8",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "walkdir",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

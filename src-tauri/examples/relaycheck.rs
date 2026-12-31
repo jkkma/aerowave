@@ -1,6 +1,6 @@
 //! Exercises the real relay against real broadcasters, without the app.
 //!
-//!     cargo run --example relaycheck [url ...]
+//!     cargo run -p aerowave-fixtures --example relaycheck [url ...]
 //!
 //! `relay.rs` and `stream.rs` touch no Tauri, so they can be pulled into a
 //! plain binary that links neither `WebView2` nor the Win32 GUI stack - which is

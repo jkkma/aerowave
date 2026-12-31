@@ -208,7 +208,7 @@ impl Relay {
         let art = picture
             .and_then(local_media::artwork_png)
             .and_then(|bytes| {
-                tauri::image::Image::from_bytes(&bytes).ok()?;
+                image::load_from_memory(&bytes).ok()?;
                 Some((token(), Arc::<[u8]>::from(bytes)))
             });
         let url = art
