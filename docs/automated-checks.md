@@ -1,21 +1,19 @@
 # Automated checks and native qualification
 
-Run the repeatable, non-device regression suites from the repository root:
+Run commands from the repository root. Use Node.js 24, Python 3.12 (available
+as `python`), Git and a current stable Rust toolchain. The frontend and
+repository checks use the standard libraries and tracked files, so you can run
+them before `npm ci`. Install npm dependencies for Tauri development and
+packaging. Rust tests use the committed lockfile.
+
+## Focused local checks
+
+Choose the commands that exercise the area you changed. Use a single test file
+for a narrow frontend edit, such as the clock UI, and the whole frontend suite
+for shared UI code or harness changes.
 
 ```sh
-npm test
-```
-
-Use Node.js 24, Python 3.12 (available as `python`), Git, and a current stable
-Rust toolchain. The workspace declares its minimum supported Rust version in
-`src-tauri/Cargo.toml`. The tests use Node and Python's standard libraries.
-`npm ci` installs dependencies for the Tauri development and build commands.
-Rust dependencies come from the committed Cargo lockfile. A missing toolchain
-is a failed check, never an implicit skip.
-
-The individual commands are:
-
-```sh
+node --test tools/tests/clock.test.cjs
 npm run test:frontend
 npm run check:repository
 npm run test:core
@@ -25,30 +23,88 @@ npm run test:core
   runner. The harness models DOM, IPC and playback events; it does not start a
   browser, WebView, native player or audio device. The quoted glob is expanded
   by Node, including on Windows.
-- **Repository:** strict version consistency (including Cargo.lock), IPC
-  registration, Python checker regressions, and a vendor guard based on real
-  changed paths. The command reports all repository failures in one run.
-- **Rust core:** `aerowave-core` tests with `--locked`, using the existing
-  toolchain-discovery and process-tree timeout helper. Native GUI dependencies
-  do not belong in this test binary. The helper's 170-second deadline suits
-  local runs; for a cold dependency download/build, run the Cargo command
-  below directly. CI uses its own longer job deadline.
+- **Repository:** use this for version or lockfile edits, IPC registration,
+  checker changes and changed vendor paths. It runs strict version checks,
+  the IPC seam check, Python regressions and the vendor guard in one pass.
+- **Rust core:** use this for changes to GUI-independent logic, including
+  parsing and scheduling. The wrapper discovers Cargo and applies a 170-second
+  deadline. For a cold dependency download or build, run Cargo directly.
 
 ```sh
 cargo test --manifest-path src-tauri/Cargo.toml --locked -p aerowave-core
 ```
 
-Run the workspace tests, formatting check, and pedantic Clippy from the repository root.
+For a change to one core behavior, start with an exact unit test, then run the
+core suite before integration. For example, this exercises a clock boundary:
 
 ```sh
+cargo test --manifest-path src-tauri/Cargo.toml --locked -p aerowave-core --lib clock::tests::negative_timestamps_use_the_previous_second -- --exact
+```
+
+Check that the named test ran and the summary reports one passed test. Cargo
+can exit successfully with zero matches. The filter limits test execution, and
+`--lib` selects the library test binary. A cold run still compiles that binary
+and its dependencies. Package selection keeps the Tauri app and its native GUI
+dependencies out of this iteration.
+
+### Check prerequisites before a build
+
+If using rustup, check which toolchain applies here and which ones are available:
+
+```sh
+rustup toolchain list
+rustup show active-toolchain
+rustup component list --installed --toolchain stable
+```
+
+Run the last command after confirming `stable` is installed. Substitute the
+installed toolchain you intend to use and check for `clippy` and `rustfmt` when
+the corresponding checks are needed. Compare the toolchain list with the
+minimum Rust version declared in `src-tauri/Cargo.toml` before an MSRV check.
+For a standalone Rust installation, use `rustc --version`, `cargo --version`,
+`cargo clippy --version` and `cargo fmt --version` as applicable.
+
+Record a missing toolchain, component, SDK or unavailable dependency download
+as a blocked check. Run the independent frontend and repository checks and
+report each result. Keep compiler, lint and test failures separate from
+prerequisite failures, and run blocked gates in a prepared environment.
+
+## Full integration checks
+
+Run `npm test` for the complete frontend, repository and core suites. It stops
+at the first failed suite. At integration, verify the final revision with the
+full suites and required CI jobs. For workspace, shared dependency, Tauri or IPC
+changes, run the frontend and repository suites separately, then run workspace
+tests, which include core, and the native compile checks. The supported
+platform checks, MSRV compile check, Rust formatting and pedantic Clippy remain
+integration gates. Use the [CI workflow](../.github/workflows/checks.yml) for
+the native compile commands and follow the platform guides for changes to
+native behavior. Run packaging and artifact smoke checks for delivery changes
+and release candidates.
+
+```sh
+npm run test:frontend
+npm run check:repository -- --base origin/main
 cargo test --manifest-path src-tauri/Cargo.toml --workspace --locked
 cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings -D clippy::pedantic
 ```
 
-`npm test` stops at the first failed suite. If Rust is unavailable, run the
-frontend and repository commands separately, and report Rust as not run rather
-than calling that partial result a complete pass.
+### Coordinate parallel work
+
+Have contributors run focused checks in their own worktrees and record the
+revision, command, result and blocked checks. Assign one owner for the final
+local workspace pass on the integrated revision and use CI for the required
+platform jobs. Reuse the owner's existing build directory for sequential
+checks. If Cargo runs must overlap, use worktree-local target directories and
+check any `CARGO_TARGET_DIR` override. A shared target directory serializes
+compilation, and a shared Cargo cache can still lock during dependency
+downloads. Let one download finish before retrying a blocked Cargo run. Arrange
+one packaging run per required platform and configuration for the final revision.
+
+Keep generated output in ignored locations such as `node_modules/`,
+`src-tauri/target/`, `src-tauri/gen/schemas/` and `dist/`. Review
+`git status --short` and `git diff --cached --name-only` before committing.
 
 ## Comparing changed vendor paths
 
