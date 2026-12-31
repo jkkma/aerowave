@@ -705,6 +705,14 @@ a separate crate without Tauri, so running them does not build the desktop app.
 Native decoding and audio output require separate playback checks on Windows
 and Linux.
 
+Local Rust dev and test builds keep full debug information for workspace crates
+and omit it for dependencies. To enable symbols for a dependency such as
+`reqwest`, run this from the repository root.
+
+```sh
+cargo --config 'profile.dev.package.reqwest.debug=2' build --manifest-path src-tauri/Cargo.toml --locked --bin aerowave
+```
+
 ## How it is put together
 
 The [Linux testing guide](docs/linux-testing.md) covers native builds and playback
