@@ -337,6 +337,13 @@ pub fn is_country_code(code: &str) -> bool {
     code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic())
 }
 
+/// Normalize a complete alpha-2 country code for a directory filter.
+#[must_use]
+pub fn normalized_country_code(raw: &str) -> Option<String> {
+    let code = raw.trim();
+    is_country_code(code).then(|| code.to_ascii_uppercase())
+}
+
 /// How a country name sorts. The directory calls a good few of them "The
 /// ..." - a list where a fifth of the world files under T is no use to
 /// anybody looking for one.
@@ -909,9 +916,9 @@ pub fn tally_directory_facets_with_uuids<'a>(
             }
         }
 
-        let code = clean_name(entry.country_code, 2).to_ascii_uppercase();
         let name = clean_name(entry.country_name, 60);
-        if is_country_code(&code) && !name.is_empty() {
+        if let Some(code) = normalized_country_code(entry.country_code).filter(|_| !name.is_empty())
+        {
             countries
                 .entry(code)
                 .or_insert_with(|| (name, DirectoryStreamGroups::default()))

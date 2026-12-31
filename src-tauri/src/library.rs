@@ -69,9 +69,11 @@ pub struct FolderInfo {
 
 /// Read embedded artwork without making a shuffle failure a playback failure.
 /// Parsing and its limits live in core; this module only owns filesystem I/O.
-pub fn track_artwork(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
-    aerowave_core::track_art::embedded_artwork_data_url(&mut BufReader::new(file))
+pub fn track_artwork(path: &Path) -> Vec<String> {
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    aerowave_core::track_art::embedded_artwork_candidates(&mut BufReader::new(file))
 }
 
 /// Remembers what was played recently so a small folder does not repeat

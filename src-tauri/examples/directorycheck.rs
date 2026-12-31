@@ -874,13 +874,20 @@ async fn main() {
     check_windows_logo_payloads().await;
     check_retry_cases().await;
     check_deadline_cases().await;
-    println!("All directory regression fixtures passed.");
-    check_visible_names().await;
+    finish_directory_regressions(check_visible_names(), |message| println!("{message}")).await;
 
     if std::env::args().any(|arg| arg == "--live") {
         check_live_directory().await;
         check_live_facet_agreement().await;
     }
+}
+
+async fn finish_directory_regressions(
+    check_names: impl std::future::Future<Output = ()>,
+    report: impl FnOnce(&str),
+) {
+    check_names.await;
+    report("All directory regression fixtures passed.");
 }
 
 async fn check_live_directory() {
@@ -1016,5 +1023,49 @@ async fn check_live_facet_agreement() {
         println!(
             "PASS: live techno/DE/{codec}/{bitrate} counts agree with {expected} search results"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::finish_directory_regressions;
+
+    #[tokio::test]
+    async fn directory_success_is_reported_once_after_the_final_check() {
+        let checks = std::cell::Cell::new(0);
+        let mut banners = Vec::new();
+        finish_directory_regressions(async { checks.set(1) }, |message| {
+            assert_eq!(checks.get(), 1);
+            banners.push(message.to_owned());
+        })
+        .await;
+        assert_eq!(banners, ["All directory regression fixtures passed."]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_final_check_propagates_without_a_success_banner() {
+        const CHILD: &str = "AEROWAVE_DIRECTORYCHECK_FAIL_FINAL_TEST";
+        const FAILURE: &str = "unexpected offered count in the visible-name fixture";
+        if std::env::var_os(CHILD).is_some() {
+            finish_directory_regressions(async { panic!("{FAILURE}") }, |message| {
+                println!("{message}");
+            })
+            .await;
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::a_failed_final_check_propagates_without_a_success_banner",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(FAILURE));
+        assert!(!String::from_utf8_lossy(&output.stdout)
+            .contains("All directory regression fixtures passed."));
     }
 }

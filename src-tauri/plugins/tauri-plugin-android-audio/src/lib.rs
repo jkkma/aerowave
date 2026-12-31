@@ -87,6 +87,23 @@ pub fn restore_android_alarms<R: Runtime>(
     }
 }
 
+/// Restore a confirmed setup. The generated recovery name authorizes saving an
+/// unreadable preference before replacement, inside the native writer lock.
+///
+/// # Errors
+///
+/// Returns an error if the native commit outcome cannot be confirmed. A
+/// definite refusal before any native mutation returns its reason in `Ok`.
+#[cfg(target_os = "android")]
+pub fn restore_android_backup_alarms<R: Runtime>(
+    app: &AppHandle<R>,
+    payload: SyncAlarmsPayload,
+    recovery_name: Option<&str>,
+) -> Result<Option<String>, String> {
+    app.state::<AndroidAudio<R>>()
+        .restore_backup_alarms(payload, recovery_name)
+}
+
 /// Open a backup using Android's document picker.
 ///
 /// # Errors
@@ -119,6 +136,22 @@ pub async fn save_android_backup_file<R: Runtime>(
 ) -> Result<Option<String>, String> {
     app.state::<AndroidAudio<R>>()
         .save_backup_file(payload)
+        .await
+}
+
+/// Copy a private recovery file using Android's document picker. The caller
+/// selects a generated recovery filename from the app's own config directory.
+///
+/// # Errors
+///
+/// Returns an error if the recovery name is invalid or the picker or copy fails.
+#[cfg(target_os = "android")]
+pub async fn save_android_recovery_file<R: Runtime>(
+    app: &AppHandle<R>,
+    name: &str,
+) -> Result<Option<String>, String> {
+    app.state::<AndroidAudio<R>>()
+        .save_recovery_file(name)
         .await
 }
 

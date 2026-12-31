@@ -217,14 +217,27 @@ class AlarmStreamResolverTest {
   @Test
   fun parsesXmlAndIniAsxReferencesAndDecodesQuerySeparators() {
     val body = """
-      <ASX version="3"><ENTRY><REF HREF="https://one.test/live?a=1&amp;b=2" /></ENTRY></ASX>
-      Ref2=../relative/two
+      <ASX version="3"><ENTRY><REF HREF="https://one.test/live?a=1&amp;b=2" /></ENTRY>
+      <entry><ref href='https://one.test/live?tag=A&LT;B&AmP;quote=&QUOT;&apos;&GT;' /></entry></ASX>
+      Ref2=../relative/two?literal=&amp;lt;
     """.trimIndent()
 
     assertEquals(
-      listOf("https://one.test/live?a=1&b=2", "../relative/two"),
+      listOf("https://one.test/live?a=1&b=2", "https://one.test/live?tag=A<B&quote=\"'>", "../relative/two?literal=&amp;lt;"),
       AlarmPlaylistParser.entries(AlarmPlaylistKind.ASX, body),
     )
+  }
+
+  @Test fun anEscapedEntityInAnAsxQueryReachesTheResolverAsLiteralText() {
+    val visited = mutableListOf<String>()
+    val client = fixture(mapOf(
+      "/root.asx" to Reply("<ASX><REF HREF=\"live.mp3?tag=A&amp;lt;B&amp;mode=live\" /></ASX>", mime = "video/x-ms-asf"),
+      "/live.mp3" to Reply("audio"),
+    ), visited)
+
+    assertEquals("https://radio.test/live.mp3?tag=A&lt;B&mode=live",
+      AlarmStreamResolver.resolveWithClient("https://radio.test/root.asx", client).url)
+    assertEquals(listOf("/root.asx", "/live.mp3"), visited)
   }
 
   @Test

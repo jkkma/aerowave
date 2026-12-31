@@ -9,7 +9,7 @@ use quick_xml::{
 };
 use url::Url;
 
-const MAX_STRUCTURED_TITLE_BYTES: usize = 255 * 16;
+const MAX_ICY_BLOCK_BYTES: usize = 255 * 16;
 
 /// Is this URL (or content type) a playlist file rather than a stream?
 #[must_use]
@@ -538,8 +538,7 @@ pub fn scan_metadata(buf: &[u8], metaint: usize, from: usize) -> MetaScan {
             break;
         }
         if block_len > 0 && scan.title.is_none() {
-            let text = decode_text(&buf[block_start..block_start + block_len]);
-            scan.title = stream_title(&text);
+            scan.title = metadata_title(&buf[block_start..block_start + block_len]);
         }
         scan.cursor = block_start + block_len;
         scan.blocks += 1;
@@ -653,7 +652,7 @@ impl MetaStrip {
                     at += take;
                     if take == left {
                         self.blocks += 1;
-                        if let Some(title) = stream_title(&decode_text(&self.block)) {
+                        if let Some(title) = metadata_title(&self.block) {
                             title_at(audio.len(), title);
                         }
                         self.frame = Frame::Audio(self.metaint);
@@ -717,6 +716,17 @@ fn windows_1252(byte: u8) -> char {
 /// heartbeat, which never reach this parser and therefore announce no change.
 #[must_use]
 pub fn stream_title(block: &str) -> Option<String> {
+    parse_stream_title(block, MAX_ICY_BLOCK_BYTES)
+}
+
+fn metadata_title(block: &[u8]) -> Option<String> {
+    // The length byte already bounds the wire block. A Windows-1252 byte
+    // may need up to three UTF-8 bytes after decoding.
+    debug_assert!(block.len() <= MAX_ICY_BLOCK_BYTES);
+    parse_stream_title(&decode_text(block), block.len() * 3)
+}
+
+fn parse_stream_title(block: &str, max_structured_bytes: usize) -> Option<String> {
     let start = block.find("StreamTitle=")? + "StreamTitle=".len();
     let rest = &block[start..];
     // Most servers quote the title, but not all. An unquoted one ends at the
@@ -731,13 +741,13 @@ pub fn stream_title(block: &str) -> Option<String> {
     };
     let end = terminator.unwrap_or_else(|| rest.trim_end_matches('\0').trim_end().len());
     let title = rest.get(..end)?.trim();
-    Some(normalize_stream_title(title))
+    Some(normalize_stream_title(title, max_structured_bytes))
 }
 
 /// Some Bauer stations put an XML `RadioInfo` document inside `StreamTitle`.
 /// Treat an XML declaration or a `RadioInfo` root as structured: an invalid or
 /// unfamiliar document is an explicit clear, never markup or a stale song.
-fn normalize_stream_title(title: &str) -> String {
+fn normalize_stream_title(title: &str, max_structured_bytes: usize) -> String {
     let declared_xml = title.starts_with("<?xml");
     let radio_info_root = title.strip_prefix("<RadioInfo").is_some_and(|rest| {
         matches!(
@@ -747,6 +757,9 @@ fn normalize_stream_title(title: &str) -> String {
     });
     if !declared_xml && !radio_info_root {
         return title.to_string();
+    }
+    if title.len() > max_structured_bytes {
+        return String::new();
     }
     radio_info_title(title).unwrap_or_default()
 }
@@ -807,10 +820,6 @@ fn radio_info_field(name: &[u8]) -> Option<RadioInfoField> {
 }
 
 fn radio_info_title(xml: &str) -> Option<String> {
-    if xml.len() > MAX_STRUCTURED_TITLE_BYTES {
-        return None;
-    }
-
     let mut reader = Reader::from_str(xml);
     let mut stack: Vec<Vec<u8>> = Vec::new();
     let mut info = RadioInfo::default();
@@ -845,7 +854,7 @@ fn radio_info_title(xml: &str) -> Option<String> {
                 stack.push(name);
             }
             Event::Empty(empty) => {
-                if closed_root || stack.is_empty() {
+                if closed_root || stack.is_empty() || field.is_some() {
                     return None;
                 }
                 if stack.len() == 2
@@ -1078,13 +1087,65 @@ mod tests {
     }
 
     #[test]
+    fn both_forms_of_nested_xml_clear_a_text_only_icy_field() {
+        for (fields, title) in [
+            ("<DB_SONG_NAME>A<x/>B</DB_SONG_NAME>", ""),
+            ("<DB_SONG_NAME>A<x></x>B</DB_SONG_NAME>", ""),
+            ("<DB_SONG_NAME/>", ""),
+            (
+                "<DB_SONG_NAME/><DB_DALET_TITLE_NAME>Song</DB_DALET_TITLE_NAME>",
+                "Song",
+            ),
+        ] {
+            let block = format!("StreamTitle='<RadioInfo><Table>{fields}</Table></RadioInfo>';");
+            let (wire, expected_audio) = interleaved(16, &[&block]);
+            let mut strip = MetaStrip::new(16);
+            let mut audio = Vec::new();
+            assert_eq!(strip.push(&wire, &mut audio), [title], "{fields}");
+            assert_eq!(audio, expected_audio);
+            assert_eq!(scan_metadata(&wire, 16, 0).title.as_deref(), Some(title));
+        }
+    }
+
+    #[test]
     fn structured_titles_are_bounded_to_the_largest_icy_block() {
         let xml = format!(
             "<RadioInfo><Table><DB_SONG_NAME>{}</DB_SONG_NAME></Table></RadioInfo>",
-            "x".repeat(MAX_STRUCTURED_TITLE_BYTES)
+            "x".repeat(MAX_ICY_BLOCK_BYTES)
         );
         let block = format!("StreamTitle='{xml}';");
         assert_eq!(stream_title(&block), Some(String::new()));
+    }
+
+    #[test]
+    fn windows_1252_radio_info_can_expand_beyond_the_wire_byte_limit() {
+        const INTERVAL: usize = 16;
+        let mut block = b"StreamTitle='<RadioInfo><Table><DB_ALBUM_NAME>".to_vec();
+        block.extend_from_slice(&[0xe9; 2000]);
+        block.extend_from_slice(
+            b"</DB_ALBUM_NAME><DB_SONG_NAME>Song</DB_SONG_NAME></Table></RadioInfo>';",
+        );
+        let units = block.len().div_ceil(16);
+        assert_eq!(block.len(), 2117);
+        assert_eq!(units, 133);
+        let mut wire = vec![0; INTERVAL];
+        wire.push(u8::try_from(units).unwrap());
+        wire.extend_from_slice(&block);
+        wire.resize(INTERVAL + 1 + units * 16, 0);
+        assert!(decode_text(&block).len() > MAX_ICY_BLOCK_BYTES);
+
+        let mut strip = MetaStrip::new(INTERVAL);
+        let mut audio = Vec::new();
+        let mut titles = Vec::new();
+        for part in wire.chunks(17) {
+            titles.extend(strip.push(part, &mut audio));
+        }
+        assert_eq!(audio, [0; INTERVAL]);
+        assert_eq!(titles, ["Song"]);
+        assert_eq!(
+            scan_metadata(&wire, INTERVAL, 0).title.as_deref(),
+            Some("Song")
+        );
     }
 
     #[test]

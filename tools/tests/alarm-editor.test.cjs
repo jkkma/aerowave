@@ -472,6 +472,100 @@ test("clock24h toggle validates drafts in the old format before converting or re
   assert.equal(savedPayloads[2][0].minute, 7);
 });
 
+test("Android keeps the alarm draft and native payload time after switching clock format in Settings", async (t) => {
+  for (const clock24h of [false, true]) {
+    for (const hour of [0, 12, 15]) {
+      await t.test(`${clock24h ? "24h to 12h" : "12h to 24h"}, hour ${hour}`, async () => {
+        const saved = {
+          id: "wake", label: "Saved alarm", hour: hour === 15 ? 14 : hour, minute: 30, days: [],
+          enabled: true, source: { kind: "station", stationId: "radio" },
+        };
+        let snapshot = { initialized: true, revision: 1, alarms: [saved], next: null };
+        const h = createHarness({
+          navigator: { userAgent: "Android 13" },
+          invoke: (command, args) => {
+            if (command.endsWith("|get_alarm_state") || command.endsWith("|test_alarm")) return snapshot;
+            if (command.endsWith("|sync_alarms")) {
+              snapshot = { ...snapshot, revision: snapshot.revision + 1, alarms: args.payload.alarms };
+              return snapshot;
+            }
+          },
+        });
+        const tabs = ["alarms", "settings"].map(name => {
+          const tab = h.el(`#tab-${name}`);
+          tab.dataset.pane = name;
+          return tab;
+        });
+        const panes = ["alarms", "settings"].map(name => {
+          const pane = h.el(`#pane-${name}`);
+          pane.id = `pane-${name}`;
+          return pane;
+        });
+        const clockRow = new Element("div");
+        clockRow.dataset.setting = "clock24h";
+        const clockSwitch = new Element("input");
+        clockSwitch.className = "sw";
+        clockSwitch.checked = clock24h;
+        clockRow.append(clockSwitch);
+        const steppers = ["hour", "minute"].map(step => {
+          const button = new Element("button");
+          button.dataset = { step, dir: "1" };
+          return button;
+        });
+        const meridiem = ["am", "pm"].map(ampm => {
+          const button = new Element("button");
+          button.dataset.ampm = ampm;
+          return button;
+        });
+        h.queries.set(".tab", tabs);
+        h.queries.set(".pane", panes);
+        h.queries.set(".settings .row", [clockRow]);
+        h.queries.set(".stepper", steppers);
+        h.queries.set("#al-meridiem .chip", meridiem);
+        h.context.snapshot = snapshot;
+        h.context.initialClock24h = clock24h;
+        h.evaluate(`state.stations = [{ id: "radio", name: "Morning radio" }];
+          state.settings.clock24h = initialClock24h; wire(); applyAndroidAlarmState(snapshot)`);
+
+        await tabs[0].dispatch("click");
+        await h.el("#alarm-list").querySelector(".alarm-card-main").dispatch("click");
+        // The fixture does not apply the browser's option selection to the select value.
+        h.el("#al-station").value = h.el("#al-station").options.find(option => option.selected).value;
+        if (hour === 15) await steppers[0].dispatch("click");
+        await steppers[1].dispatch("click");
+        await h.el("#al-name-edit").dispatch("click");
+        h.el("#al-name-input").value = "Unsaved label";
+        await h.el("#al-name-done").dispatch("click");
+
+        await tabs[1].dispatch("click");
+        assert.equal(panes[0].hidden, true);
+        clockSwitch.checked = !clock24h;
+        await clockSwitch.dispatch("change");
+        await tabs[0].dispatch("click");
+        assert.equal(h.el("#alarm-editor").hidden, false);
+        assert.equal(h.el("#al-hour").value, clock24h ? String(hour % 12 || 12) : String(hour).padStart(2, "0"));
+        assert.equal(h.el("#al-minute").value, "31");
+        assert.equal(h.el("#al-meridiem").hidden, !clock24h);
+        if (clock24h) assert.equal(meridiem[hour >= 12 ? 1 : 0].getAttribute("aria-pressed"), "true");
+
+        await h.el("#al-test").dispatch("click");
+        const testCall = h.calls.find(call => call.command.endsWith("|test_alarm"));
+        assert.ok(testCall, h.el("#al-sourcenote").textContent);
+        const testAlarm = testCall.args.payload.alarm;
+        assert.deepEqual([testAlarm.hour, testAlarm.minute, testAlarm.label], [hour, 31, "Unsaved label"]);
+        assert.equal(snapshot.alarms[0], saved);
+
+        await h.el("#alarm-editor").dispatch("submit");
+        const saveCall = h.calls.find(call => call.command.endsWith("|sync_alarms"));
+        assert.ok(saveCall, h.el("#al-sourcenote").textContent);
+        const saveAlarm = saveCall.args.payload.alarms[0];
+        assert.deepEqual([saveAlarm.hour, saveAlarm.minute, saveAlarm.label], [hour, 31, "Unsaved label"]);
+        assert.equal(h.el("#alarm-editor").hidden, true);
+      });
+    }
+  }
+});
+
 test("invalid alarm time fields focus without preventScroll and scroll into view", async () => {
   const { h } = editorHarness();
   const focusCalls = [];

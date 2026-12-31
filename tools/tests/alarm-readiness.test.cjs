@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { createHarness, deferred, flush } = require("./frontend-harness.cjs");
+const { createHarness, deferred, flush, Element } = require("./frontend-harness.cjs");
 
 const alarm = { id: "wake", label: "Morning", enabled: true, hour: 7, minute: 30, volume: .8,
   source: { kind: "station", stationId: "radio" } };
@@ -46,6 +46,39 @@ test("desktop readiness inspects configuration without HTTP probes or playback a
   assert.equal(h.audios.length, 1);
   assert.equal(h.audios[0].paused, true);
   assert.deepEqual([...new Set(h.calls.map(call => call.command))].sort(), Object.keys(defaults).sort());
+});
+
+test("readiness selector and schedule follow the Settings clock preference", async () => {
+  const afternoon = { ...alarm, label: "Afternoon", hour: 14 };
+  const midnight = { ...alarm, id: "midnight", label: "Midnight", enabled: false, hour: 0, minute: 5 };
+  const h = harness({
+    alarms: [afternoon, midnight],
+    settings: { clock24h: false },
+    invoke: command => command === "local_time" ? { ...defaults.local_time, hour: 14 }
+      : command === "next_alarm" ? { ...next, label: "Afternoon" } : undefined,
+  });
+  const clockRow = new Element("div");
+  clockRow.dataset.setting = "clock24h";
+  const clockSwitch = new Element("input");
+  clockSwitch.className = "sw";
+  clockRow.append(clockSwitch);
+  h.queries.set(".settings .row", [clockRow]);
+  h.evaluate("wire()");
+  const selector = h.el("#readiness-alarm");
+  const labels = () => selector.children.map(option => option.textContent);
+  await h.el("#readiness-check").dispatch("click");
+  assert.deepEqual(labels(), ["Next scheduled alarm", "Afternoon · 2:30 PM", "Midnight · 12:05 AM · off"]);
+  assert.match(results(h), /Scheduled Afternoon · .*2:30 PM/);
+  selector.value = "midnight";
+  await selector.dispatch("change");
+  assert.match(results(h), /Selected alarm · Off Midnight/);
+
+  clockSwitch.checked = true;
+  await clockSwitch.dispatch("change");
+  assert.deepEqual(labels(), ["Next scheduled alarm", "Afternoon · 14:30", "Midnight · 00:05 · off"]);
+  assert.equal(selector.value, "midnight");
+  await h.el("#readiness-check").dispatch("click");
+  assert.match(results(h), /Scheduled Afternoon · .*14:30/);
 });
 
 test("the same source and backup folder uses one non-consuming folder inspection", async () => {

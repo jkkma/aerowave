@@ -13,10 +13,21 @@ if (-not $Out) { $Out = Join-Path $env:TEMP "aerowave-shot.png" }
 
 $win = Get-AerowaveWindow
 $bmp = New-Object System.Drawing.Bitmap $win.Width, $win.Height
-$gfx = [System.Drawing.Graphics]::FromImage($bmp)
-$dc = $gfx.GetHdc()
-$ok = [AwShot.Win]::PrintWindow($win.Handle, $dc, 2)   # PW_RENDERFULLCONTENT
-$gfx.ReleaseHdc($dc)
-$bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
-$gfx.Dispose(); $bmp.Dispose()
+try {
+    $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+        $dc = $gfx.GetHdc()
+        try {
+            $ok = [AwShot.Win]::PrintWindow($win.Handle, $dc, 2)   # PW_RENDERFULLCONTENT
+        } finally {
+            $gfx.ReleaseHdc($dc)
+        }
+    } finally {
+        $gfx.Dispose()
+    }
+    if (-not $ok) { throw "PrintWindow failed for the Aerowave window. Screenshot was not saved to '$Out'." }
+    $bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
+} finally {
+    $bmp.Dispose()
+}
 Write-Output "$Out  $($win.Width)x$($win.Height)  PrintWindow=$ok"

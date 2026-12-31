@@ -73,7 +73,25 @@ internal data class PersistedAlarmState(
   val snoozes: Map<String, ScheduledOccurrence> = emptyMap(),
   val ringing: RingingRecord? = null,
   val error: String? = null,
-)
+  val storageUnreadable: Boolean = false,
+) {
+  // The map key identifies an OS clock. Keep legacy alarm-ID keys, but give
+  // overlapping deliveries their own clock even if their deadlines coincide.
+  fun snoozeKey(alarmId: String, occurrenceId: String): String =
+    snoozes.entries.firstOrNull { (_, value) ->
+      value.alarmId == alarmId && value.occurrenceId == occurrenceId
+    }?.key ?: alarmId
+
+  fun addingSnooze(occurrence: ScheduledOccurrence?): Map<String, ScheduledOccurrence> {
+    if (occurrence == null) return snoozes
+    var key = occurrence.alarmId
+    if (key in snoozes) {
+      key = occurrence.occurrenceId
+      while (key in snoozes || alarms.any { it.id == key }) key = "snooze:$key"
+    }
+    return snoozes + (key to occurrence)
+  }
+}
 
 internal fun NativeAlarm.toJson(): JSONObject = JSONObject().apply {
   put("id", id)

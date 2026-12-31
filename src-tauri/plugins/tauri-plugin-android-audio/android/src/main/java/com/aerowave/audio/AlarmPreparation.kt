@@ -62,7 +62,9 @@ internal object AlarmPreparation {
     // A clock moved backwards must not keep a muted decoder active until the distant due time.
     if (state.ringing != null || nowMs < candidate.atMs - LEAD_MS - CLOCK_JITTER_MS ||
       candidate.atMs <= nowMs) return false
-    val stored = (if (candidate.snoozed) state.snoozes else state.scheduled)[candidate.alarmId]
+    val stored = (if (candidate.snoozed)
+      state.snoozes[state.snoozeKey(candidate.alarmId, candidate.occurrenceId)]
+      else state.scheduled[candidate.alarmId])
       ?: return false
     return candidateFor(state, stored) == candidate
   }
@@ -85,7 +87,9 @@ internal object AlarmPreparation {
     if (nowMs < candidate.atMs || nowMs - candidate.atMs > CLAIM_GRACE_MS ||
       (activeOccurrenceId != null && activeOccurrenceId != candidate.occurrenceId)) return false
     state.ringing?.let { return matchesClaim(state, candidate, it, nowMs) }
-    val stored = (if (candidate.snoozed) state.snoozes else state.scheduled)[candidate.alarmId]
+    val stored = (if (candidate.snoozed)
+      state.snoozes[state.snoozeKey(candidate.alarmId, candidate.occurrenceId)]
+      else state.scheduled[candidate.alarmId])
       ?: return false
     return candidateFor(state, stored) == candidate
   }

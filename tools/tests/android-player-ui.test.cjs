@@ -175,6 +175,110 @@ test("a second tap cannot Pause a resume command that has not reached Media3", a
   assert.equal(h.el("#mini-toggle").disabled, false);
 });
 
+for (const action of ["pause", "resume"]) {
+  test(`Android reads and applies native state immediately after a rejected ${action}`, async () => {
+    const transport = deferred();
+    const h = playerHarness(command => {
+      if (command === `plugin:android-audio|${action}`) return transport.promise;
+      if (command === "plugin:android-audio|get_state") {
+        return { ...native("error"), error: "Source is unavailable after the alarm" };
+      }
+    });
+    const initial = action === "pause" ? "playing" : "paused";
+    h.evaluate(`player.source = ${JSON.stringify(source)}; player.nativeGeneration = 7;
+      applyAndroidPlaybackState(${JSON.stringify(native(initial, 1000))});
+      applyAndroidPlaybackState(${JSON.stringify(native(initial, 2000))})`);
+    const play = h.el("#btn-play");
+    await play.dispatch("click");
+    assert.equal(play.disabled, true);
+    assert.equal(h.calls.filter(call => call.command.endsWith("|get_state")).length, 0);
+    // An alarm can put the app in the background before native resume fails.
+    h.document.hidden = action === "resume";
+    transport.reject(new Error("Native transport rejected"));
+    await flush();
+    assert.deepEqual(
+      h.calls.map(call => call.command).filter(command => command.startsWith("plugin:android-audio|")),
+      [`plugin:android-audio|${action}`, "plugin:android-audio|get_state"],
+    );
+    assert.equal(h.el("#statusline").textContent, "Playback unavailable");
+    assert.equal(h.el("#status-msg").textContent, "Source is unavailable after the alarm");
+    assert.equal(play.getAttribute("aria-label"), "Retry playback");
+    assert.equal(play.disabled, false);
+  });
+}
+
+test("a late native recovery snapshot cannot override a newer Android transport request", async () => {
+  const recovery = deferred();
+  const newer = deferred();
+  let resumes = 0;
+  const h = playerHarness(command => {
+    if (command.endsWith("|resume")) {
+      if (++resumes === 1) throw new Error("Native resume rejected");
+      return newer.promise;
+    }
+    if (command.endsWith("|get_state")) return recovery.promise;
+  });
+  h.evaluate(`player.source = ${JSON.stringify(source)}; player.nativeGeneration = 7;
+    applyAndroidPlaybackState(${JSON.stringify(native("paused", 1000))})`);
+  const play = h.el("#btn-play");
+  await play.dispatch("click");
+  await flush();
+  assert.equal(h.calls.filter(call => call.command.endsWith("|get_state")).length, 1);
+  assert.equal(play.getAttribute("aria-label"), "Play playback");
+
+  await play.dispatch("click");
+  recovery.resolve({ ...native("error"), error: "Old native error" });
+  await flush();
+  assert.equal(h.el("#statusline").textContent, "Resuming");
+  assert.equal(play.disabled, true);
+  await play.dispatch("click");
+  assert.equal(resumes, 2);
+
+  newer.resolve(native("playing", 2000));
+  await flush();
+  assert.equal(h.el("#statusline").textContent, "Starting audio");
+  assert.equal(play.getAttribute("aria-label"), "Pause playback");
+});
+
+test("a rejected Android transport cannot reconcile over a newer command for the same session", async () => {
+  const older = deferred();
+  const newer = deferred();
+  let reads = 0;
+  const h = playerHarness(command => {
+    if (command.endsWith("|resume")) return older.promise;
+    if (command.endsWith("|pause")) return newer.promise;
+    if (command.endsWith("|stop")) throw new Error("Could not stop the native session");
+    if (command.endsWith("|get_state")) return native("playing", ++reads * 1000);
+  });
+  h.evaluate(`player.source = ${JSON.stringify(source)}; player.nativeGeneration = 7;
+    applyAndroidPlaybackState(${JSON.stringify(native("paused"))})`);
+  const play = h.el("#btn-play");
+  await play.dispatch("click");
+  await h.el("#btn-stop-android").dispatch("click");
+  await flush();
+  await h.context.window.dispatch("focus");
+  await flush();
+  await h.context.window.dispatch("focus");
+  await flush();
+  assert.equal(play.disabled, false);
+  await play.dispatch("click");
+  assert.equal(h.calls.filter(call => call.command.endsWith("|pause")).length, 1);
+  assert.equal(play.disabled, true);
+
+  const message = h.el("#status-msg").textContent;
+  older.reject(new Error("Old native resume failed"));
+  await flush();
+  assert.equal(h.el("#status-msg").textContent, message);
+  assert.equal(reads, 2);
+  assert.equal(play.disabled, true);
+
+  newer.resolve(native("paused", 2000));
+  await flush();
+  assert.equal(h.el("#statusline").textContent, "Paused");
+  assert.equal(play.getAttribute("aria-label"), "Play playback");
+  assert.equal(play.disabled, false);
+});
+
 test("native buffering stays unpausable until decoded progress and error offers retry", async () => {
   const h = playerHarness((command, args) => {
     if (command === "plugin:android-audio|play") return { ...native("buffering"), generation: args.payload.generation };

@@ -158,8 +158,6 @@ def package_release():
     }
     archive = ROOT / "dist" / ASSET
     assert_fresh([ROOT / "dist" / "Aerowave", archive, RECEIPT])
-    # package.py's removal branches are unreachable after these absence checks
-    # in this fresh, single-owner hosted-runner workspace.
     subprocess.run([sys.executable, "-B", "tools/package.py"], cwd=ROOT, check=True)
     members = validate_archive(archive, expected)
     receipt = {"version": VERSION, "commit": revision, "asset": ASSET,

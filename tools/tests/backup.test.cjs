@@ -124,6 +124,18 @@ test("Android export uses the canonical backend snapshot and unified file comman
   assert.equal(h.evaluate("backupRestoreContent"), "android-backup-content");
 });
 
+test("unreadable Android alarms stop export before opening the document picker", async () => {
+  const h = backupHarness({ navigator: androidNavigator, invoke: (command) => {
+    if (command === "create_backup") throw new Error("Could not read saved Android alarms");
+  } });
+  const before = stateSnapshot(h);
+  await h.el("#backup-export").dispatch("click");
+  assert.match(h.el("#backup-status").textContent, /could not read saved Android alarms/i);
+  assert.equal(h.calls.some(({ command }) => command === "save_backup_file"), false);
+  assert.equal(stateSnapshot(h), before);
+  assert.equal(h.el("#backup-export").disabled, false);
+});
+
 test("a valid backup preview shows its summary and warnings without changing current setup", async () => {
   const content = '{"version":1,"stations":[],"alarms":[]}';
   const h = backupHarness({ invoke: (command) => {
@@ -255,6 +267,58 @@ test("restore reports the path of an original setup that required a raw recovery
   await h.evaluate("restoreSetup()");
   assert.deepEqual(jsonClone(h.evaluate("state")), restored);
   assert.ok(h.el("#backup-status").textContent.includes(rawRecoveryPath));
+});
+
+test("Android Previous setup handles saving and cancelling a raw recovery copy", async () => {
+  const restored = appData({ stations: [], alarms: [] });
+  const rawRecoveryPath = "/data/user/0/com.aerowave.radio/aerowave.before-restore-raw-20261231-100000-0.json";
+  let previousReads = 0;
+  const h = backupHarness({ navigator: androidNavigator, invoke: (command) => {
+    if (command === "read_backup_file") return "small restorable backup";
+    if (command === "inspect_backup") return { stationCount: 0, alarmCount: 0, warnings: [] };
+    if (command === "restore_backup") return { ...restored, rawRecoveryPath };
+    if (command === "get_state") return restored;
+    if (command === "read_recovery_backup") {
+      return { rawRecoverySaved: previousReads++ === 0 ? null : "aerowave-recovery.json" };
+    }
+  } });
+  await h.el("#backup-import").dispatch("click");
+  await h.el("#backup-restore").dispatch("click");
+  assert.match(h.el("#backup-status").textContent, /use Previous setup to save the recovery copy/i);
+  const before = stateSnapshot(h);
+
+  await h.el("#backup-previous").dispatch("click");
+  assert.match(h.el("#backup-status").textContent, /save cancelled.*still available/i);
+  assert.equal(h.el("#backup-preview").open, false);
+  await h.el("#backup-previous").dispatch("click");
+  assert.match(h.el("#backup-status").textContent, /recovery copy saved.*2 MiB/i);
+  assert.equal(h.el("#backup-preview").open, false);
+  assert.equal(h.evaluate("backupRestoreContent"), null);
+  assert.equal(stateSnapshot(h), before);
+  assert.equal(h.calls.filter(({ command }) => command === "inspect_backup").length, 1);
+  assert.equal(h.calls.filter(({ command }) => command === "restore_backup").length, 1);
+});
+
+test("Android restore reports preserved unreadable alarm data and how to recover it", async () => {
+  const restored = appData({ alarms: [] });
+  const h = backupHarness({ navigator: androidNavigator, invoke: (command) => {
+    if (command === "read_backup_file") return "restorable backup";
+    if (command === "inspect_backup") return { stationCount: 1, alarmCount: 0, warnings: [] };
+    if (command === "restore_backup") return {
+      ...restored,
+      rawRecoveryPath: "aerowave.before-restore-raw-20261231-100000-0.json",
+      unreadableNativeRecovery: true,
+    };
+    if (command === "read_recovery_backup") return {
+      rawRecoverySaved: "recovery.zip", includesUnreadableAlarms: true,
+    };
+  } });
+  await h.el("#backup-import").dispatch("click");
+  await h.el("#backup-restore").dispatch("click");
+  assert.match(h.el("#backup-status").textContent, /previous Android alarms were unreadable.*save an archive/i);
+  await h.el("#backup-previous").dispatch("click");
+  assert.match(h.el("#backup-status").textContent, /archive saved.*extract.*repair the JSON/i);
+  assert.equal(h.el("#backup-preview").open, false);
 });
 
 test("a rejected restore retains current setup and the validated preview for retry", async () => {

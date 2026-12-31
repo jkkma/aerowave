@@ -20,6 +20,8 @@ struct NativeAlarmSync {
     expected_revision: Option<u64>,
     stations_json: String,
     backup_folder: Option<String>,
+    backup_restore: bool,
+    raw_recovery_name: Option<String>,
 }
 
 impl TryFrom<SyncAlarmsPayload> for NativeAlarmSync {
@@ -35,8 +37,15 @@ impl TryFrom<SyncAlarmsPayload> for NativeAlarmSync {
                 .map_err(|e| e.to_string())?,
             stations_json: serde_json::to_string(&payload.stations).map_err(|e| e.to_string())?,
             backup_folder: payload.backup_folder,
+            backup_restore: false,
+            raw_recovery_name: None,
         })
     }
+}
+
+#[derive(serde::Deserialize)]
+struct BackupAlarmRestore {
+    rejected: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -162,6 +171,20 @@ impl<R: Runtime> AndroidAudio<R> {
             .map_err(|e| e.to_string())
     }
 
+    pub fn restore_backup_alarms(
+        &self,
+        payload: SyncAlarmsPayload,
+        recovery_name: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let mut payload = NativeAlarmSync::try_from(payload)?;
+        payload.backup_restore = true;
+        payload.raw_recovery_name = recovery_name.map(str::to_owned);
+        self.0
+            .run_mobile_plugin::<BackupAlarmRestore>("restoreAlarms", payload)
+            .map(|result| result.rejected)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn get_alarm_state(&self) -> Result<AlarmState, String> {
         self.0
             .run_mobile_plugin("getAlarmState", ())
@@ -238,6 +261,13 @@ impl<R: Runtime> AndroidAudio<R> {
     ) -> Result<Option<String>, String> {
         self.0
             .run_mobile_plugin_async("saveBackupFile", payload)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn save_recovery_file(&self, name: &str) -> Result<Option<String>, String> {
+        self.0
+            .run_mobile_plugin_async("saveRecoveryFile", serde_json::json!({ "name": name }))
             .await
             .map_err(|e| e.to_string())
     }

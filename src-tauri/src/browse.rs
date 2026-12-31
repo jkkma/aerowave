@@ -20,8 +20,8 @@ use aerowave_core::directory::{
     art_query_urls, bitrate_band_by_key, clean_name, directory_failure_forgets_mirror,
     directory_host_candidates, directory_page_window, directory_station_uuid,
     directory_station_uuids, directory_stream_identity, directory_stream_keys,
-    directory_tag_buckets, exact_tag_filter, first_tag, is_country_code, is_directory_host,
-    listen_url, playable_url, resolved_directory_url, select_directory_host, sort_key,
+    directory_tag_buckets, exact_tag_filter, first_tag, is_directory_host, listen_url,
+    normalized_country_code, playable_url, resolved_directory_url, select_directory_host, sort_key,
     station_artwork_urls, tally_directory_facets_with_uuids, DirectoryFacetEntry, DirectoryFailure,
     DirectoryNameSearch, DirectoryStreamGroups, BITRATE_BANDS, DIRECTORY_CODECS,
 };
@@ -697,7 +697,11 @@ async fn read_capped(response: reqwest::Response, cap: usize) -> Result<String, 
 /// The countries the directory has anything in, in the order a person would
 /// look through them.
 pub async fn countries() -> Result<Vec<Country>, String> {
-    let raw: Vec<RawCountry> = directory_client()?
+    countries_with(directory_client()?).await
+}
+
+async fn countries_with(directory: &DirectoryClient) -> Result<Vec<Country>, String> {
+    let raw: Vec<RawCountry> = directory
         .get_json(
             "countries",
             &[("hidebroken", "true".into())],
@@ -709,13 +713,12 @@ pub async fn countries() -> Result<Vec<Country>, String> {
     let mut out: Vec<Country> = raw
         .into_iter()
         .filter_map(|entry| {
-            let code =
-                clean_name(entry.iso_3166_1.as_deref().unwrap_or_default(), 2).to_ascii_uppercase();
+            let code = normalized_country_code(entry.iso_3166_1.as_deref()?)?;
             let name = clean_name(entry.name.as_deref().unwrap_or_default(), 60);
             let stations = capped_u32(entry.stationcount.as_ref(), 10_000_000);
             // A country with nothing in it is a line to scroll past, not a
             // filter anybody wants.
-            if !is_country_code(&code) || name.is_empty() || stations == 0 {
+            if name.is_empty() || stations == 0 {
                 return None;
             }
             Some(Country {
@@ -816,6 +819,7 @@ pub(crate) async fn facets_with(
 
     let matching = raw
         .iter()
+        .take(usize::try_from(FACET_LIMIT).expect("directory tally size fits in usize"))
         .filter(|entry| name.matches(entry.name.as_deref().unwrap_or_default()));
     let counted = tally_directory_facets_with_uuids(
         matching.map(|entry| {
@@ -1164,8 +1168,7 @@ fn station_params(query: &Query, name: &DirectoryNameSearch) -> Vec<(&'static st
     }
     // Sent only when it is really a country code. A filter the directory
     // cannot make sense of would quietly return nothing at all.
-    let code = query.country_code.trim().to_ascii_uppercase();
-    if is_country_code(&code) {
+    if let Some(code) = normalized_country_code(&query.country_code) {
         params.push(("countrycode", code));
     }
     quality_params(query, &mut params);
@@ -1341,7 +1344,7 @@ pub(crate) async fn search_with(directory: &DirectoryClient, query: Query) -> Re
         }
         params.push(("limit", limit.to_string()));
         params.push(("offset", offset.to_string()));
-        let raw: Vec<Raw> = directory
+        let mut raw: Vec<Raw> = directory
             .get_json(
                 "stations/search",
                 &params,
@@ -1351,6 +1354,7 @@ pub(crate) async fn search_with(directory: &DirectoryClient, query: Query) -> Re
             )
             .await?;
         params.truncate(params.len() - 2);
+        raw.truncate(usize::try_from(limit).expect("directory request size fits in usize"));
         let offered =
             u32::try_from(raw.len()).map_err(|_| "Too many stations in one directory response")?;
         let end = offset + offered;
@@ -1383,4 +1387,179 @@ pub(crate) async fn search_with(directory: &DirectoryClient, query: Query) -> Re
         has_more,
         limited,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn directory_fixture(body: String) -> (DirectoryClient, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let discovery = format!("{origin}/json/servers");
+        let directory = DirectoryClient::with_endpoints(
+            discovery,
+            "good.example",
+            "example",
+            Arc::new(move |_| origin.clone()),
+        )
+        .unwrap();
+        let fixture = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let mut buffer = [0; 1024];
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    assert!(read > 0, "fixture received an incomplete request");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let path = request.split_ascii_whitespace().nth(1).unwrap();
+                let discovery = path == "/json/servers";
+                let response_body = if discovery {
+                    r#"[{"name":"good.example"}]"#
+                } else {
+                    &body
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                if !discovery {
+                    return path.to_owned();
+                }
+            }
+        });
+        (directory, fixture)
+    }
+
+    #[tokio::test]
+    async fn country_selector_rejects_whole_malformed_codes() {
+        let (directory, fixture) = directory_fixture(
+            r#"[
+                {"name":"Wrong US","iso_3166_1":"USA","stationcount":6},
+                {"name":"Wrong PY","iso_3166_1":"PY\u0000","stationcount":6},
+                {"name":"United States","iso_3166_1":"us","stationcount":2}
+            ]"#
+            .into(),
+        )
+        .await;
+        let countries = countries_with(&directory).await.unwrap();
+        assert!(fixture.await.unwrap().starts_with("/json/countries?"));
+        assert_eq!(countries.len(), 1);
+        assert_eq!(countries[0].name, "United States");
+        let query = Query {
+            country_code: countries[0].code.clone(),
+            ..Query::default()
+        };
+        let params = station_params(&query, &DirectoryNameSearch::new(&query.name));
+        assert!(params.contains(&("countrycode", "US".into())));
+    }
+
+    #[tokio::test]
+    async fn facets_reject_whole_malformed_country_codes() {
+        let (directory, fixture) = directory_fixture(
+            r#"[
+                {"name":"First","url":"https://radio.example/one","country":"Wrong US","countrycode":"USA","codec":"MP3"},
+                {"name":"Second","url":"https://radio.example/two","country":"United States","countrycode":"us","codec":"MP3"}
+            ]"#
+                .into(),
+        )
+        .await;
+        let facets = facets_with(&directory, Query::default()).await.unwrap();
+        assert!(fixture.await.unwrap().contains("&limit=5000"));
+        assert_eq!(facets.countries.len(), 1);
+        assert_eq!(facets.countries[0].code, "US");
+        assert_eq!(facets.countries[0].name, "United States");
+        assert_eq!(facets.countries[0].stations, 1);
+        assert_eq!(facets.codecs[0].stations, 2);
+        assert!(!facets.sampled);
+    }
+
+    #[tokio::test]
+    async fn facets_tally_only_the_first_five_thousand_raw_rows() {
+        let mut rows = vec![serde_json::json!({}); 5001];
+        rows[4999] =
+            serde_json::json!({"name":"Inside", "url":"https://radio.example/in", "codec":"MP3"});
+        rows[5000] =
+            serde_json::json!({"name":"Outside", "url":"https://radio.example/out", "codec":"AAC"});
+        let (directory, fixture) = directory_fixture(serde_json::to_string(&rows).unwrap()).await;
+        let facets = facets_with(&directory, Query::default()).await.unwrap();
+        assert!(fixture.await.unwrap().contains("&limit=5000"));
+        assert_eq!(facets.codecs[0].stations, 1);
+        assert_eq!(facets.codecs[1].stations, 0);
+        assert!(facets.sampled);
+    }
+
+    fn stations_json(names: &[&str]) -> String {
+        serde_json::to_string(
+            &names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| {
+                    serde_json::json!({
+                        "name": name,
+                        "url": format!("https://radio.example/{index}"),
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn search_consumes_at_most_the_requested_page() {
+        for (input, offered, has_more) in [
+            (&["First", "Second", "Outside page"][..], 2, true),
+            (&["First", "Second"][..], 2, true),
+            (&["First"][..], 1, false),
+        ] {
+            let (directory, fixture) = directory_fixture(stations_json(input)).await;
+            let page = search_with(
+                &directory,
+                Query {
+                    limit: 2,
+                    ..Query::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(fixture.await.unwrap().contains("&limit=2&offset=0"));
+            let names: Vec<_> = page
+                .stations
+                .iter()
+                .map(|station| station.name.as_str())
+                .collect();
+            assert_eq!(names, input[..offered]);
+            assert_eq!(page.offered, u32::try_from(offered).unwrap());
+            assert_eq!(page.has_more, has_more);
+            assert!(!page.limited);
+        }
+    }
+
+    #[tokio::test]
+    async fn phrase_search_counts_filtered_rows_and_stops_at_the_raw_window() {
+        let (directory, fixture) =
+            directory_fixture(stations_json(&["Alpha distractor Beta", "Alpha Beta"])).await;
+        let page = search_with(
+            &directory,
+            Query {
+                name: "Alpha Beta".into(),
+                limit: 2,
+                offset: 4999,
+                ..Query::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(fixture.await.unwrap().contains("&limit=1&offset=4999"));
+        assert!(page.stations.is_empty());
+        assert_eq!(page.offered, 1);
+        assert!(!page.has_more);
+        assert!(page.limited);
+    }
 }

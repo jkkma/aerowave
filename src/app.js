@@ -133,6 +133,7 @@ const alarmReadiness = window.AlarmReadiness.create({
   readFolder: path => folderCommand("folder_info", { path }),
   localTime: atMs => invoke("local_time", { atMs }),
   formatWhen: when => alarmDateLabel(when) + " at " + fmtClock(when, false),
+  formatAlarmTime: fmtAlarmTime,
 });
 
 // ---------------------------------------------------------------- clock ---
@@ -543,8 +544,8 @@ function applyAndroidPlaybackState(nativeState, { allowRestore = false } = {}) {
   return true;
 }
 
-async function refreshAndroidPlayback({ allowRestore = false } = {}) {
-  if (!IS_ANDROID || androidTransportPending || (document.hidden && !allowRestore)) return;
+async function refreshAndroidPlayback({ allowRestore = false, allowHidden = allowRestore } = {}) {
+  if (!IS_ANDROID || androidTransportPending || (document.hidden && !allowHidden)) return;
   const request = ++androidStateRequest;
   try {
     const nativeState = await androidCommand("get_state");
@@ -2239,11 +2240,21 @@ async function setOrbArt(source, retry = 0) {
     try {
       const data = await invoke("track_artwork", { path: trackPath });
       if (!current() || !data) return;
-      const picture = await decodedOrbArt(data, TRACK_ART_MAX_CHARS, "Track");
-      if (!current()) return;
-      trackArt.set(key, picture);
-      while (trackArt.size > ORB_ART_CACHE) trackArt.delete(trackArt.keys().next().value);
-      showOrbArt(source, picture);
+      for (const candidate of Array.isArray(data) ? data : [data]) {
+        if (!current()) return;
+        let picture;
+        try {
+          const image = await decodeArtworkImage(candidate, TRACK_ART_MAX_CHARS, "Track");
+          if (!current()) return;
+          picture = normalizedOrbArt(image);
+        } catch {
+          continue;
+        }
+        trackArt.set(key, picture);
+        while (trackArt.size > ORB_ART_CACHE) trackArt.delete(trackArt.keys().next().value);
+        showOrbArt(source, picture);
+        break;
+      }
     } catch {
       // Missing and corrupt embedded pictures both leave the freshly cleared orb.
     }
@@ -3002,21 +3013,25 @@ function pausePlayback() {
     const transport = { generation, action: "pause" };
     androidTransportPending = transport;
     invalidateAndroidStateRequests();
+    let reconcile = false;
     androidCommand("pause").then((nativeState) => {
-      if (player.nativeGeneration === generation) applyAndroidPlaybackState(nativeState);
+      if (androidTransportPending === transport && player.nativeGeneration === generation) {
+        applyAndroidPlaybackState(nativeState);
+      }
     }).catch((error) => {
-      if (player.nativeGeneration === generation) {
+      if (androidTransportPending === transport && player.nativeGeneration === generation) {
         player.paused = false;
         androidPlaybackStatus = "playing";
         markPlaying(true);
         setStatus("Playing", "on");
         say("Could not pause: " + String(error), "bad");
-        refreshAndroidPlayback();
+        reconcile = true;
       }
     }).finally(() => {
       if (androidTransportPending === transport) {
         androidTransportPending = null;
         renderAndroidMiniPlayer();
+        if (reconcile) refreshAndroidPlayback({ allowHidden: true });
       }
     });
   } else {
@@ -3054,21 +3069,25 @@ function resumePlayback() {
     invalidateAndroidStateRequests();
     markPlaying(true);
     setStatus("Resuming", "busy");
+    let reconcile = false;
     androidCommand("resume").then((nativeState) => {
-      if (player.nativeGeneration === generation) applyAndroidPlaybackState(nativeState);
+      if (androidTransportPending === transport && player.nativeGeneration === generation) {
+        applyAndroidPlaybackState(nativeState);
+      }
     }).catch((error) => {
-      if (player.nativeGeneration === generation) {
+      if (androidTransportPending === transport && player.nativeGeneration === generation) {
         player.paused = true;
         androidPlaybackStatus = "paused";
         markPlaying(false);
         setStatus("Paused", "");
         say("Could not resume: " + String(error), "bad");
-        refreshAndroidPlayback();
+        reconcile = true;
       }
     }).finally(() => {
       if (androidTransportPending === transport) {
         androidTransportPending = null;
         renderAndroidMiniPlayer();
+        if (reconcile) refreshAndroidPlayback({ allowHidden: true });
       }
     });
     return;
@@ -6084,19 +6103,19 @@ async function loadState(expectedSettingsRevision = null) {
       }
     }
   }
-  const clockChanged = !IS_ANDROID && (state.settings.clock24h !== false) !== (loaded.settings.clock24h !== false);
+  const clockChanged = (state.settings.clock24h !== false) !== (loaded.settings.clock24h !== false);
   const wasClock = clockChanged && alarmEditorOpen() ? validateEditorTime() : null;
   state = loaded;
+  if (clockChanged) {
+    updateEditorClockMode(wasClock);
+    tickClock();
+  }
   renderStations();
   refreshBrowseIndicators();
   renderSettings();
   if (IS_ANDROID) await refreshAndroidAlarms({ initialize: true });
   renderAlarms();
   refreshNextAlarm();
-  if (clockChanged) {
-    tickClock();
-    updateEditorClockMode(wasClock);
-  }
   refreshFolderLabels();
   if (!IS_ANDROID) refreshPowerStatus();
 }
@@ -6196,6 +6215,14 @@ async function previewSetupRestore(previous = false) {
   try {
     const content = await invoke(previous ? "read_recovery_backup" : "read_backup_file");
     if (content == null) { backupMessage(previous ? "No previous setup yet. A recovery copy is kept when you restore a backup." : "Restore cancelled."); return; }
+    if (previous && IS_ANDROID && typeof content === "object" && "rawRecoverySaved" in content) {
+      backupMessage(content.rawRecoverySaved
+        ? (content.includesUnreadableAlarms
+          ? "Recovery archive saved. Extract it to access the original unreadable alarm data and settings. Repair the JSON before importing."
+          : "Recovery copy saved. Edit a separate copy before importing. Aerowave checks the 2 MiB limit after formatting.")
+        : "Save cancelled. The recovery copy is still available under Previous setup.");
+      return;
+    }
     const preview = await invoke("inspect_backup", { content });
     if (ringing || $("#power-countdown").open) throw new Error("Finish the active alarm or power countdown before restoring.");
     backupRestoreContent = content;
@@ -6243,10 +6270,9 @@ async function restoreSetup() {
   try {
     await settleSetupWrites({ recovery: !!configLoadError });
     if (ringing || $("#power-countdown").open) throw new Error("Finish the active alarm or power countdown before restoring.");
-    const { rawRecoveryPath, ...restored } = await invoke("restore_backup", { content: backupRestoreContent });
+    const { rawRecoveryPath, unreadableNativeRecovery, ...restored } = await invoke("restore_backup", { content: backupRestoreContent });
     if (IS_ANDROID) {
-      // Recovery can replace unreadable native state at a lower revision.
-      // Replies from the previous store must not outrank the restored store.
+      // Replies captured before restore must not replace the restored alarms.
       ++androidAlarmRequest;
       androidAlarmSnapshot = null;
       ++androidAlarmSourceRequest;
@@ -6268,8 +6294,15 @@ async function restoreSetup() {
     refreshFolderLabels();
     backupRestoreContent = null;
     $("#backup-preview").close();
-    backupMessage("Backup restored. Review your alarms and folders before switching alarms on." +
-      (rawRecoveryPath ? " Original settings were kept at " + rawRecoveryPath + "." : ""));
+    let message = "Backup restored. Review your alarms and folders before switching alarms on.";
+    if (unreadableNativeRecovery) {
+      message += " The previous Android alarms were unreadable. Use Previous setup to save an archive of the original alarm data and settings before restoring another backup.";
+    } else if (rawRecoveryPath) {
+      message += IS_ANDROID
+        ? " Use Previous setup to save the recovery copy of your old settings and alarms before restoring another backup."
+        : " Original settings were kept at " + rawRecoveryPath + ".";
+    }
+    backupMessage(message);
     say("Backup restored; imported alarms are off.", "good");
     restoredFocusTarget = backupReturnFocus?.isConnected ? backupReturnFocus : $("#backup-import");
     backupReturnFocus = null;
@@ -6559,13 +6592,17 @@ function showAlarmSourceHint() {
   }
 }
 
+function setEditorHour(hour) {
+  editorPm = hour >= 12;
+  $("#al-hour").value = editorUses12h() ? String(hour % 12 || 12) : pad2(hour);
+}
+
 function setEditorTime(hour, minute, quickMins = 0) {
   ++editorTimeRequest;
   // Only the RING IN chips pass a span, so every other way of moving the
   // time - typing, the steppers, AM/PM - puts the row back to nothing lit.
   editorQuickMins = quickMins;
-  editorPm = hour >= 12;
-  $("#al-hour").value = editorUses12h() ? String(hour % 12 || 12) : pad2(hour);
+  setEditorHour(hour);
   $("#al-minute").value = pad2(minute);
   setAlarmFieldValidity("#al-hour", false);
   setAlarmFieldValidity("#al-minute", false);
@@ -6691,19 +6728,10 @@ function applyClockMode(hour, minute) {
 }
 
 function updateEditorClockMode(was) {
-  if (!alarmEditorOpen()) {
-    setClockModeUi();
-    return;
-  }
-  if (was?.ok) {
-    applyClockMode(was.hour, was.minute);
-    return;
-  }
   setClockModeUi();
-  if (typeof was?.hour === "number") {
-    editorPm = was.hour >= 12;
-    $("#al-hour").value = editorUses12h() ? String(was.hour % 12 || 12) : pad2(was.hour);
-  }
+  if (!alarmEditorOpen()) return;
+  if (typeof was?.hour === "number") setEditorHour(was.hour);
+  if (was?.ok) $("#al-minute").value = pad2(was.minute);
   const recheck = validateEditorTime();
   if (recheck.ok) {
     setAlarmFieldValidity("#al-hour", false);
@@ -7338,7 +7366,31 @@ function wire() {
   // window controls
   if (appWindow) {
     $("#btn-min").addEventListener("click", () => appWindow.minimize());
-    $("#btn-max").addEventListener("click", () => appWindow.toggleMaximize());
+    const maximizeButton = $("#btn-max");
+    let maximizeStateRequest = 0;
+    const syncMaximizeButton = async () => {
+      const request = ++maximizeStateRequest;
+      try {
+        const maximized = await appWindow.isMaximized();
+        if (request !== maximizeStateRequest) return;
+        const label = maximized ? "Restore" : "Maximise";
+        maximizeButton.title = label;
+        maximizeButton.setAttribute("aria-label", label);
+      } catch (error) {
+        console.warn("Could not read window maximize state:", error);
+      }
+    };
+    appWindow.onResized(syncMaximizeButton).catch(error => {
+      console.warn("Could not watch window resize events:", error);
+    }).then(syncMaximizeButton);
+    maximizeButton.addEventListener("click", async () => {
+      try {
+        await appWindow.toggleMaximize();
+      } catch (error) {
+        say("Could not change window size: " + String(error), "bad");
+      }
+      await syncMaximizeButton();
+    });
     $("#btn-close").addEventListener("click", () => requestWindowAction("close"));
     $("#btn-quit").addEventListener("click", () => requestWindowAction("quit"));
   }
@@ -7987,16 +8039,16 @@ function wire() {
       }
       // The hour field holds 12- or 24-hour digits according to this very
       // setting, so validate the draft in the old reading before switching.
-      const clockChange = row.dataset.setting === "clock24h" && !IS_ANDROID;
+      const clockChange = row.dataset.setting === "clock24h";
       const was = clockChange && alarmEditorOpen() ? validateEditorTime() : null;
       state.settings[row.dataset.setting] = next;
       if (row.dataset.setting === "showMetadata") refreshMetadataPreference();
-      if (row.dataset.setting === "clock24h") {
+      if (clockChange) {
+        updateEditorClockMode(was);
         tickClock();
         if (!IS_ANDROID) {
           renderAlarms();
           refreshNextAlarm();
-          updateEditorClockMode(was);
         }
       }
       saveSettings(row.dataset.setting === "startWithWindows" ? next : null, row.dataset.setting);

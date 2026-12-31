@@ -660,8 +660,10 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
       sourceProgress.start(focusPaused, player.currentPosition)
       resetProgressLogging(player.currentPosition)
       handler.post(progressWatchdog)
-      if (!focusGranted || focusPaused) player.pause()
-      else player.volume = currentOutputVolume()
+      if (!focusGranted || focusPaused) {
+        player.pause()
+        publishFocusState()
+      } else player.volume = currentOutputVolume()
     }
   }
 
@@ -1054,6 +1056,7 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
     folder: String? = activeFolder,
     isHls: Boolean = sourceIsHls,
     postNotification: Boolean = true,
+    offerFullScreen: Boolean = true,
   ) {
     val occurrence = ring?.occurrenceId ?: return
     val changed = AlarmStateStore.update(this) { old ->
@@ -1072,7 +1075,7 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
     }
     ring = changed.ringing
     ring?.takeIf { postNotification }?.let {
-      NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, notification(it))
+      NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, notification(it, offerFullScreen))
     }
   }
 
@@ -1091,7 +1094,7 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
         preparedUri, null, preparedIsHls, postNotification = false,
       )
     }
-    promoteForeground(NOTIFICATION_ID, notification(ring ?: current))
+    promoteForeground(NOTIFICATION_ID, notification(ring ?: current, offerFullScreen = true))
     requestDndAlarmScreenIfNeeded(ring ?: current)
   }
 
@@ -1538,7 +1541,7 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
       .setOnlyAlertOnce(true)
       .build()
 
-  private fun notification(current: RingingRecord): Notification {
+  private fun notification(current: RingingRecord, offerFullScreen: Boolean): Notification {
     val launch = PendingIntent.getActivity(
       this, current.occurrenceId.hashCode() and 0x7fffffff,
       AlarmActivity.intentFor(this, current.occurrenceId),
@@ -1560,7 +1563,7 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
       .addAction(0, "Dismiss", dismiss)
     if (current.trigger != "test") builder.addAction(0, "Snooze", snooze)
     if (focusRecoverable && completionFade.action == null) builder.addAction(0, "Resume sound", resume)
-    if (canUseFullScreenIntent()) builder.setFullScreenIntent(launch, true)
+    if (offerFullScreen && canUseFullScreenIntent()) builder.setFullScreenIntent(launch, true)
     return builder.build()
   }
 
@@ -1597,9 +1600,9 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
   private fun publishFocusState() {
     val current = ring ?: return
     val note = listOfNotNull(sourceFailure, focusError).joinToString("; ").takeIf(String::isNotBlank)
-    runCatching { updateRingingSource(sourceKind, current.title, note) }.onFailure {
+    runCatching { updateRingingSource(sourceKind, current.title, note, offerFullScreen = false) }.onFailure {
       AlarmEventLog.record(this, "focus.state_update_failed", current.occurrenceId, error = it)
-      NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, notification(current))
+      NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, notification(current, offerFullScreen = false))
     }
   }
 

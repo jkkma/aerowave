@@ -13,7 +13,12 @@ internal object AlarmStateTransitions {
     backupFolder: String?,
     expectedRevision: Long?,
     activeOccurrenceId: String?,
+    archivingUnreadableState: Boolean = false,
   ): PersistedAlarmState {
+    require(old.storageUnreadable == archivingUnreadableState) {
+      if (old.storageUnreadable) old.error ?: "Saved Android alarms could not be read"
+      else "Android alarm storage changed. Refresh and try again."
+    }
     require(expectedRevision != null && expectedRevision == old.revision) {
       "Alarms changed on Android; refresh and try again"
     }
@@ -34,6 +39,7 @@ internal object AlarmStateTransitions {
       snoozes = emptyMap(),
       ringing = null,
       error = null,
+      storageUnreadable = false,
     )
   }
 
@@ -63,7 +69,8 @@ internal object AlarmStateTransitions {
     return state.copy(
       alarms = alarms,
       scheduled = state.scheduled.filterKeys { it in unchanged },
-      snoozes = state.snoozes.filter { (id, occurrence) ->
+      snoozes = state.snoozes.filterValues { occurrence ->
+        val id = occurrence.alarmId
         id in alarmIds && id !in cancelled &&
           (!occurrence.deferredFromScheduled || id in unchanged)
       },
@@ -187,7 +194,7 @@ internal object AlarmStateTransitions {
     val alarmIds = alarms.mapTo(mutableSetOf()) { it.id }
     return buildMap {
       snoozes.forEach { (id, occurrence) ->
-        if (id !in alarmIds) return@forEach
+        if (occurrence.alarmId !in alarmIds) return@forEach
         val projected = reprojectSnooze(occurrence, nowMs, nowElapsedMs, bootCount)
         if (!isExpired(projected, nowMs)) {
           put(id, projected)
@@ -290,10 +297,12 @@ internal object AlarmStateTransitions {
     val recovered = recoverableRing(state, nowMs, nowElapsedMs, bootCount)
     return RebuildRingDecision(
       ringing = null,
-      recoveredSnooze = recovered?.takeIf { it.alarm.id !in state.snoozes }?.let {
+      recoveredSnooze = recovered?.takeUnless { ring ->
+        state.snoozes.values.any { it.alarmId == ring.alarm.id && it.occurrenceId == ring.occurrenceId }
+      }?.let {
         ScheduledOccurrence(
           it.alarm.id,
-          AlarmSchedule.occurrenceId(it.alarm.id, nowMs, true),
+          "${it.alarm.id}:$nowMs:recovery:${state.revision}",
           nowMs,
           true,
           it.autoSnoozesUsed,
@@ -321,11 +330,16 @@ internal object AlarmStateTransitions {
     bootCount: Int? = null,
   ): PersistedAlarmState {
     val expiresAt = expected.expiresAtMs ?: (expected.atMs + AlarmSchedule.MISSED_WINDOW_MS)
-    val retryAt = minOf(maxOf(nowMs + 60_000L, expected.atMs + 60_000L), expiresAt + 1)
+    val retryAt = AlarmSchedule.deliveryRetryAt(maxOf(nowMs, expected.atMs), expiresAt)
+    if (retryAt == null) {
+      val alarm = state.alarms.find { it.id == expected.alarmId } ?: return state
+      return expire(state, alarm, expected, nowMs)
+    }
     // A deferred calendar arm stays in its own lane. A genuine snooze of the
     // same alarm can be pending independently and must not be overwritten.
     val retry = expected.copy(
-      occurrenceId = AlarmSchedule.occurrenceId(expected.alarmId, retryAt, expected.snoozed),
+      occurrenceId = if (expected.snoozed) "${expected.alarmId}:$retryAt:deferred:${state.revision}"
+        else AlarmSchedule.occurrenceId(expected.alarmId, retryAt, false),
       atMs = retryAt,
       elapsedDeadlineMs = if (nowElapsedMs != null && bootCount != null)
         nowElapsedMs + retryAt - nowMs else null,
@@ -338,7 +352,8 @@ internal object AlarmStateTransitions {
     return state.copy(
       revision = state.revision + 1,
       scheduled = if (expected.snoozed) state.scheduled else state.scheduled + (expected.alarmId to retry),
-      snoozes = if (expected.snoozed) state.snoozes + (expected.alarmId to retry) else state.snoozes,
+      snoozes = if (expected.snoozed) state.snoozes +
+        (state.snoozeKey(expected.alarmId, expected.occurrenceId) to retry) else state.snoozes,
     )
   }
 
@@ -351,7 +366,7 @@ internal object AlarmStateTransitions {
     if (state.ringing?.occurrenceId != ring.occurrenceId) return state
     return state.copy(
       revision = state.revision + 1,
-      snoozes = state.snoozes + (ring.alarm.id to occurrence),
+      snoozes = state.addingSnooze(occurrence),
       ringing = null,
       error = if (exactAllowed) null else
         "Exact alarm access is off; Android cannot deliver the snooze on time",
@@ -372,7 +387,8 @@ internal object AlarmStateTransitions {
         if (it.id == alarm.id) consumed else it
       } else state.alarms,
       scheduled = regularAfterDelivery(state, consumed, expected, nowMs, zone),
-      snoozes = if (expected.snoozed) state.snoozes - alarm.id else state.snoozes,
+      snoozes = if (expected.snoozed) state.snoozes -
+        state.snoozeKey(alarm.id, expected.occurrenceId) else state.snoozes,
       error = "A stale alarm delivery was ignored",
     )
   }

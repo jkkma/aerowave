@@ -47,7 +47,6 @@ internal object AndroidAlarmScheduler {
     val nowElapsed = SystemClock.elapsedRealtime()
     val bootCount = currentBootCount(context)
     val exact = canScheduleExact(context)
-    val activeOccurrenceId = AlarmPlaybackService.activeOccurrenceId()
     val changed = AlarmStateStore.updateBeforeCommit(context,
       beforeCommit = { old, next ->
         if (exact) schedulePersisted(context, next)
@@ -64,14 +63,12 @@ internal object AndroidAlarmScheduler {
     ) { old ->
       val edited = edit(old)
       val ringDecision = AlarmStateTransitions.ringDuringRebuild(
-        edited, now, activeOccurrenceId, nowElapsed, bootCount,
+        edited, now, AlarmPlaybackService.activeOccurrenceId(), nowElapsed, bootCount,
       )
       val rebuilt = AlarmStateTransitions.rebuildSchedules(edited, now, nowElapsed, bootCount)
-      val snoozes = rebuilt.snoozes +
-        listOfNotNull(ringDecision.recoveredSnooze).associateBy { it.alarmId }
       rebuilt.copy(
         revision = old.revision + 1,
-        snoozes = snoozes,
+        snoozes = rebuilt.addingSnooze(ringDecision.recoveredSnooze),
         ringing = ringDecision.ringing,
         error = if (exact || !rebuilt.initialized) null
           else "Exact alarm access is off; Android cannot deliver alarms on time",
@@ -112,8 +109,8 @@ internal object AndroidAlarmScheduler {
     occurrenceId: String,
     expectedAt: Long,
     snoozed: Boolean,
+    now: Long = System.currentTimeMillis(),
   ): RingingRecord? = logFailures(context, "claim", occurrenceId) {
-    val now = System.currentTimeMillis()
     val nowElapsed = SystemClock.elapsedRealtime()
     val bootCount = currentBootCount(context)
     var claimed: RingingRecord? = null
@@ -134,11 +131,12 @@ internal object AndroidAlarmScheduler {
       val old = if (before.ringing == orphan.ringing) before else before.copy(
         revision = before.revision + 1,
         ringing = orphan.ringing,
-        snoozes = before.snoozes + listOfNotNull(orphan.recoveredSnooze).associateBy { it.alarmId },
+        snoozes = before.addingSnooze(orphan.recoveredSnooze),
       )
-      val stored = (if (snoozed) old.snoozes else old.scheduled)[alarmId]
+      val key = if (snoozed) old.snoozeKey(alarmId, occurrenceId) else alarmId
+      val stored = (if (snoozed) old.snoozes else old.scheduled)[key]
       val alarm = old.alarms.find { it.id == alarmId }
-      if (stored == null) {
+      if (stored == null || stored.alarmId != alarmId) {
         reason = "missing_occurrence"
         return@updateBeforeCommit old
       }
@@ -169,7 +167,7 @@ internal object AndroidAlarmScheduler {
         reason = "elapsed_snooze_not_due"
         return@updateBeforeCommit if (expected == stored) old else old.copy(
           revision = old.revision + 1,
-          snoozes = if (snoozed) old.snoozes + (alarmId to expected) else old.snoozes,
+          snoozes = if (snoozed) old.snoozes + (key to expected) else old.snoozes,
           scheduled = if (snoozed) old.scheduled else old.scheduled + (alarmId to expected),
         )
       }
@@ -177,6 +175,12 @@ internal object AndroidAlarmScheduler {
         outcome = "expired"
         reason = "skipped_date"
         return@updateBeforeCommit AlarmStateTransitions.expire(old, alarm, expected, now)
+      }
+      // A queued FIRE can precede TIME_SET after the wall clock moves back.
+      if (expected.atMs > now) {
+        outcome = "rearmed"
+        reason = "calendar_not_due"
+        return@updateBeforeCommit old
       }
       if (!AlarmSchedule.isDeliverable(expected.atMs, now) || AlarmStateTransitions.isExpired(expected, now)) {
         outcome = "expired"
@@ -186,13 +190,16 @@ internal object AndroidAlarmScheduler {
       // If two alarm clocks share a minute, keep the second durable instead
       // of replacing the notification/actions of the one already ringing.
       if (old.ringing != null) {
-        outcome = "deferred"
-        reason = "another_ring_active"
-        return@updateBeforeCommit AlarmStateTransitions.deferBehindActive(
+        val next = AlarmStateTransitions.deferBehindActive(
           old, expected, now, nowElapsed, bootCount,
         )
+        val waiting = (if (snoozed) next.snoozes else next.scheduled)[key]
+        outcome = if (waiting?.expiresAtMs != null) "deferred" else "expired"
+        reason = "another_ring_active"
+        return@updateBeforeCommit next
       }
       val disabled = AlarmStateTransitions.claimedAlarm(alarm, expected)
+      val expiresAt = expected.expiresAtMs ?: (expected.atMs + AlarmSchedule.MISSED_WINDOW_MS)
       val ring = RingingRecord(
         alarm = disabled,
         occurrenceId = occurrenceId,
@@ -207,9 +214,9 @@ internal object AndroidAlarmScheduler {
         title = expected.heldTitle,
         note = expected.heldNote,
         sourceIsHls = expected.heldIsHls,
-        deliveryExpiresAtMs = expected.expiresAtMs ?: (expected.atMs + AlarmSchedule.MISSED_WINDOW_MS),
+        deliveryExpiresAtMs = expiresAt,
         deliveryExpiresElapsedMs = expected.expiresElapsedMs ?: bootCount?.let {
-          nowElapsed + expected.atMs + AlarmSchedule.MISSED_WINDOW_MS - now
+          nowElapsed + expiresAt - now
         },
         deliveryBootCount = bootCount,
       )
@@ -221,7 +228,7 @@ internal object AndroidAlarmScheduler {
         revision = old.revision + 1,
         alarms = alarms,
         scheduled = AlarmStateTransitions.regularAfterDelivery(old, disabled, expected, now),
-        snoozes = if (snoozed) old.snoozes - alarmId else old.snoozes,
+        snoozes = if (snoozed) old.snoozes - key else old.snoozes,
         ringing = ring,
         error = null,
       )
@@ -242,7 +249,7 @@ internal object AndroidAlarmScheduler {
     ))
     // A due claim is already durable. Failure to maintain tomorrow's clocks
     // must never prevent this occurrence from reaching its playback service.
-    maintainClocks(context, changed)
+    maintainCurrentClocks(context)
     claimed
   }
 
@@ -250,31 +257,31 @@ internal object AndroidAlarmScheduler {
   fun failedStart(context: Context, occurrenceId: String) {
     if (AlarmPlaybackService.liveOccurrenceId(context) == occurrenceId) return
     try {
-      val now = System.currentTimeMillis()
-      val elapsed = SystemClock.elapsedRealtime()
       val bootCount = currentBootCount(context)
-      val changed = AlarmStateStore.update(context) { old ->
+      AlarmStateStore.update(context) { old ->
         if (old.ringing?.occurrenceId != occurrenceId) return@update old
         if (AlarmPlaybackService.liveOccurrenceId(context) == occurrenceId) return@update old
         AlarmPlaybackService.clearPending(occurrenceId)
+        val now = System.currentTimeMillis()
+        val elapsed = SystemClock.elapsedRealtime()
         val decision = AlarmStateTransitions.ringDuringRebuild(old, now, null, elapsed, bootCount)
         val retry = decision.recoveredSnooze?.let {
-          val at = minOf(now + 60_000L, it.expiresAtMs?.plus(1) ?: Long.MAX_VALUE)
+          val at = AlarmSchedule.deliveryRetryAt(now, checkNotNull(it.expiresAtMs)) ?: return@let null
           it.copy(
-            occurrenceId = AlarmSchedule.occurrenceId(it.alarmId, at, true), atMs = at,
+            atMs = at,
             elapsedDeadlineMs = bootCount?.let { elapsed + at - now },
           )
         }
         old.copy(
           revision = old.revision + 1,
           ringing = null,
-          snoozes = old.snoozes + listOfNotNull(retry).associateBy { it.alarmId },
+          snoozes = old.addingSnooze(retry),
           error = if (!old.initialized) null
             else if (retry != null) "Android could not start the alarm; a pending delivery will be retried"
             else "Android could not start the alarm; its inactive ring was cleared",
         )
       }
-      maintainClocks(context, changed)
+      maintainCurrentClocks(context)
     } catch (error: RuntimeException) {
       AlarmEventLog.record(context, "schedule.start_recovery_failed", occurrenceId, error = error)
     }
@@ -293,7 +300,7 @@ internal object AndroidAlarmScheduler {
     val delayMs = ring.alarm.snoozeMins.coerceAtLeast(1) * 60_000L
     val at = System.currentTimeMillis() + delayMs
     val bootCount = currentBootCount(context)
-    val occurrence = ScheduledOccurrence(
+    var occurrence = ScheduledOccurrence(
       ring.alarm.id, AlarmSchedule.occurrenceId(ring.alarm.id, at, true), at, true,
       autoSnoozesUsed,
       ring.sourceUri,
@@ -307,22 +314,25 @@ internal object AndroidAlarmScheduler {
     )
     val changed = AlarmStateStore.updateBeforeCommit(context,
       beforeCommit = { before, next ->
-        if (before.ringing?.occurrenceId == ring.occurrenceId &&
-          next.snoozes[ring.alarm.id]?.occurrenceId == occurrence.occurrenceId) {
+        val key = next.snoozeKey(ring.alarm.id, occurrence.occurrenceId)
+        if (before.ringing?.occurrenceId == ring.occurrenceId && next.snoozes[key] == occurrence) {
           check(canScheduleExact(context)) { "Exact alarm access is off; the alarm is still ringing" }
-          check(schedule(context, occurrence)) { "Android could not arm the snooze; the alarm is still ringing" }
+          check(schedule(context, occurrence, key)) { "Android could not arm the snooze; the alarm is still ringing" }
         }
       },
       onFailure = { before, next ->
-        if (next.snoozes[ring.alarm.id]?.occurrenceId == occurrence.occurrenceId) {
-          cancel(context, ring.alarm.id, true)
-          before.snoozes[ring.alarm.id]?.let { schedule(context, it) }
+        val key = next.snoozeKey(ring.alarm.id, occurrence.occurrenceId)
+        if (before.ringing?.occurrenceId == ring.occurrenceId && next.snoozes[key] == occurrence) {
+          cancel(context, key, true)
         }
       },
     ) { old ->
+      if (old.snoozes.values.any { it.occurrenceId == occurrence.occurrenceId }) {
+        occurrence = occurrence.copy(occurrenceId = "${occurrence.occurrenceId}:${old.revision}")
+      }
       AlarmStateTransitions.snooze(old, ring, occurrence, canScheduleExact(context))
     }
-    val accepted = changed.snoozes[ring.alarm.id]?.occurrenceId == occurrence.occurrenceId
+    val accepted = changed.snoozes[changed.snoozeKey(ring.alarm.id, occurrence.occurrenceId)] == occurrence
     AlarmEventLog.record(context, "schedule.snooze", ring.occurrenceId, mapOf(
       "alarmId" to ring.alarm.id,
       "outcome" to if (accepted) "accepted" else "rejected",
@@ -394,17 +404,27 @@ internal object AndroidAlarmScheduler {
   }
 
   private fun schedulePersisted(context: Context, state: PersistedAlarmState) {
-    (state.scheduled.values + state.snoozes.values).forEach {
-      check(schedule(context, it)) { "Android could not arm the alarm clock" }
+    (state.scheduled.entries + state.snoozes.entries).forEach { (key, occurrence) ->
+      check(schedule(context, occurrence, key)) { "Android could not arm the alarm clock" }
     }
     schedulePreparation(context, state)
   }
 
+  private fun maintainCurrentClocks(context: Context) {
+    try {
+      // An edit may have committed since claim or timeout. Hold the store
+      // lock through PendingIntent creation and installation of the current clocks.
+      AlarmStateStore.withSnapshot(context) { maintainClocks(context, it) }
+    } catch (error: RuntimeException) {
+      AlarmEventLog.record(context, "schedule.maintenance_failed", error = error)
+    }
+  }
+
   private fun maintainClocks(context: Context, state: PersistedAlarmState) {
     var failed = false
-    (state.scheduled.values + state.snoozes.values).forEach { occurrence ->
+    (state.scheduled.entries + state.snoozes.entries).forEach { (key, occurrence) ->
       try {
-        if (!schedule(context, occurrence)) failed = true
+        if (!schedule(context, occurrence, key)) failed = true
       } catch (error: RuntimeException) {
         failed = true
         AlarmEventLog.record(context, "schedule.maintenance_failed", occurrence.occurrenceId, error = error)
@@ -431,7 +451,7 @@ internal object AndroidAlarmScheduler {
       .takeIf { it >= 0 }
   }.getOrNull()
 
-  private fun schedule(context: Context, occurrence: ScheduledOccurrence): Boolean {
+  private fun schedule(context: Context, occurrence: ScheduledOccurrence, key: String = occurrence.alarmId): Boolean {
     AlarmEventLog.record(context, "schedule.alarm_clock_requested", occurrence.occurrenceId, mapOf(
       "alarmId" to occurrence.alarmId,
       "expectedAtMs" to occurrence.atMs,
@@ -442,7 +462,7 @@ internal object AndroidAlarmScheduler {
         mapOf("reason" to "exact_access_denied", "expectedAtMs" to occurrence.atMs))
       return false
     }
-    val operation = pendingIntent(context, occurrence, PendingIntent.FLAG_UPDATE_CURRENT) ?: return false
+    val operation = pendingIntent(context, occurrence, PendingIntent.FLAG_UPDATE_CURRENT, key) ?: return false
     val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
       ?: Intent(Intent.ACTION_MAIN).setPackage(context.packageName)
     val show = PendingIntent.getActivity(
@@ -561,17 +581,18 @@ internal object AndroidAlarmScheduler {
     context: Context,
     occurrence: ScheduledOccurrence,
     lookupFlag: Int,
+    key: String = occurrence.alarmId,
   ): PendingIntent? {
     val kind = if (occurrence.snoozed) "snooze" else "scheduled"
     val intent = Intent(context, AlarmReceiver::class.java)
       .setAction(ACTION_FIRE)
       .setData(Uri.Builder().scheme("aerowave").authority("alarm")
-        .appendPath(kind).appendPath(occurrence.alarmId).build())
+        .appendPath(kind).appendPath(key).build())
       .putExtra(EXTRA_ALARM_ID, occurrence.alarmId)
       .putExtra(EXTRA_OCCURRENCE_ID, occurrence.occurrenceId)
       .putExtra(EXTRA_EXPECTED_AT, occurrence.atMs)
       .putExtra(EXTRA_SNOOZED, occurrence.snoozed)
-    val requestCode = (occurrence.alarmId.hashCode() * 31 + kind.hashCode()) and 0x7fffffff
+    val requestCode = (key.hashCode() * 31 + kind.hashCode()) and 0x7fffffff
     return PendingIntent.getBroadcast(
       context, requestCode, intent,
       lookupFlag or PendingIntent.FLAG_IMMUTABLE,

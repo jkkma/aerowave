@@ -572,8 +572,8 @@ services. AlarmManager restores scheduled delivery after a reboot; the system
 folder picker grants persistent read access to chosen music. Cold-start alarms
 connect through their own guarded native player and fall back to backup music,
 then Android's alarm sound when necessary. Desktop alarm behavior above is
-unchanged. See the [Android build and testing guide](docs/android.md) for device
-evidence and limitations, and [Android releases](docs/android-release.md) for
+unchanged. See the [Android build and testing guide](https://github.com/jkkma/aerowave/blob/main/docs/android.md) for device
+evidence and limitations, and [Android releases](https://github.com/jkkma/aerowave/blob/main/docs/android-release.md) for
 protected signing keys and optimized APKs.
 
 Station alarms begin silent preparation up to one minute before they are due,
@@ -613,7 +613,7 @@ download directory. Open Aerowave from the applications menu. The package declar
 the WebKitGTK and GStreamer dependencies needed for the interface and audio
 playback. The 0.10.0 package was built and tested on Zorin OS 18.1 / Ubuntu 24.04.
 
-To build from source, follow the [Linux setup and testing guide](docs/linux-testing.md).
+To build from source, follow the [Linux setup and testing guide](https://github.com/jkkma/aerowave/blob/main/docs/linux-testing.md).
 
 Settings normally live in `~/.config/com.aerowave.radio/aerowave.json`, or under
 `$XDG_CONFIG_HOME/com.aerowave.radio/` when that variable is set. Settings shows the
@@ -659,7 +659,7 @@ or the checksum quoted in the release notes.
 
 ## Building it
 
-On Linux, follow the [native Linux build instructions](docs/linux-testing.md).
+On Linux, follow the [native Linux build instructions](https://github.com/jkkma/aerowave/blob/main/docs/linux-testing.md).
 Tauri automatically merges `src-tauri/tauri.linux.conf.json` to build a `.deb`;
 Windows builds continue to produce the NSIS installer.
 
@@ -682,10 +682,10 @@ Three.js is vendored into `src/vendor/` rather than fetched from a CDN, because 
 app has to work offline and its content security policy only allows scripts from
 its own origin.
 
-Start with the [focused checks](docs/automated-checks.md#focused-local-checks)
+Start with the [focused checks](https://github.com/jkkma/aerowave/blob/main/docs/automated-checks.md#focused-local-checks)
 for the files you changed. From the repository root, `npm test` runs the full
 frontend, repository and Rust core suites. See the
-[integration checks](docs/automated-checks.md#full-integration-checks) for
+[integration checks](https://github.com/jkkma/aerowave/blob/main/docs/automated-checks.md#full-integration-checks) for
 workspace tests, native compilation and release verification.
 
 Pure logic tests live in `aerowave-core`. On Windows the app crate links WebView2
@@ -715,9 +715,9 @@ cargo --config 'profile.dev.package.reqwest.debug=2' build --manifest-path src-t
 
 ## How it is put together
 
-The [Linux testing guide](docs/linux-testing.md) covers native builds and playback
-checks. The [Windows testing guide](docs/windows-testing.md) preserves native input
-and accessibility lessons, and the [development handoff](docs/development-handoff.md)
+The [Linux testing guide](https://github.com/jkkma/aerowave/blob/main/docs/linux-testing.md) covers native builds and playback
+checks. The [Windows testing guide](https://github.com/jkkma/aerowave/blob/main/docs/windows-testing.md) preserves native input
+and accessibility lessons, and the [development handoff](https://github.com/jkkma/aerowave/blob/main/docs/development-handoff.md)
 records the older local work that still needs reconciliation with this version.
 
 ```
@@ -754,7 +754,8 @@ Otherwise it uses `%APPDATA%\com.aerowave.radio\aerowave.json` on Windows and
 Linux default when `XDG_CONFIG_HOME` is unset.
 
 `python tools/package.py --build` produces the portable zip the Scoop manifest points
-at, and prints its SHA-256.
+at, and prints its SHA-256. The first pack also creates `dist/Aerowave`. To test
+later builds, open a newly extracted copy of the zip.
 
 ## Notes and limits
 
@@ -770,11 +771,19 @@ at, and prints its SHA-256.
   start off and skipped occurrences are cleared; review folders and alarms
   before enabling them. Startup, PC wake, and sleep-action choices stay local.
   A validated recovery backup is kept before replacement and can be previewed
-  with **Previous setup**. If an older setup cannot be exported as a valid backup,
-  Restore saves the original settings file byte for byte and reports its recovery
-  path. Export uses a new file so older backups are preserved.
+  with **Previous setup**. On desktop, if an older setup cannot be exported as
+  a valid backup, Restore saves the original settings file byte for byte and
+  reports its recovery path. Export uses a new file so older backups are preserved.
   Android uses its system document picker; folder access does not transfer
-  between devices. Its alarm store and settings file are separate: if the
+  between devices. If its current setup does not fit in a valid backup,
+  Restore preserves both settings and alarms in a recovery copy. Use
+  **Previous setup** to save that copy with the document picker before restoring
+  another backup. Edit a separate copy for import. Aerowave checks the 2 MiB
+  limit after formatting. Export requires readable saved alarms. A confirmed
+  restore can replace unreadable Android alarms after preserving the original
+  alarm data. Use **Previous setup** to save that recovery archive, then
+  extract it and repair the JSON before importing a backup.
+  Android's alarm store and settings file are separate: if the
   final settings commit fails after native restore, the error gives the
   recovery location and asks for a retry, while imported alarms remain off.
 - Closing the window hides it to the tray by default, so alarms keep working.
@@ -820,7 +829,7 @@ Three.js is bundled in `src/vendor/` under its own MIT licence, kept alongside
 it in `src/vendor/THREE-LICENSE.txt`.
 
 The Android shake detector adapts LineageOS DeskClock code under Apache 2.0.
-Its [attribution and licence](src-tauri/plugins/tauri-plugin-android-audio/android/src/main/assets/licenses/lineageos-deskclock.txt)
+Its [attribution and licence](https://github.com/jkkma/aerowave/blob/main/src-tauri/plugins/tauri-plugin-android-audio/android/src/main/assets/licenses/lineageos-deskclock.txt)
 are also included in the APK.
 
 The seeded stations are other people's broadcasts: the URLs are here, the audio

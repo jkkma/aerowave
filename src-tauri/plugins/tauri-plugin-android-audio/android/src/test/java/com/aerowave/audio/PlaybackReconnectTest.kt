@@ -35,7 +35,8 @@ class PlaybackReconnectTest {
 
   private fun start(service: PlaybackService, generation: Long, manifest: String) {
     val request = PlayRequest(manifest, manifest, "Radio", null, 0.8f, generation, true, stationUrl = root)
-    service.onStartCommand(PlaybackService.intentFor(service, PlaybackService.ACTION_PLAY, request), 0, 1)
+    PlaybackService.play(service, request, onState = {}, onError = { throw AssertionError(it) })
+    shadowOf(Looper.getMainLooper()).idle()
   }
 
   private fun fail(service: PlaybackService) = service.onPlayerError(

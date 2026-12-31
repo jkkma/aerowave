@@ -12,7 +12,13 @@ internal object AlarmStateStore {
   private val lock = Any()
   private val rejectedValues = WeakHashMap<SharedPreferences, String?>()
 
-  fun snapshot(context: Context): PersistedAlarmState = synchronized(lock) { read(context) }
+  fun snapshot(context: Context): PersistedAlarmState = withSnapshot(context) { it }
+
+  /** Keep clock installation serialized with edits, including PendingIntent extra updates. */
+  fun <T> withSnapshot(context: Context, block: (PersistedAlarmState) -> T): T {
+    val preferences = storageContext(context).getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    return synchronized(lock) { block(decodeRaw(raw(preferences))) }
+  }
 
   fun update(
     context: Context,
@@ -24,6 +30,7 @@ internal object AlarmStateStore {
     context: Context,
     beforeCommit: (PersistedAlarmState, PersistedAlarmState) -> Unit = { _, _ -> },
     onFailure: (PersistedAlarmState, PersistedAlarmState) -> Unit = { _, _ -> },
+    preserveUnreadable: ((String) -> Unit)? = null,
     transform: (PersistedAlarmState) -> PersistedAlarmState,
   ): PersistedAlarmState = synchronized(lock) {
     val preferences = storageContext(context).getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -31,6 +38,9 @@ internal object AlarmStateStore {
     val before = decodeRaw(previousRaw)
     val changed = transform(before)
     if (changed == before) return@synchronized before
+    if (before.storageUnreadable && preserveUnreadable != null) {
+      preserveUnreadable(checkNotNull(previousRaw))
+    }
     var writeAttempted = false
     try {
       beforeCommit(before, changed)
@@ -67,11 +77,6 @@ internal object AlarmStateStore {
     }
   }
 
-  private fun read(context: Context): PersistedAlarmState {
-    val preferences = storageContext(context).getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    return decodeRaw(raw(preferences))
-  }
-
   private fun raw(preferences: SharedPreferences): String? =
     if (rejectedValues.containsKey(preferences)) rejectedValues[preferences]
     else preferences.getString(STATE, null)
@@ -81,7 +86,10 @@ internal object AlarmStateStore {
     return try {
       decode(JSONObject(raw))
     } catch (error: Exception) {
-      PersistedAlarmState(error = "Saved Android alarm state could not be read: ${error.message}")
+      PersistedAlarmState(
+        error = "Saved Android alarm state could not be read: ${error.message}",
+        storageUnreadable = true,
+      )
     }
   }
 
@@ -105,7 +113,8 @@ internal object AlarmStateStore {
   private fun decode(value: JSONObject) = PersistedAlarmState(
     initialized = value.optBoolean("initialized", false),
     revision = value.optLong("revision", 0),
-    alarms = (value.optJSONArray("alarms") ?: JSONArray()).mapObjects(::alarmFromJson),
+    alarms = (if (value.has("alarms")) value.getJSONArray("alarms") else JSONArray())
+      .mapObjects(::alarmFromJson),
     stations = (value.optJSONArray("stations") ?: JSONArray()).mapObjects(::stationFromJson),
     backupFolder = value.optNullableString("backupFolder"),
     scheduled = value.objectMap("scheduled"),

@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.os.PowerManager
 import android.util.Log
 import android.os.UserManager
+import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -22,6 +23,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.Executor
 import java.util.concurrent.FutureTask
@@ -142,7 +144,19 @@ class PlaybackService : MediaSessionService(), Player.Listener {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     when (intent?.action) {
-      ACTION_PLAY -> requestFromIntent(this, intent)?.let { playRequest(it, resetReconnects = true) }
+      ACTION_PLAY -> {
+        // A foreground start may arrive after Stop, or after a newer Play for
+        // the same URL and generation. Only the queued request's ID can admit it.
+        val start = intent.getStringExtra(EXTRA_COLD_PLAY_ID)
+        if (AudioStateStore.acceptColdPlay(start)) {
+          requestFromIntent(this, intent)?.let { playRequest(it, resetReconnects = true) }
+        }
+        if (currentRequest == null && !AudioStateStore.hasPendingColdPlay() && stopSelfResult(startId)) {
+          // A command arriving before Android destroys this instance must start
+          // a new service instead of handing playback to this retiring one.
+          if (instance === this) instance = null
+        }
+      }
       ACTION_PAUSE -> pausePlayback()
       ACTION_RESUME -> resumePlayback()
       ACTION_STOP -> stopPlayback()
@@ -936,7 +950,8 @@ class PlaybackService : MediaSessionService(), Player.Listener {
     cancelReconnectProgress()
     cancelMetadataUpdates()
     val state = AudioStateStore.snapshot(this)
-    if (state.status == STATUS_PLAYING || state.status == STATUS_BUFFERING) {
+    val ownsSnapshot = (instance === this || instance == null) && !AudioStateStore.hasPendingColdPlay()
+    if (ownsSnapshot && (state.status == STATUS_PLAYING || state.status == STATUS_BUFFERING)) {
       AudioStateStore.update(this) {
         it.copy(status = STATUS_PAUSED, positionMs = playerPosition(), error = null)
       }
@@ -945,7 +960,7 @@ class PlaybackService : MediaSessionService(), Player.Listener {
     player.release()
     releaseRecoveryWakeLock()
     folderExecutor.shutdownNow()
-    instance = null
+    if (instance === this) instance = null
     super.onDestroy()
   }
 
@@ -970,6 +985,7 @@ class PlaybackService : MediaSessionService(), Player.Listener {
     private const val EXTRA_HAS_STATION_ID = "hasStationId"
     private const val EXTRA_SOURCE_FOLDER = "sourceFolder"
     private const val EXTRA_BACKUP_FOLDER = "backupFolder"
+    private const val EXTRA_COLD_PLAY_ID = "coldPlayId"
     private const val MAX_RECONNECT_ATTEMPTS = 4
     private const val MAX_FOLDER_FAILURES = 3
     private const val TIMER_GUARD_TICK_MS = 1_000L
@@ -981,6 +997,7 @@ class PlaybackService : MediaSessionService(), Player.Listener {
     private const val RECOVERY_WAKE_TIMEOUT_MS = 45_000L
     private val RECONNECT_DELAYS_MS = longArrayOf(1_000, 2_000, 4_000, 8_000)
     private val reconnectExecutor = AlarmSourceTaskPool()
+    private val commandHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     private var instance: PlaybackService? = null
@@ -1014,36 +1031,63 @@ class PlaybackService : MediaSessionService(), Player.Listener {
       if (Looper.myLooper() == Looper.getMainLooper()) finish() else service.handler.post(finish)
     }
 
-    internal fun play(request: PlayRequest, callback: (PlaybackSnapshot) -> Unit): Boolean {
-      val service = instance ?: return false
-      service.handler.post {
-        service.playRequest(request, resetReconnects = true)
-        callback(service.actualSnapshot(checkExpiry = false))
+    internal fun play(
+      context: Context,
+      request: PlayRequest,
+      onState: (PlaybackSnapshot) -> Unit,
+      onError: (Exception) -> Unit,
+    ) {
+      // Keep command handling in order with Stop and service start delivery.
+      commandHandler.post {
+        try {
+          val service = instance
+          if (service != null) {
+            AudioStateStore.cancelColdPlay()
+            service.playRequest(request, resetReconnects = true)
+            onState(service.actualSnapshot(checkExpiry = false))
+          } else {
+            onState(startColdPlay(context, request))
+          }
+        } catch (error: Exception) {
+          onError(error)
+        }
       }
-      return true
+    }
+
+    private fun startColdPlay(context: Context, request: PlayRequest): PlaybackSnapshot {
+      val stale = AudioStateStore.snapshot(context)
+      if (request.sleepRevision != null && stale.sleepTimer.lastFinishedRevision > request.sleepRevision) {
+        return AudioStateStore.stop(context)
+      }
+      val id = UUID.randomUUID().toString()
+      return try {
+        val state = AudioStateStore.beginColdPlay(context, request, id)
+        val intent = intentFor(context, ACTION_PLAY, request).putExtra(EXTRA_COLD_PLAY_ID, id)
+        ContextCompat.startForegroundService(context, intent)
+        state
+      } catch (error: Exception) {
+        AudioStateStore.cancelColdPlay()
+        throw error
+      }
     }
 
     internal fun pause(context: Context, callback: (PlaybackSnapshot) -> Unit) {
-      val service = instance
-      if (service == null) {
-        callback(AudioStateStore.snapshot(context))
-        return
-      }
-      service.handler.post {
-        service.pausePlayback()
-        callback(service.actualSnapshot(checkExpiry = false))
+      commandHandler.post {
+        val service = instance
+        service?.pausePlayback()
+        callback(service?.actualSnapshot(checkExpiry = false) ?: AudioStateStore.snapshot(context))
       }
     }
 
     internal fun stop(context: Context, callback: (PlaybackSnapshot) -> Unit) {
-      val service = instance
-      if (service == null) {
-        callback(AudioStateStore.stop(context))
-        return
-      }
-      service.handler.post {
-        service.stopPlayback()
-        callback(AudioStateStore.snapshot(service))
+      commandHandler.post {
+        val service = instance
+        if (service == null) {
+          callback(AudioStateStore.stop(context))
+        } else {
+          service.stopPlayback()
+          callback(AudioStateStore.snapshot(service))
+        }
       }
     }
 

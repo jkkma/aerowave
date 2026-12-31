@@ -1,6 +1,8 @@
-//! Decide whether a settings save should change the operating-system startup entry.
+//! Decide whether a settings save should change the operating-system startup
+//! entry, and whether the settings belong to a portable copy.
 
 use std::io;
+use std::path::Path;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AutostartAction {
@@ -25,6 +27,37 @@ pub fn autostart_action(
         None if !entry_matches => AutostartAction::Enable,
         None => AutostartAction::Keep,
     }
+}
+
+/// Does a Windows startup command run `exe`? Its arguments do not matter.
+///
+/// Older versions wrote the path unquoted, even with spaces in it. That form
+/// still counts, but only where the whole path ends at a space, a tab or the
+/// end of the command.
+#[must_use]
+pub fn autostart_command_runs(command: &str, exe: &str) -> bool {
+    let command = command.trim_start().to_lowercase();
+    let exe = exe.to_lowercase();
+    if exe.is_empty() {
+        return false;
+    }
+    if let Some(quoted) = command.strip_prefix('"') {
+        return quoted.split('"').next() == Some(exe.as_str());
+    }
+    command
+        .strip_prefix(&exe)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+}
+
+/// Are these settings in the `data` folder beside `exe`?
+///
+/// This compares paths and never looks at the disk. The settings file is
+/// chosen once at startup, so a `data` folder that appears or disappears later
+/// must not change the answer.
+#[must_use]
+pub fn settings_are_portable(settings_file: &Path, exe: &Path) -> bool {
+    exe.parent()
+        .is_some_and(|dir| settings_file.parent() == Some(dir.join("data").as_path()))
 }
 
 /// Clear an external startup override only if removing the startup entry
@@ -83,6 +116,82 @@ mod tests {
             autostart_action(true, None, true, false),
             AutostartAction::Keep
         );
+    }
+
+    const EXE: &str = r"C:\Portable\aerowave.exe";
+
+    #[test]
+    fn a_startup_entry_for_another_program_is_repaired() {
+        for command in [
+            r#""C:\Portable\aerowave.exe.old\aerowave.exe" --minimized"#,
+            r"C:\Portable\aerowave.exe.old\aerowave.exe --minimized",
+            r#""C:\Portable\aerowave.exe2" --minimized"#,
+            r"C:\Portable\aerowave.exe2",
+            r#""C:\Old\aerowave.exe" --copy "C:\Portable\aerowave.exe""#,
+            r"C:\Old\aerowave.exe C:\Portable\aerowave.exe",
+            r#""C:\Portable\aerowave.exe --minimized""#,
+            r#""""#,
+            "",
+        ] {
+            let matches = autostart_command_runs(command, EXE);
+            assert!(!matches, "accepted {command:?}");
+            assert_eq!(
+                autostart_action(true, None, matches, false),
+                AutostartAction::Enable
+            );
+            // A Task Manager disable still wins over the repair.
+            assert_eq!(
+                autostart_action(true, None, matches, true),
+                AutostartAction::ReflectDisabled
+            );
+        }
+        assert!(!autostart_command_runs("", ""));
+        assert!(!autostart_command_runs(r#""""#, ""));
+    }
+
+    #[test]
+    fn a_startup_entry_for_this_program_is_left_alone() {
+        for command in [
+            r#""C:\Portable\aerowave.exe" --minimized"#,
+            r#""C:\Portable\aerowave.exe""#,
+            r#""C:\Portable\aerowave.exe" --minimized --custom "a b""#,
+            r#""c:\PORTABLE\Aerowave.EXE" --minimized"#,
+            r"C:\Portable\aerowave.exe --minimized",
+            "C:\\Portable\\aerowave.exe\t--minimized",
+            r"C:\Portable\aerowave.exe",
+        ] {
+            let matches = autostart_command_runs(command, EXE);
+            assert!(matches, "rejected {command:?}");
+            assert_eq!(
+                autostart_action(true, None, matches, false),
+                AutostartAction::Keep
+            );
+        }
+        assert!(autostart_command_runs(
+            r"C:\Aero Space Test\aerowave.exe --minimized",
+            r"C:\Aero Space Test\aerowave.exe"
+        ));
+    }
+
+    #[test]
+    fn portable_status_follows_the_settings_file_that_was_opened() {
+        let root = std::env::temp_dir().join(format!("aerowave-portable-{}", std::process::id()));
+        let data = root.join("data");
+        let exe = root.join("aerowave.exe");
+        let portable = data.join("aerowave.json");
+        let per_user = root.join("profile").join("aerowave.json");
+
+        // Both answers hold while the folder is there and after it is gone.
+        std::fs::create_dir_all(&data).unwrap();
+        assert!(settings_are_portable(&portable, &exe));
+        assert!(!settings_are_portable(&per_user, &exe));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(settings_are_portable(&portable, &exe));
+        assert!(!settings_are_portable(&per_user, &exe));
+
+        // The last-resort location is relative to the working directory.
+        assert!(!settings_are_portable(Path::new("aerowave.json"), &exe));
+        assert!(!settings_are_portable(&portable, Path::new("")));
     }
 
     #[test]

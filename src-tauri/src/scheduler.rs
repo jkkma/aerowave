@@ -23,6 +23,8 @@ use aerowave_core::sleep::{
 use aerowave_core::source_resolution::{
     accepts_result, cancel_unresolved_ring, Decision, Resolution,
 };
+#[cfg(desktop)]
+use chrono::DateTime;
 use chrono::Local;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -33,10 +35,12 @@ use crate::source_scan::Pick;
 use crate::store::{Alarm, AlarmSource};
 use crate::AppState;
 
+#[cfg(desktop)]
+mod occurrence;
+
 #[derive(Default)]
 pub struct SchedState {
-    /// alarm id -> the "%Y-%m-%d %H:%M" it last rang at, so a 1 s tick
-    /// cannot fire the same alarm sixty times in its minute.
+    /// alarm id -> last claimed "%Y-%m-%d %H:%M" occurrence or snooze minute.
     fired: HashMap<String, String>,
     fired_revisions: HashMap<String, String>,
     /// alarm id -> elapsed deadline and its wall-time display projection.
@@ -652,10 +656,12 @@ fn surface_window(app: &AppHandle) {
     }
 }
 
+#[cfg(desktop)]
 fn fire(
     app: &AppHandle,
     alarm: &Alarm,
     trigger: &str,
+    observed_at: &DateTime<Local>,
     pending: &mut Option<PendingSource>,
 ) -> bool {
     let state = app.state::<AppState>();
@@ -674,12 +680,16 @@ fn fire(
         if current != alarm {
             return false;
         }
-        if trigger != "snooze" && !state.store.scheduled_enabled(current) {
+        let is_snooze = trigger == "snooze";
+        if !is_snooze && !state.store.scheduled_enabled(current) {
             return false;
         }
         let now = Local::now();
+        // A save may outlast a wall-clock correction. Keep catch-up scanning
+        // from the earlier sample if the clock moved back while we waited.
+        sched.last_tick = sched.last_tick.min(now.timestamp());
         if !schedule::alarm_may_fire_elapsed(
-            trigger == "snooze",
+            is_snooze,
             current.enabled,
             sched.snoozed.get(&alarm.id).copied(),
             now.timestamp(),
@@ -688,29 +698,42 @@ fn fire(
         ) {
             return false;
         }
+        let key = if is_snooze {
+            now.format("%Y-%m-%d %H:%M").to_string()
+        } else {
+            let Some(key) = occurrence::scheduled_claim_key(
+                schedule::Recurrence {
+                    hour: current.hour,
+                    minute: current.minute,
+                    days: &current.days,
+                },
+                current.skip_date.as_deref(),
+                observed_at,
+                &now,
+                sched.fired_key_for(current),
+            ) else {
+                return false;
+            };
+            key
+        };
         sched.ringing = Some(alarm.id.clone());
         sched.preview_alarm = None;
         sched.payload = None;
         sched.ring_generation = sched.ring_generation.wrapping_add(1);
         sched.auto_stop_at_elapsed_ms = None;
         let generation = sched.ring_generation;
-        sched.actions.begin(
-            &alarm.id,
-            generation,
-            trigger == "snooze",
-            alarm.auto_snoozes,
-        );
-        if trigger != "snooze" {
+        sched
+            .actions
+            .begin(&alarm.id, generation, is_snooze, alarm.auto_snoozes);
+        if !is_snooze {
             sched.holds.release(&alarm.id);
         }
         sched.snoozed.remove(&alarm.id);
-        sched
-            .fired
-            .insert(alarm.id.clone(), now.format("%Y-%m-%d %H:%M").to_string());
+        sched.fired.insert(alarm.id.clone(), key);
         sched
             .fired_revisions
             .insert(alarm.id.clone(), alarm.arming_revision.clone());
-        if trigger != "snooze" && current.days.is_empty() {
+        if !is_snooze && current.days.is_empty() {
             // This memory-only claim remains effective across days even when
             // both durable writes fail. Snoozes belong to the same occurrence
             // and deliberately bypass the scheduled-arm receipt.
@@ -983,6 +1006,7 @@ pub fn alarm_occurrences(app: &AppHandle) -> Vec<AlarmOccurrence> {
 
 /// One pass of the clock. Split out from the thread so the logic stays
 /// readable and the borrow of the store stays short.
+#[cfg(desktop)]
 fn tick(
     app: &AppHandle,
     power: &mut power::PowerManager,
@@ -1023,7 +1047,7 @@ fn tick(
     if let Some(id) = due_snooze {
         if let Some(alarm) = alarms.iter().find(|a| a.id == id) {
             let _ = power.keep_awake(true, true);
-            fired_this_pass = fire(app, alarm, "snooze", pending_source);
+            fired_this_pass = fire(app, alarm, "snooze", &now, pending_source);
         }
     }
 
@@ -1072,6 +1096,7 @@ fn tick(
             app,
             alarm,
             if on_time { "scheduled" } else { "catchup" },
+            &now,
             pending_source,
         );
     }
@@ -1142,6 +1167,7 @@ fn retry_one_shots(app: &AppHandle, retry: &mut CompletionRetry) {
 }
 
 /// Start the once-a-second clock. Runs for the life of the process.
+#[cfg(desktop)]
 pub fn spawn(app: AppHandle, power_window: Option<isize>) {
     std::thread::spawn(move || {
         let mut power = power::PowerManager::new();

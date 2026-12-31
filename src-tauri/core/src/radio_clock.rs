@@ -141,7 +141,9 @@ impl RadioClock {
 
     #[must_use]
     pub fn seconds(&self, kbps: Option<u32>) -> Option<f64> {
-        if self.synchronized {
+        // Keep the measured clock through gaps and resume it on the next
+        // confirmed frame. An estimate from byte zero can jump backward.
+        if self.identified {
             return Some(self.seconds);
         }
         let rate = kbps.filter(|&rate| rate > 0)?;
@@ -188,5 +190,73 @@ mod tests {
         clock.advance(&vec![0; 16000]);
         assert_eq!(clock.seconds(Some(128)), Some(1.0));
         assert_eq!(clock.seconds(None), None);
+    }
+
+    #[test]
+    fn icy_cue_times_keep_measured_progress_through_sync_loss_and_recovery() {
+        use crate::icy::MetaStrip;
+
+        const INTERVAL: usize = 16000;
+        let mut frame = [0; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x64]);
+        for sync_gap in [true, false] {
+            let mut audio = frame.repeat(if sync_gap { 1035 } else { 1075 });
+            if sync_gap {
+                audio.resize(27 * INTERVAL, 0);
+                audio.extend_from_slice(&frame.repeat(39));
+            }
+            let mut wire = Vec::new();
+            let (intervals, _) = audio.as_chunks::<INTERVAL>();
+            for (boundary, run) in intervals.iter().enumerate() {
+                wire.extend_from_slice(run);
+                if boundary >= 25 {
+                    wire.push(1);
+                    wire.extend_from_slice(
+                        [
+                            b"StreamTitle=One;",
+                            b"StreamTitle=Two;",
+                            b"StreamTitle=End;",
+                        ][boundary - 25],
+                    );
+                } else {
+                    wire.push(0);
+                }
+            }
+
+            let mut strip = MetaStrip::new(INTERVAL);
+            let mut clock = RadioClock::default();
+            let mut cues = Vec::new();
+            for part in wire.chunks(8191) {
+                let mut audio = Vec::new();
+                let mut boundaries = Vec::new();
+                strip.push_with_offsets(part, &mut audio, |offset, title| {
+                    boundaries.push((offset, title));
+                });
+                let mut start = 0;
+                for (offset, title) in boundaries {
+                    clock.advance(&audio[start..offset]);
+                    cues.push((
+                        title,
+                        clock.byte_position(),
+                        clock.seconds(Some(320)).unwrap(),
+                    ));
+                    start = offset;
+                }
+                clock.advance(&audio[start..]);
+            }
+
+            let recovered_frames = if sync_gap { 1073.0 } else { 1074.0 };
+            assert_eq!(cues.len(), 3);
+            for ((title, bytes, seconds), (expected_title, boundary, frames)) in cues.iter().zip([
+                ("One", 26, 997.0),
+                ("Two", 27, 1035.0),
+                ("End", 28, recovered_frames),
+            ]) {
+                assert_eq!(title, expected_title);
+                assert_eq!(*bytes, (boundary * INTERVAL) as u64);
+                assert!((seconds - frames * 1152.0 / 44100.0).abs() < 0.00001);
+                assert!(*seconds > 15.0, "{title} is due too early at {seconds}");
+            }
+        }
     }
 }

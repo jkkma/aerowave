@@ -19,6 +19,28 @@ pub struct StreamTags {
 enum Parser {
     Ogg(OggTags),
     Flac(FlacTags),
+    Detect(Vec<u8>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Container {
+    Ogg,
+    Flac,
+}
+
+impl Container {
+    fn parser(self, buffered: Vec<u8>) -> Parser {
+        match self {
+            Self::Ogg => Parser::Ogg(OggTags {
+                page: buffered,
+                ..OggTags::default()
+            }),
+            Self::Flac => Parser::Flac(FlacTags {
+                input: buffered,
+                ..FlacTags::default()
+            }),
+        }
+    }
 }
 
 impl StreamTags {
@@ -34,28 +56,61 @@ impl StreamTags {
             .to_ascii_lowercase();
         let path = url.split(['?', '#']).next().unwrap_or(url);
         let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
-        let parser = if mime.contains("ogg")
-            || mime.contains("opus")
-            || mime.contains("vorbis")
-            || extension.eq_ignore_ascii_case("ogg")
+        let mime_hint = if mime.contains("ogg") || mime.contains("opus") || mime.contains("vorbis")
+        {
+            Some(Container::Ogg)
+        } else if mime.contains("flac") {
+            Some(Container::Flac)
+        } else {
+            None
+        };
+        let url_hint = if extension.eq_ignore_ascii_case("ogg")
             || extension.eq_ignore_ascii_case("oga")
             || extension.eq_ignore_ascii_case("opus")
         {
-            Parser::Ogg(OggTags::default())
-        } else if mime.contains("flac") || extension.eq_ignore_ascii_case("flac") {
-            Parser::Flac(FlacTags::default())
+            Some(Container::Ogg)
+        } else if extension.eq_ignore_ascii_case("flac") {
+            Some(Container::Flac)
         } else {
-            return None;
+            None
+        };
+        let parser = match (mime_hint, url_hint) {
+            (Some(mime), Some(url)) if mime != url => Parser::Detect(Vec::new()),
+            (mime, url) => mime.or(url)?.parser(Vec::new()),
         };
         Some(Self { parser })
     }
 
     /// Observe another run of container bytes. An empty string is an explicit
     /// title clear; an empty vector means the stream announced no change.
-    pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+    pub fn push(&mut self, mut chunk: &[u8]) -> Vec<String> {
+        if let Parser::Detect(prefix) = &mut self.parser {
+            const HEADER_BYTES: usize = 8;
+            prefix.extend_from_slice(chunk);
+            let detected = prefix
+                .windows(HEADER_BYTES)
+                .enumerate()
+                .find_map(|(at, head)| {
+                    if is_flac_stream_header(head) {
+                        Some((at, Container::Flac))
+                    } else if head.starts_with(b"OggS\0") && head[5] & 0xf8 == 0 {
+                        Some((at, Container::Ogg))
+                    } else {
+                        None
+                    }
+                });
+            let Some((at, container)) = detected else {
+                keep_tail(prefix, HEADER_BYTES - 1);
+                return Vec::new();
+            };
+            prefix.drain(..at);
+            self.parser = container.parser(std::mem::take(prefix));
+            chunk = &[]; // The selected parser already owns this chunk.
+        }
         match &mut self.parser {
             Parser::Ogg(parser) => parser.push(chunk),
             Parser::Flac(parser) => parser.push(chunk),
+            Parser::Detect(_) => Vec::new(),
         }
     }
 
@@ -66,6 +121,7 @@ impl StreamTags {
         match &self.parser {
             Parser::Ogg(parser) => parser.initial_done,
             Parser::Flac(parser) => parser.initial_done,
+            Parser::Detect(_) => false,
         }
     }
 }
@@ -195,6 +251,11 @@ fn ogg_comments(packet: &[u8]) -> Option<&[u8]> {
         .or_else(|| packet.strip_prefix(b"\x03vorbis"))
 }
 
+// A native FLAC stream starts with a 34-byte STREAMINFO block.
+fn is_flac_stream_header(header: &[u8]) -> bool {
+    matches!(header, [b'f', b'L', b'a', b'C', 0 | 0x80, 0, 0, 34])
+}
+
 enum FlacMode {
     Seek,
     Header,
@@ -243,9 +304,7 @@ impl FlacTags {
                     // A native FLAC stream starts with a 34-byte STREAMINFO
                     // block. Requiring that shape keeps an `fLaC` byte run in
                     // compressed audio from inventing a chained stream.
-                    let first = self.input[at + 4];
-                    let length = be24(&self.input[at + 5..at + 8]);
-                    if first & 0x7f != 0 || length != 34 {
+                    if !is_flac_stream_header(&self.input[at..at + 8]) {
                         self.input.drain(..=at);
                         continue;
                     }
@@ -501,6 +560,42 @@ mod tests {
         assert!(StreamTags::for_stream("audio/flac; charset=binary", "https://x/live").is_some());
         assert!(StreamTags::for_stream("", "https://x/live.FLAC#x").is_some());
         assert!(StreamTags::for_stream("audio/mpeg", "https://x/live").is_none());
+    }
+
+    #[test]
+    fn framing_resolves_conflicting_mime_types_and_mount_extensions() {
+        let flac = flac(Some(&["TITLE=FLAC"]));
+        let mut ogg = ogg_page(1, 0, b"OpusHead");
+        ogg.extend(opus_tags(1, 1, &["TITLE=Ogg"]));
+        for (mime, url) in [
+            ("audio/flac; charset=binary", "https://x/live.oga?token=1"),
+            ("audio/ogg", "https://x/live.FLAC#x"),
+        ] {
+            for (wire, title) in [(&flac, "FLAC"), (&ogg, "Ogg")] {
+                for size in 1..=wire.len() {
+                    let mut tags = StreamTags::for_stream(mime, url).unwrap();
+                    let mut got = Vec::new();
+                    for part in wire.chunks(size) {
+                        got.extend(tags.push(part));
+                    }
+                    assert_eq!(got, [title], "{mime} {url}, chunk size {size}");
+                    assert!(tags.initial_done());
+                }
+            }
+
+            let mut tags = StreamTags::for_stream(mime, url).unwrap();
+            assert_eq!(tags.push(&[0; 8192]), Vec::<String>::new());
+            assert_eq!(
+                tags.push(b"bad OggS\x01\x00\x00\x00 and fLaC\x00\x00\x00\x01"),
+                Vec::<String>::new(),
+            );
+            assert!(!tags.initial_done());
+            assert!(matches!(&tags.parser, Parser::Detect(prefix) if prefix.len() < 8));
+            assert_eq!(tags.push(&flac), ["FLAC"]);
+        }
+
+        let mut extension_only = StreamTags::for_stream("", "https://x/live.oga").unwrap();
+        assert_eq!(extension_only.push(&ogg), ["Ogg"]);
     }
 
     #[test]

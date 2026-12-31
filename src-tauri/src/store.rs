@@ -5,10 +5,11 @@
 //! cannot leave a half-written config behind.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use aerowave_core::backup::RecoveryCopy;
 use aerowave_core::one_shot::{self, Arm, Completions, Receipts};
 
 use chrono::Local;
@@ -297,6 +298,12 @@ pub struct Store {
     /// memory-only so disk latency cannot postpone the alarm's sound.
     write_lock: Mutex<()>,
     pub data: Mutex<AppData>,
+}
+
+pub enum RestoreCallbackError {
+    Rejected(String),
+    #[cfg(mobile)]
+    Unknown(String),
 }
 
 impl Alarm {
@@ -708,7 +715,7 @@ impl Store {
         commit: C,
     ) -> Result<(AppData, PathBuf), String>
     where
-        F: FnOnce(&AppData, &std::path::Path) -> Result<(), String>,
+        F: FnOnce(&AppData, &Path) -> Result<(), RestoreCallbackError>,
         C: FnOnce(&mut AppData, AppData),
     {
         let _writing = self.write_lock.lock().unwrap();
@@ -722,37 +729,44 @@ impl Store {
         imported.settings.start_with_windows = current.settings.start_with_windows;
         imported.settings.wake_for_alarms = current.settings.wake_for_alarms;
         imported.settings.sleep_timer_action = current.settings.sleep_timer_action;
+        let final_data = serde_json::to_value(&imported).map_err(|error| error.to_string())?;
         #[cfg(desktop)]
-        {
-            let final_data = serde_json::to_value(&imported).map_err(|error| error.to_string())?;
-            aerowave_core::backup::validate_restore_size(&final_data)?;
-        }
+        aerowave_core::backup::validate_restore_size(&final_data)?;
+        #[cfg(mobile)]
+        aerowave_core::backup::validate_android_restore_size(final_data)?;
 
         // A restore is an explicit recovery action, but may not destroy the
         // unreadable/invalid originals that normal saves are protecting.
         if was_blocked {
             self.preserve_blocked_originals()?;
         }
-        let mut recovery = current.clone();
+        #[cfg(mobile)]
+        let has_readable_alarms = recovery_alarms.is_some();
+        let mut recovery = current;
         if let Some(alarms) = recovery_alarms {
             recovery.alarms = alarms;
         }
         let recovery_data = serde_json::to_value(&recovery).map_err(|e| e.to_string())?;
         #[cfg(desktop)]
-        let recovery_path = {
-            use aerowave_core::backup::{recovery_copy, RecoveryCopy};
-            match recovery_copy(&recovery_data, || {
-                fs::read(&self.path).map_err(|error| format!("{}: {error}", self.path.display()))
-            })? {
-                RecoveryCopy::Backup(content) => self.write_recovery(content.as_bytes(), false)?,
-                RecoveryCopy::Original(bytes) => self.write_recovery(&bytes, true)?,
-            }
-        };
+        let recovery_copy = aerowave_core::backup::recovery_copy(&recovery_data, || {
+            fs::read(&self.path).map_err(|error| format!("{}: {error}", self.path.display()))
+        })?;
         #[cfg(mobile)]
-        let recovery_path = self.write_recovery(
-            aerowave_core::backup::encode(&recovery_data)?.as_bytes(),
-            false,
-        )?;
+        let recovery_copy =
+            aerowave_core::backup::combined_recovery_copy(&recovery_data, has_readable_alarms)?;
+        let recovery_path = match recovery_copy {
+            RecoveryCopy::Backup(content) => self.write_recovery(content.as_bytes(), false)?,
+            RecoveryCopy::Original(bytes) => self.write_recovery(&bytes, true)?,
+        };
+        let directory = self
+            .path
+            .parent()
+            .ok_or("Could not locate the settings directory")?;
+        let previous_recovery = Self::latest_recovery_path(directory);
+        let staged_path = self.stage_snapshot(&imported).map_err(|e| format!(
+            "Restore could not stage settings ({e}). Settings and alarms are unchanged. Recovery backup: {}",
+            recovery_path.display()
+        ))?;
         // The clock may move backward between restores. Record creation order
         // durably before changing either store, and never rely on file names
         // to find the latest completed recovery copy.
@@ -764,11 +778,16 @@ impl Store {
                 )
             })?;
 
-        let staged_path = self.stage_snapshot(&imported).map_err(|e| format!(
-            "Restore could not stage settings ({e}). Settings and alarms are unchanged. Recovery backup: {}",
-            recovery_path.display()
-        ))?;
-        before_write(&imported, &recovery_path)?;
+        match before_write(&imported, &recovery_path) {
+            Ok(()) => {}
+            Err(RestoreCallbackError::Rejected(reason)) => {
+                self.discard_rejected_restore(previous_recovery.as_deref(), &staged_path, &recovery_path)
+                    .map_err(|e| format!("{reason}. Settings and alarms are unchanged. Could not finish Previous setup cleanup: {e}"))?;
+                return Err(reason);
+            }
+            #[cfg(mobile)]
+            Err(RestoreCallbackError::Unknown(reason)) => return Err(reason),
+        }
         self.commit_staged(&staged_path).map_err(|e| format!(
             "Restore could not save settings ({e}). Recovery backup: {}. On Android, imported alarms may already be disabled; retry the import.",
             recovery_path.display()
@@ -855,18 +874,57 @@ impl Store {
             let path = self.path.with_file_name(format!(
                 "aerowave.before-restore-{kind}{stamp}-{suffix}.json"
             ));
-            let file = OpenOptions::new().write(true).create_new(true).open(&path);
-            let mut file = match file {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("Could not create recovery backup: {e}")),
-            };
-            file.write_all(content)
-                .and_then(|()| file.sync_all())
-                .map_err(|e| format!("Could not finish recovery backup {}: {e}", path.display()))?;
-            return Ok(path);
+            match aerowave_core::backup::write_new_backup(&path, content) {
+                Ok(()) => return Ok(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(format!(
+                        "Could not save recovery backup {}: {e}",
+                        path.display()
+                    ));
+                }
+            }
         }
         Err("Could not choose a unique recovery backup name".into())
+    }
+
+    pub(crate) fn latest_recovery_path(dir: &Path) -> Option<PathBuf> {
+        let pointer = dir.join("aerowave.latest-recovery");
+        if !fs::symlink_metadata(&pointer).is_ok_and(|meta| meta.file_type().is_file()) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(pointer)
+            .ok()?
+            .take(129)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > 128 {
+            return None;
+        }
+        let target = std::str::from_utf8(&bytes).ok()?;
+        let name = aerowave_core::backup::recovery_pointer_target(target)?;
+        Some(dir.join(name))
+    }
+
+    fn discard_rejected_restore(
+        &self,
+        previous_recovery: Option<&Path>,
+        staged: &Path,
+        recovery: &Path,
+    ) -> Result<(), String> {
+        // Free the staged settings first. Keep the current recovery file
+        // available until the previous pointer is durable again.
+        fs::remove_file(staged).map_err(|error| error.to_string())?;
+        if let Some(previous) = previous_recovery {
+            self.write_latest_recovery_pointer(previous)?;
+        } else {
+            let pointer = self.path.with_file_name("aerowave.latest-recovery");
+            fs::remove_file(pointer).map_err(|error| error.to_string())?;
+            #[cfg(unix)]
+            self.sync_directory()?;
+        }
+        fs::remove_file(recovery).map_err(|error| error.to_string())
     }
 
     fn write_latest_recovery_pointer(&self, recovery_path: &std::path::Path) -> Result<(), String> {
@@ -885,20 +943,15 @@ impl Store {
                 "aerowave.latest-recovery-{}-{nonce}-{suffix}.tmp",
                 std::process::id()
             ));
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staged);
-            let mut file = match file {
-                Ok(file) => file,
+            match aerowave_core::backup::write_new_backup(&staged, name.as_bytes()) {
+                Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("Could not stage recovery pointer: {e}")),
-            };
-            file.write_all(name.as_bytes())
-                .and_then(|()| file.sync_all())
-                .map_err(|e| format!("Could not sync recovery pointer: {e}"))?;
-            fs::rename(&staged, &pointer)
-                .map_err(|e| format!("Could not record latest recovery backup: {e}"))?;
+            }
+            if let Err(error) = fs::rename(&staged, &pointer) {
+                let _ = fs::remove_file(&staged);
+                return Err(format!("Could not record latest recovery backup: {error}"));
+            }
             #[cfg(unix)]
             self.sync_directory()?;
             return Ok(());

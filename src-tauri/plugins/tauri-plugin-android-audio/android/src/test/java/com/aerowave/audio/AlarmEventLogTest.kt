@@ -159,6 +159,52 @@ class AlarmEventLogTest {
     }
   }
 
+  @Test fun aTornOnlyHeaderIsReplacedBeforeRecordingANewSession() {
+    val complete = "{\"schema\":1,\"slotGeneration\":1}"
+    for (header in listOf(complete, complete.dropLast(1), "$complete\n")) {
+      val directory = directory()
+      File(directory, "events.0.jsonl").writeText(header)
+      repeat(3) { reopen ->
+        val writer = engine(directory)
+        try {
+          writer.record("test.after_header", fields = mapOf("ordinal" to reopen))
+          val exported = snapshot(writer)
+          val events = rows(exported)
+          val recovered = reopen == 0 && !header.endsWith('\n')
+          assertEquals(recovered, exported.status.recoveredIncompleteData)
+          assertEquals(recovered, exported.status.partial)
+          assertEquals(reopen + 1, events.count { it.optString("event") == "process.session_start" })
+          assertEquals((0..reopen).toList(), events.filter { it.optString("event") == "test.after_header" }
+            .map { it.getJSONObject("fields").getInt("ordinal") })
+          assertEquals(1L, events.first().getLong("slotGeneration"))
+        } finally { writer.close() }
+      }
+    }
+  }
+
+  @Test fun aTornNewerHeaderKeepsOlderRecordsAndNewAppendsReadable() {
+    val directory = directory()
+    val old = engine(directory)
+    try {
+      old.record("test.before_torn_header")
+      assertFalse(snapshot(old).status.partial)
+    } finally { old.close() }
+    File(directory, "events.1.jsonl").writeText("{\"schema\":1,\"slotGeneration\":2}")
+
+    repeat(3) { reopen ->
+      val writer = engine(directory)
+      try {
+        writer.record("test.after_torn_header", fields = mapOf("ordinal" to reopen))
+        val exported = snapshot(writer)
+        assertTrue(exported.status.partial)
+        assertTrue(exported.status.recoveredIncompleteData)
+        val events = rows(exported).filter { it.optString("event").startsWith("test.") }
+        assertEquals("test.before_torn_header", events.first().getString("event"))
+        assertEquals((0..reopen).toList(), events.drop(1).map { it.getJSONObject("fields").getInt("ordinal") })
+      } finally { writer.close() }
+    }
+  }
+
   @Test fun malformedCompleteRowIsOmittedFromSnapshotAndReported() {
     val directory = directory()
     val store = AlarmLogStore(directory, 2, 512)

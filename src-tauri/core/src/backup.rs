@@ -2,7 +2,11 @@
 //! models; this module checks untrusted JSON before those models are loaded.
 
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::Path;
 
+use num_traits::ToPrimitive;
 use serde_json::{Map, Value};
 use url::Url;
 
@@ -378,6 +382,55 @@ pub fn validate_restore_size(data: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Represent an Android alarm's native `Float` exactly in a backup. The
+/// temporary widening in Android's JSON bridge can round differently when
+/// parsed back as a double, but still identifies the same `Float`.
+#[must_use]
+pub fn android_backup_volume(volume: f64) -> Option<f64> {
+    volume.to_f32().map(f64::from)
+}
+
+/// Measure the Android export after native alarm storage normalizes the
+/// imported definitions. The Rust store retains desktop receipt revisions,
+/// which the Android alarm snapshot does not include.
+///
+/// # Errors
+///
+/// Returns an error if the typed alarm data is invalid or the resulting backup
+/// exceeds the limit.
+pub fn validate_android_restore_size(mut data: Value) -> Result<(), String> {
+    let alarms = data["alarms"]
+        .as_array_mut()
+        .ok_or("Restored alarms are invalid")?;
+    let mut ids = HashSet::new();
+    for alarm in alarms {
+        let id = alarm["id"].as_str().ok_or("Restored alarm ID is invalid")?;
+        let id = id.trim_matches(|ch: char| {
+            // Kotlin Char.isWhitespace also recognizes the four ASCII
+            // separators, but excludes the Unicode next-line code point.
+            ch != '\u{85}' && (ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch))
+        });
+        if id.is_empty() {
+            return Err("An Android alarm ID is blank after trimming.".into());
+        }
+        if !ids.insert(id.to_owned()) {
+            return Err("Android alarm IDs must be unique after trimming.".into());
+        }
+        alarm["id"] = Value::from(id);
+        let volume = alarm["volume"]
+            .as_f64()
+            .and_then(android_backup_volume)
+            .ok_or("Restored alarm volume is invalid")?;
+        alarm["volume"] = Value::from(volume);
+        alarm["armingRevision"] = Value::from("");
+        let days = alarm["days"]
+            .as_array_mut()
+            .ok_or("Restored alarm weekdays are invalid")?;
+        days.sort_unstable_by_key(Value::as_u64);
+    }
+    validate_restore_size(&data)
+}
+
 /// Encode the data in the current backup format and validate the result.
 ///
 /// # Errors
@@ -387,6 +440,38 @@ pub fn encode(data: &Value) -> Result<String, String> {
     let content = encode_document(data)?;
     validate(&content)?;
     Ok(content)
+}
+
+/// Write and sync a temporary backup before publishing it at a new path.
+/// A failed write, sync or publication leaves the destination untouched.
+///
+/// # Errors
+///
+/// Returns the filesystem error, including `AlreadyExists` if another writer
+/// has already chosen this destination.
+pub fn write_new_backup(path: &Path, content: &[u8]) -> io::Result<()> {
+    write_new_backup_with(path, |file| file.write_all(content), File::sync_all)
+}
+
+fn write_new_backup_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged = tempfile::Builder::new()
+        .prefix(".aerowave-backup-")
+        .suffix(".tmp")
+        .tempfile_in(dir)?;
+    write(staged.as_file_mut())?;
+    sync(staged.as_file())?;
+    staged
+        .into_temp_path()
+        .persist_noclobber(path)
+        .map_err(|failure| failure.error)
 }
 
 /// Keep new station addresses and setup growth within the backup contract.
@@ -465,6 +550,25 @@ pub fn recovery_copy(
             .map_err(|read_error| {
                 format!("Could not preserve the original setup ({error}): {read_error}")
             }),
+    }
+}
+
+/// Encode a recovery copy when current settings and alarms come from different
+/// stores. A raw file preserves both parts if the assembled backup exceeds
+/// the import limit or needs repair. The normal import path stays bounded.
+///
+/// # Errors
+///
+/// Returns an error if the recovery document cannot be serialized.
+pub fn combined_recovery_copy(
+    current: &Value,
+    has_readable_alarms: bool,
+) -> Result<RecoveryCopy, String> {
+    let content = encode_document(current)?;
+    if has_readable_alarms && validate(&content).is_ok() {
+        Ok(RecoveryCopy::Backup(content))
+    } else {
+        Ok(RecoveryCopy::Original(content.into_bytes()))
     }
 }
 
@@ -550,6 +654,92 @@ mod tests {
     }
 
     #[test]
+    fn compact_station_import_must_fit_after_adding_station_defaults() {
+        for (station_count, oversized) in [(11_000, false), (16_000, true)] {
+            let stations: Vec<_> = (0..station_count)
+                .map(|index| {
+                    serde_json::json!({
+                        "id": format!("s{index:05}"),
+                        "name": format!("Station {index:05}"),
+                        "url": format!("https://radio.test/live/{index:05}"),
+                    })
+                })
+                .collect();
+            let content = serde_json::json!({
+                "format": FORMAT,
+                "version": VERSION,
+                "data": { "stations": stations, "alarms": [], "settings": {} },
+            })
+            .to_string();
+            assert!(content.len() < MAX_BYTES);
+            let mut restored = prepare_restore(&content).unwrap();
+            for station in restored["stations"].as_array_mut().unwrap() {
+                station["tag"] = Value::from("");
+                station["logo"] = Value::from("");
+                station["favorite"] = Value::Bool(false);
+            }
+            assert_eq!(validate_restore_size(&restored).is_err(), oversized);
+            if !oversized {
+                let export = encode(&restored).unwrap();
+                assert_eq!(validate(&export).unwrap(), restored);
+            }
+        }
+    }
+
+    #[test]
+    fn android_restore_uses_the_native_projection_at_the_exact_export_limit() {
+        for (volume, android_json, canonical_volume) in [
+            (0.12, "0.11999999731779099", 0.119_999_997_317_790_99),
+            (9e-9, "8.99999985648492E-9", 8.999_999_856_484_92e-9),
+        ] {
+            let wire_volume = serde_json::from_str::<f64>(android_json).unwrap();
+            assert_eq!(android_backup_volume(wire_volume), Some(canonical_volume));
+            let mut input = sample();
+            input["alarms"][0]["label"] = Value::from("");
+            input["alarms"][0]["id"] = Value::from("\u{1c}wake\u{a0}");
+            input["alarms"][0]["volume"] = Value::from(volume);
+            input["alarms"][0]["days"] = serde_json::json!([6, 0]);
+            input["alarms"][0]["armingRevision"] = Value::from("0".repeat(32));
+            let mut canonical = input.clone();
+            canonical["alarms"][0]["id"] = Value::from("wake");
+            canonical["alarms"][0]["volume"] = Value::from(canonical_volume);
+            canonical["alarms"][0]["days"] = serde_json::json!([0, 6]);
+            canonical["alarms"][0]["armingRevision"] = Value::from("");
+            let extra = MAX_BYTES - encode_document(&canonical).unwrap().len();
+            let label = Value::from("x".repeat(extra));
+            canonical["alarms"][0]["label"] = label.clone();
+            input["alarms"][0]["label"] = label;
+            assert_eq!(encode(&canonical).unwrap().len(), MAX_BYTES);
+            assert!(validate_restore_size(&input).is_err());
+            assert!(validate_android_restore_size(input.clone()).is_ok());
+            input["alarms"][0]["label"] = Value::from("x".repeat(extra + 1));
+            assert!(validate_android_restore_size(input).is_err());
+        }
+    }
+
+    #[test]
+    fn android_restore_refuses_ids_invalid_after_native_trimming() {
+        let mut input = sample();
+        input["alarms"][0]["id"] = Value::from(" \u{a0}");
+        assert!(validate_android_restore_size(input.clone())
+            .unwrap_err()
+            .contains("blank"));
+
+        input["alarms"][0]["volume"] = Value::from(0.5);
+        input["alarms"][0]["days"] = Value::from(Vec::<Value>::new());
+        input["alarms"][0]["id"] = Value::from("wake");
+        let mut other = input["alarms"][0].clone();
+        other["id"] = Value::from("\u{1c}wake ");
+        input["alarms"].as_array_mut().unwrap().push(other);
+        assert!(validate_android_restore_size(input.clone())
+            .unwrap_err()
+            .contains("unique"));
+
+        input["alarms"][1]["id"] = Value::from("\u{1c}other ");
+        assert!(validate_android_restore_size(input).is_ok());
+    }
+
+    #[test]
     fn restore_recovery_keeps_original_bytes_if_the_old_setup_cannot_be_exported() {
         let mut invalid = sample();
         invalid["stations"][0]["url"] = Value::from("https://");
@@ -561,6 +751,104 @@ mod tests {
             recovery_copy(&sample(), || panic!("valid setup does not need raw bytes")),
             Ok(RecoveryCopy::Backup(_))
         ));
+    }
+
+    #[test]
+    fn combined_recovery_preserves_settings_and_alarms_above_the_import_limit() {
+        let mut current = sample();
+        assert!(matches!(
+            combined_recovery_copy(&current, true).unwrap(),
+            RecoveryCopy::Backup(content) if validate(&content).unwrap() == current
+        ));
+        assert!(matches!(
+            combined_recovery_copy(&current, false).unwrap(),
+            RecoveryCopy::Original(_)
+        ));
+
+        current["stations"][0]["name"] = Value::from("s".repeat(MAX_BYTES));
+        current["settings"]["volume"] = Value::from(0.3);
+        assert!(encode(&current).is_err());
+        let RecoveryCopy::Original(bytes) = combined_recovery_copy(&current, true).unwrap() else {
+            panic!("an oversized setup needs a raw recovery copy");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("aerowave.before-restore-raw-20261231-100000-0.json");
+        write_new_backup(&path, &bytes).unwrap();
+        let content = std::fs::read_to_string(path).unwrap();
+        let recovered: Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(recovered["data"], current);
+        assert!(validate(&content).is_err());
+    }
+
+    #[test]
+    fn backup_write_and_sync_failures_leave_destination_available_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backup.json");
+        let content = encode(&sample()).unwrap();
+
+        let failed_write = write_new_backup_with(
+            &path,
+            |file| {
+                file.write_all(&content.as_bytes()[..10])?;
+                assert!(!path.exists());
+                Err(io::Error::other("injected write failure"))
+            },
+            |_| unreachable!("sync must wait for a successful write"),
+        );
+        assert_eq!(
+            failed_write.unwrap_err().to_string(),
+            "injected write failure"
+        );
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+
+        let failed_sync = write_new_backup_with(
+            &path,
+            |file| file.write_all(content.as_bytes()),
+            |_| {
+                assert!(!path.exists());
+                Err(io::Error::other("injected sync failure"))
+            },
+        );
+        assert_eq!(
+            failed_sync.unwrap_err().to_string(),
+            "injected sync failure"
+        );
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+
+        write_new_backup(&path, content.as_bytes()).unwrap();
+        let collision = write_new_backup(&path, b"keep existing backup").unwrap_err();
+        assert_eq!(collision.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        assert_eq!(validate(&content).unwrap(), sample());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn concurrent_backup_writers_publish_only_one_complete_file() {
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backup.json");
+        let ready = Barrier::new(2);
+        let submit = |content: &[u8]| {
+            ready.wait();
+            write_new_backup(&path, content)
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| submit(b"first writer"));
+            let b = scope.spawn(|| submit(b"second writer"));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let (content, error) = match (a, b) {
+            (Ok(()), Err(error)) => ("first writer", error),
+            (Err(error), Ok(())) => ("second writer", error),
+            result => panic!("expected exactly one publisher, got {result:?}"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), content);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
 
     #[test]

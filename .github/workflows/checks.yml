@@ -83,6 +83,10 @@ jobs:
         env:
           AEROWAVE_CHECK_BASE: ${{ inputs.base || github.event.pull_request.base.sha || github.event.before }}
         run: npm run check:repository
+      - name: Windows PowerShell tool regressions
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: pwsh -NoProfile -File tools/checks/tests/windows_tool_regressions.test.ps1
 
   # Keep the platform check names even when the job condition prevents scheduling.
   rust-core:
@@ -190,13 +194,23 @@ jobs:
         run: |
           cargo +stable fetch --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo +stable test --manifest-path src-tauri/Cargo.toml --locked --offline -p aerowave-fixtures --example networkcheck -- --test-threads=1
+          cargo +stable test --manifest-path src-tauri/Cargo.toml --locked --offline -p aerowave-fixtures `
+            --example networkcheck --example directorycheck --example relaycheck --test desktop_alarm_claim -- --test-threads=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo +stable run --manifest-path src-tauri/Cargo.toml --locked --offline -p aerowave-fixtures --example networkcheck
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo +stable run --manifest-path src-tauri/Cargo.toml --locked --offline -p aerowave-fixtures --example directorycheck
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo +stable run --manifest-path src-tauri/Cargo.toml --locked --offline -p aerowave-fixtures --example sourcecheck
+      - name: Run Linux network and desktop alarm regressions
+        if: runner.os == 'Linux'
+        env:
+          NO_PROXY: 127.0.0.1,localhost,::1
+        run: |
+          cargo +stable test --manifest-path src-tauri/Cargo.toml --locked --offline -p aerowave-fixtures \
+            --example networkcheck -- --test-threads=1 relay::file_tests stream::tests::parsed_http_errors
+          cargo +stable test --manifest-path src-tauri/Cargo.toml --locked --offline -p aerowave-fixtures \
+            --test desktop_alarm_claim
       - name: Install Linux media-session test dependencies
         if: runner.os == 'Linux'
         run: |

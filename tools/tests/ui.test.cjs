@@ -564,6 +564,55 @@ test("close and quit controls use the native window-action gate", async () => {
     .map(c => c.args.action), ["close", "quit"]);
 });
 
+test("maximize button tooltip and name track native window state", async () => {
+  let maximized = true;
+  let onResize;
+  let pendingRead;
+  let toggleCount = 0;
+  const h = createHarness({ appWindow: {
+    async isMaximized() {
+      const read = pendingRead;
+      pendingRead = null;
+      return read ? read.promise : maximized;
+    },
+    async onResized(handler) {
+      onResize = handler;
+      return () => {};
+    },
+    async toggleMaximize() {
+      toggleCount++;
+      maximized = !maximized;
+    },
+  } });
+  const button = h.el("#btn-max");
+  const checkLabel = label => {
+    assert.equal(button.title, label);
+    assert.equal(button.getAttribute("aria-label"), label);
+  };
+
+  h.evaluate("wire()");
+  await flush();
+  checkLabel("Restore");
+  await button.dispatch("click");
+  checkLabel("Maximise");
+  await button.dispatch("click");
+  checkLabel("Restore");
+  assert.equal(toggleCount, 2);
+
+  maximized = false;
+  await onResize();
+  checkLabel("Maximise");
+  const staleRead = deferred();
+  pendingRead = staleRead;
+  const previousResize = onResize();
+  maximized = true;
+  await onResize();
+  checkLabel("Restore");
+  staleRead.resolve(false);
+  await previousResize;
+  checkLabel("Restore");
+});
+
 test("Space on a settings disclosure belongs to the disclosure, not playback", async () => {
   const h = createHarness();
   h.evaluate("wire()");

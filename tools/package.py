@@ -29,6 +29,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -104,33 +105,47 @@ def main() -> None:
         sys.exit(f"{exe} is missing - run with --build, or build it yourself first")
 
     ver = version()
-    staging = DIST / APP_DIR_NAME
-    if staging.exists():
-        shutil.rmtree(staging)
-    (staging / "data").mkdir(parents=True)
-
-    shutil.copy2(exe, staging / "aerowave.exe")
     loader = find_webview2_loader()
-    shutil.copy2(loader, staging / "WebView2Loader.dll")
-    shutil.copy2(ROOT / "README.md", staging / "README.md")
-    shutil.copy2(ROOT / "LICENSE", staging / "LICENSE")
-    (staging / "data" / "README.txt").write_text(DATA_README, encoding="utf-8")
-
+    staging = DIST / APP_DIR_NAME
     zip_path = DIST / f"{APP_DIR_NAME}-{ver}-win-x64.zip"
-    zip_path.unlink(missing_ok=True)
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for path in sorted(staging.rglob("*")):
-            if path.is_file():
-                zf.write(path, pathlib.Path(APP_DIR_NAME) / path.relative_to(staging))
+    DIST.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=DIST) as temp:
+        workspace = pathlib.Path(temp)
+        package = workspace / APP_DIR_NAME
+        (package / "data").mkdir(parents=True)
+        shutil.copy2(exe, package / "aerowave.exe")
+        shutil.copy2(loader, package / "WebView2Loader.dll")
+        shutil.copy2(ROOT / "README.md", package / "README.md")
+        shutil.copy2(ROOT / "LICENSE", package / "LICENSE")
+        (package / "data" / "README.txt").write_text(DATA_README, encoding="utf-8")
+
+        candidate = workspace / zip_path.name
+        contents = []
+        with zipfile.ZipFile(candidate, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            for path in sorted(package.rglob("*")):
+                if path.is_file():
+                    name = path.relative_to(package)
+                    zf.write(path, pathlib.Path(APP_DIR_NAME) / name)
+                    contents.append((name.as_posix(), path.stat().st_size))
+        with zipfile.ZipFile(candidate) as zf:
+            damaged = zf.testzip()
+            if damaged:
+                raise zipfile.BadZipFile(f"ZIP CRC check failed: {damaged}")
+        size = candidate.stat().st_size
+        digest = sha256(candidate)
+
+        # Keep any existing staging tree because it may contain a portable profile.
+        if not staging.exists() and not staging.is_symlink():
+            package.rename(staging)
+        candidate.replace(zip_path)
 
     print(f"loader   : {loader}")
-    print(f"contents :")
-    for path in sorted(staging.rglob("*")):
-        if path.is_file():
-            print(f"  {path.relative_to(staging).as_posix():24} {path.stat().st_size:>10,} bytes")
+    print("ZIP contents")
+    for name, member_size in contents:
+        print(f"  {name:24} {member_size:>10,} bytes")
     print(f"zip      : {zip_path}")
-    print(f"size     : {zip_path.stat().st_size:,} bytes")
-    print(f"sha256   : {sha256(zip_path)}")
+    print(f"size     : {size:,} bytes")
+    print(f"sha256   : {digest}")
     print(f"version  : {ver}")
 
 

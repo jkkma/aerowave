@@ -42,6 +42,13 @@ internal object AlarmSchedule {
   fun isDeliverable(expectedAtMs: Long, nowMs: Long): Boolean =
     nowMs >= expectedAtMs && nowMs - expectedAtMs <= MISSED_WINDOW_MS
 
+  /** Keep a final delivery margin without repeatedly waking on an almost expired claim. */
+  fun deliveryRetryAt(nowMs: Long, expiresAtMs: Long): Long? {
+    val margin = 5_000L
+    val at = minOf(nowMs + 60_000L, expiresAtMs - margin)
+    return at.takeIf { it >= nowMs + margin }
+  }
+
   fun occurrenceId(alarmId: String, atMs: Long, snoozed: Boolean): String =
     "$alarmId:$atMs:${if (snoozed) "snooze" else "scheduled"}"
 }

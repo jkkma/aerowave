@@ -61,10 +61,23 @@ function Confirm-ApkTargetAbi {
     return $expectedAbi
 }
 
+function Get-AndroidBuildSource {
+    $commit = & git -C $repoRoot rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or -not $commit) {
+        throw 'Could not record the source Git commit for the Android artifact.'
+    }
+    $changes = & git -C $repoRoot status --porcelain --untracked-files=normal
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not record whether the Android artifact source tree was dirty.'
+    }
+    return [pscustomobject]@{ Commit = $commit.Trim(); Dirty = [bool]$changes }
+}
+
 function Publish-VerifiedReleaseApk {
     param(
         [Parameter(Mandatory)][string]$Target,
-        [Parameter(Mandatory)][string]$ExpectedCertificateSha256
+        [Parameter(Mandatory)][string]$ExpectedCertificateSha256,
+        [Parameter(Mandatory)][pscustomobject]$BuildSource
     )
 
     $outputRoot = Join-Path $repoRoot 'src-tauri\gen\android\app\build\outputs\apk'
@@ -131,10 +144,10 @@ function Publish-VerifiedReleaseApk {
         throw 'The retained APK certificate does not match the persistent Aerowave release key.'
     }
     $apkSha256 = (Get-FileHash -LiteralPath $retainedApk -Algorithm SHA256).Hash.ToUpperInvariant()
-    $gitCommit = (& git -C $repoRoot rev-parse HEAD).Trim()
-    if ($LASTEXITCODE -ne 0) { throw 'Could not record the source Git commit for the Android artifact.' }
-    $sourceDirty = [bool]((& git -C $repoRoot status --porcelain --untracked-files=normal) | Select-Object -First 1)
-    if ($LASTEXITCODE -ne 0) { throw 'Could not record whether the Android artifact source tree was dirty.' }
+    $currentSource = Get-AndroidBuildSource
+    if ($currentSource.Commit -ne $BuildSource.Commit) {
+        throw "Source HEAD changed from $($BuildSource.Commit) to $($currentSource.Commit) during the build. The APK was retained without a validation receipt: $retainedApk"
+    }
     $artifactManifest = [ordered]@{
         schemaVersion = 1
         applicationId = [string]$metadata.applicationId
@@ -146,8 +159,8 @@ function Publish-VerifiedReleaseApk {
         apkSha256 = $apkSha256
         certificateSha256 = $certificateSha256
         verifiedBy = 'apksigner verify --verbose --print-certs'
-        sourceCommit = $gitCommit
-        sourceDirty = $sourceDirty
+        sourceCommit = $BuildSource.Commit
+        sourceDirty = $BuildSource.Dirty -or $currentSource.Dirty
         createdUtc = [DateTime]::UtcNow.ToString('o')
     } | ConvertTo-Json
     $artifactManifestPath = Join-Path $retainedDirectory 'manifest.json'
@@ -203,6 +216,7 @@ try {
             $gradleOptions = @($env:GRADLE_OPTS, '-Dorg.gradle.daemon=false') |
                 Where-Object { $_ } |
                 Join-String -Separator ' '
+            $buildSource = Get-AndroidBuildSource
             Invoke-AerowaveWithEnvironment -Variables @{
                 AEROWAVE_ANDROID_KEYSTORE_FILE = $signing.KeyStore
                 AEROWAVE_ANDROID_STORE_PASSWORD = $signing.Password
@@ -213,7 +227,8 @@ try {
                 & npx.cmd @buildArgs
                 if ($LASTEXITCODE -ne 0) { throw "Android release build failed with exit code $LASTEXITCODE" }
             }
-            Publish-VerifiedReleaseApk -Target $Target -ExpectedCertificateSha256 $signing.CertificateSha256
+            Publish-VerifiedReleaseApk -Target $Target -ExpectedCertificateSha256 $signing.CertificateSha256 `
+                -BuildSource $buildSource
         } finally {
             $signing = $null
         }

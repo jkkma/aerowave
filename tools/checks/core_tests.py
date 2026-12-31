@@ -14,7 +14,8 @@ from paths import resolve_paths
 from process_tree import run_process
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
-CORE = ROOT / "src-tauri" / "core"
+WORKSPACE = ROOT / "src-tauri"
+CORE = WORKSPACE / "core"
 
 # rustup-gnu is installed through Scoop and is not always on PATH,
 # so fall back to where Scoop puts it.
@@ -38,8 +39,12 @@ def find_cargo():
 
 
 def touches_core(paths):
-    return any(path.is_relative_to(CORE) and
-               (path.suffix == ".rs" or path.name == "Cargo.toml") for path in paths)
+    workspace_inputs = {WORKSPACE / "Cargo.toml", WORKSPACE / "Cargo.lock"}
+    return any(
+        path in workspace_inputs
+        or (path.is_relative_to(CORE) and (path.suffix == ".rs" or path.name == "Cargo.toml"))
+        for path in paths
+    )
 
 
 def main(argv=None):
@@ -73,7 +78,7 @@ def main(argv=None):
     try:
         result = run_process(
             [cargo, "test", "--locked", "-p", "aerowave-core"],
-            cwd=ROOT / "src-tauri",
+            cwd=WORKSPACE,
             env=env,
             timeout=170,
         )

@@ -7,16 +7,26 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.system.Os
+import android.system.OsConstants
 import androidx.activity.result.ActivityResult
 import app.tauri.plugin.Invoke
+import java.io.File
+import java.io.OutputStream
+import java.io.OutputStreamWriter
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.util.concurrent.Executors
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 internal object BackupDocuments {
   const val MAX_BYTES = 2 * 1024 * 1024
+  private val recoveryName = Regex("aerowave\\.before-restore-raw-[0-9]{8}-[0-9]{6}-[0-9]{1,2}\\.json")
   private val worker = Executors.newSingleThreadExecutor { task ->
     Thread(task, "aerowave-backup-documents").apply { isDaemon = true }
   }
@@ -28,10 +38,12 @@ internal object BackupDocuments {
     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
   }
 
-  fun createIntent(): Intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+  fun createIntent(
+    name: String = "Aerowave-backup.json", mediaType: String = "application/json",
+  ): Intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
     addCategory(Intent.CATEGORY_OPENABLE)
-    type = "application/json"
-    putExtra(Intent.EXTRA_TITLE, "Aerowave-backup.json")
+    type = mediaType
+    putExtra(Intent.EXTRA_TITLE, name)
     addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
   }
 
@@ -51,11 +63,100 @@ internal object BackupDocuments {
   }
 
   fun writeResult(context: Context, invoke: Invoke, result: ActivityResult, content: String) {
+    writeSelection(context, invoke, result) { it.write(encodeUtf8(content)) }
+  }
+
+  fun writeRecoveryResult(context: Context, invoke: Invoke, result: ActivityResult, name: String) {
+    writeSelection(context, invoke, result) { output ->
+      val setup = recoverySource(context, name)
+      val native = nativeRecoverySource(setup)
+      if (native == null) {
+        setup.inputStream().use { it.copyTo(output) }
+      } else {
+        ZipOutputStream(output).use { zip ->
+          copyEntry(zip, "setup.json", setup)
+          copyEntry(zip, "android-alarms-original.json", native)
+        }
+      }
+    }
+  }
+
+  fun recoveryIntent(context: Context, name: String): Intent {
+    val setup = recoverySource(context, name)
+    return if (nativeRecoverySource(setup) == null) createIntent(setup.name)
+    else createIntent(setup.nameWithoutExtension + ".zip", "application/zip")
+  }
+
+  fun preserveNativeRecovery(
+    context: Context, name: String, raw: String, syncDirectory: (File) -> Unit = ::syncRecoveryDirectory,
+  ) {
+    val setup = recoverySource(context, name)
+    val directory = checkNotNull(setup.parentFile)
+    val archive = nativeRecoveryPath(setup)
+    val staged = File.createTempFile(".aerowave-alarms-", ".tmp", directory)
+    var published = false
+    try {
+      val encoder = StandardCharsets.UTF_8.newEncoder()
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
+      OutputStreamWriter(staged.outputStream(), encoder).use { writer ->
+        var offset = 0
+        while (offset < raw.length) {
+          val count = minOf(8192, raw.length - offset)
+          writer.write(raw, offset, count)
+          offset += count
+        }
+      }
+      RandomAccessFile(staged, "rw").use { it.fd.sync() }
+      Files.createLink(archive.toPath(), staged.toPath())
+      published = true
+      syncDirectory(directory)
+    } catch (error: Exception) {
+      if (published) archive.delete()
+      throw error
+    } finally {
+      staged.delete()
+    }
+  }
+
+  private fun syncRecoveryDirectory(directory: File) {
+    val fd = Os.open(directory.path, OsConstants.O_RDONLY, 0)
+    try { Os.fsync(fd) } finally { Os.close(fd) }
+  }
+
+  private fun recoverySource(context: Context, name: String): File =
+    recoverySource(File(context.applicationInfo.dataDir), name)
+
+  internal fun recoverySource(directory: File, name: String): File {
+    require(recoveryName.matches(name)) { "Invalid recovery file name" }
+    val file = File(directory.canonicalFile, name)
+    require(file.canonicalFile == file && file.isFile) { "Recovery copy is unavailable" }
+    return file
+  }
+
+  private fun nativeRecoveryPath(setup: File): File =
+    File(setup.parentFile, setup.name + ".android-alarms-original")
+
+  private fun nativeRecoverySource(setup: File): File? {
+    val file = nativeRecoveryPath(setup)
+    if (!file.exists()) return null
+    require(file.canonicalFile == file && file.isFile) { "Native alarm recovery copy is unavailable" }
+    return file
+  }
+
+  private fun copyEntry(zip: ZipOutputStream, name: String, source: File) {
+    zip.putNextEntry(ZipEntry(name))
+    source.inputStream().use { it.copyTo(zip) }
+    zip.closeEntry()
+  }
+
+  private fun writeSelection(
+    context: Context, invoke: Invoke, result: ActivityResult, write: (OutputStream) -> Unit,
+  ) {
     val uri = selectedUri(invoke, result, Intent.FLAG_GRANT_WRITE_URI_PERMISSION) ?: return
     worker.execute {
       try {
-        val bytes = encodeUtf8(content)
-        context.contentResolver.openOutputStream(uri, "wt")?.use { it.write(bytes) }
+        context.contentResolver.openOutputStream(uri, "wt")?.use(write)
           ?: throw IllegalStateException("Android could not write the selected backup")
         val name = runCatching { displayName(context, uri) }.getOrNull() ?: uri.toString()
         main.post { invoke.resolveObject(name) }

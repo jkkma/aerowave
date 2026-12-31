@@ -32,6 +32,8 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tokio",
  "walkdir",
+ "webkit2gtk",
+ "webview2-com",
  "windows-sys 0.61.2",
  "winreg 0.55.0",
 ]
@@ -50,6 +52,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "unicode-normalization",
  "url",
 ]

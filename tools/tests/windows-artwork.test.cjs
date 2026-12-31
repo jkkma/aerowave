@@ -11,6 +11,10 @@ const station = {
   favorite: true,
 };
 
+const pngSignature = "data:image/png;base64,iVBORw0KGgo=";
+const truncatedPng = "data:image/png;base64,iVBORw0KGgoAAAA=";
+const validCover = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQI12P4z8DwHwAFAAH/cpxSZwAAAABJRU5ErkJggg==";
+
 function artworkHarness(invoke, { width = 32, height = 32, platform = "Win32" } = {}) {
   const h = createHarness({ invoke, navigator: { platform, mediaSession: {} } });
   h.context.window.MediaMetadata = class { constructor(metadata) { Object.assign(this, metadata); } };
@@ -47,6 +51,55 @@ function artworkHarness(invoke, { width = 32, height = 32, platform = "Win32" } 
   };
   return h;
 }
+
+for (const [name, candidates, expectedAttempts, expectedArtwork] of [
+  ["tries the back cover after a corrupt front", [pngSignature, validCover], [pngSignature, validCover], picture],
+  ["keeps a valid front cover", [validCover, pngSignature], [validCover], picture],
+  ["clears a track with no decodable covers", [pngSignature, truncatedPng], [pngSignature, truncatedPng], null],
+]) {
+  test(`local artwork ${name}`, async () => {
+    const attempts = [];
+    const h = artworkHarness(command => command === "track_artwork" ? candidates : undefined);
+    h.context.Image = class {
+      naturalWidth = 1;
+      naturalHeight = 1;
+      async decode() {
+        attempts.push(this.src);
+        if (this.src !== validCover) throw new Error("Image decode failed");
+      }
+    };
+    h.evaluate(`player.source = { kind: 'folder', path: '/music/cover.mp3' }; showOrbArt(player.source, 'old')`);
+    await h.evaluate("setOrbArt(player.source)");
+
+    assert.equal(h.calls.find(call => call.command === "track_artwork").args.path, "/music/cover.mp3");
+    assert.deepEqual(attempts, expectedAttempts);
+    assert.equal(h.evaluate("player.artwork"), expectedArtwork);
+    assert.equal(h.evaluate("trackArt.size"), expectedArtwork ? 1 : 0);
+  });
+}
+
+test("local artwork stops trying covers after changing tracks during a failed decode", async () => {
+  const decode = deferred();
+  const attempts = [];
+  const h = artworkHarness((command, args) => {
+    if (command === "track_artwork") return args.path.endsWith("old.mp3") ? [pngSignature, validCover] : [];
+  });
+  h.context.Image = class {
+    decode() {
+      attempts.push(this.src);
+      return decode.promise;
+    }
+  };
+  const pending = h.evaluate("player.source = { kind: 'folder', path: '/music/old.mp3' }; setOrbArt(player.source)");
+  await flush();
+  await h.evaluate("player.source = { kind: 'folder', path: '/music/new.mp3' }; setOrbArt(player.source)");
+  decode.reject(new Error("Image decode failed"));
+  await pending;
+
+  assert.deepEqual(attempts, [pngSignature]);
+  assert.equal(h.evaluate("player.artwork"), null);
+  assert.equal(h.evaluate("trackArt.size"), 0);
+});
 
 test("Windows All, Favorites and Recent paint only visible artwork and retain their play button", async () => {
   const h = artworkHarness(command => command === "station_logo" ? picture : undefined);

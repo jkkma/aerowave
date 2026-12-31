@@ -46,6 +46,34 @@ fn permission_snapshot_survives_the_production_bridge_model() {
 }
 
 #[test]
+fn alarm_storage_read_health_preserves_legacy_and_explicit_results() {
+    let mut native = native_state(&json!({
+        "exact": "granted",
+        "notifications": "granted",
+        "fullScreen": "notRequired",
+        "batteryOptimized": false
+    }));
+    native["error"] = json!("Timer warning");
+    let bridged: AlarmState = serde_json::from_value(native.clone()).unwrap();
+    assert!(!bridged.saved_alarms_unreadable());
+
+    native["initialized"] = json!(false);
+    native["error"] = json!("Saved alarm data could not be read");
+    let bridged: AlarmState = serde_json::from_value(native.clone()).unwrap();
+    assert!(bridged.saved_alarms_unreadable());
+
+    for unreadable in [false, true] {
+        native["storageUnreadable"] = json!(unreadable);
+        let bridged: AlarmState = serde_json::from_value(native.clone()).unwrap();
+        assert_eq!(bridged.saved_alarms_unreadable(), unreadable);
+        assert_eq!(
+            serde_json::to_value(bridged).unwrap()["storageUnreadable"],
+            unreadable
+        );
+    }
+}
+
+#[test]
 fn older_permission_snapshot_keeps_unavailable_checks_unknown() {
     let older = native_state(&json!({
         "exact": "granted",

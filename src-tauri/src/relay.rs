@@ -59,7 +59,6 @@ pub struct Relay {
 #[derive(Clone)]
 struct FileRoute {
     file: Arc<std::fs::File>,
-    length: u64,
     content_type: &'static str,
 }
 
@@ -338,8 +337,7 @@ impl Relay {
             .ok_or_else(|| "that file is not a supported audio format".to_string())?;
         let file =
             std::fs::File::open(path).map_err(|e| format!("could not open audio file: {e}"))?;
-        let metadata = file.metadata().map_err(|e| e.to_string())?;
-        if !metadata.is_file() {
+        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
             return Err("the audio source is not a regular file".to_string());
         }
         let token = token();
@@ -348,7 +346,6 @@ impl Relay {
             token.clone(),
             FileRoute {
                 file: Arc::new(file),
-                length: metadata.len(),
                 content_type,
             },
         );
@@ -366,7 +363,7 @@ impl Relay {
     #[cfg(target_os = "linux")]
     async fn serve_file(
         &self,
-        socket: &mut TcpStream,
+        socket: &mut (impl AsyncWrite + Unpin),
         request: &local_media::Request,
     ) -> std::io::Result<()> {
         use std::os::unix::fs::FileExt;
@@ -380,19 +377,24 @@ impl Relay {
         let Some(source) = source else {
             return reply(socket, "404 Not Found").await;
         };
+        // The retained file can be edited in place after route registration.
+        let file = source.file.clone();
+        let file_length = tokio::task::spawn_blocking(move || file.metadata().map(|m| m.len()))
+            .await
+            .map_err(io::Error::other)??;
         let (status, mut offset, length, content_range) = match local_media::byte_range(
             request.range.as_deref(),
-            source.length,
+            file_length,
         ) {
-            local_media::ByteRange::Full => ("200 OK", 0, source.length, String::new()),
+            local_media::ByteRange::Full => ("200 OK", 0, file_length, String::new()),
             local_media::ByteRange::Partial { start, end } => (
                 "206 Partial Content",
                 start,
                 end - start + 1,
-                format!("Content-Range: bytes {start}-{end}/{}\r\n", source.length),
+                format!("Content-Range: bytes {start}-{end}/{file_length}\r\n"),
             ),
             local_media::ByteRange::Unsatisfiable => {
-                let head = format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", source.length);
+                let head = format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{file_length}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 return socket.write_all(head.as_bytes()).await;
             }
         };
@@ -416,7 +418,10 @@ impl Relay {
             .await
             .map_err(std::io::Error::other)??;
             if chunk.is_empty() {
-                break;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the audio file shrank while being served",
+                ));
             }
             tokio::time::timeout(RELAY_READ_TIMEOUT, socket.write_all(&chunk)).await??;
             offset += chunk.len() as u64;
@@ -756,5 +761,134 @@ mod tests {
         for (pair, multiplier) in attempts.windows(2).zip([1, 2, 4]) {
             assert!(pair[1] - pair[0] >= ACCEPT_RETRY_MIN * multiplier);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod file_tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct MediaFile(PathBuf);
+
+    impl MediaFile {
+        fn new(bytes: &[u8]) -> Self {
+            let path = std::env::temp_dir().join(format!("aerowave-{}.mp3", token()));
+            let mut file = std::fs::File::create_new(&path).unwrap();
+            file.write_all(bytes).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for MediaFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    async fn request_file(url: &str, range: Option<&str>) -> (String, Vec<u8>) {
+        let url = reqwest::Url::parse(url).unwrap();
+        let mut socket = TcpStream::connect(("127.0.0.1", url.port().unwrap()))
+            .await
+            .unwrap();
+        let range = range.map_or_else(String::new, |value| format!("Range: {value}\r\n"));
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n{range}\r\n",
+            url.path()
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), socket.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        let head_end = response
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let body = response.split_off(head_end);
+        (String::from_utf8(response).unwrap(), body)
+    }
+
+    #[tokio::test]
+    async fn file_ranges_follow_in_place_edits_and_keep_the_original_descriptor() {
+        let media = MediaFile::new(b"0123456789ABCDEF");
+        let relay = Relay::start(Arc::new(|_| {})).await.unwrap();
+        let url = relay.route_file(&media.0).unwrap();
+        let (head, body) = request_file(&url, Some("bytes=6-15")).await;
+        assert!(head.contains("Content-Range: bytes 6-15/16\r\n"), "{head}");
+        assert_eq!(body, b"6789ABCDEF");
+
+        let original = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&media.0)
+            .unwrap();
+        original.set_len(8).unwrap();
+        let ((head, body), (_, leading_bytes)) = tokio::join!(
+            request_file(&url, Some("bytes=6-15")),
+            request_file(&url, Some("bytes=0-2")),
+        );
+        assert!(head.starts_with("HTTP/1.1 206 "), "{head}");
+        assert!(head.contains("Content-Range: bytes 6-7/8\r\n"), "{head}");
+        assert!(head.contains("Content-Length: 2\r\n"), "{head}");
+        assert_eq!(body, b"67");
+        assert_eq!(leading_bytes, b"012");
+
+        let (head, body) = request_file(&url, Some("bytes=10-15")).await;
+        assert!(head.starts_with("HTTP/1.1 416 "), "{head}");
+        assert!(head.contains("Content-Range: bytes */8\r\n"), "{head}");
+        assert!(body.is_empty());
+
+        let replacement = MediaFile::new(b"replacement");
+        std::fs::rename(&replacement.0, &media.0).unwrap();
+        original.set_len(10).unwrap();
+        let (head, body) = request_file(&url, None).await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        assert!(head.contains("Content-Length: 10\r\n"), "{head}");
+        assert_eq!(body, b"01234567\0\0");
+    }
+
+    struct TruncateOnWrite(std::fs::File);
+
+    impl AsyncWrite for TruncateOnWrite {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(self.0.set_len(0).map(|()| bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn truncation_after_range_headers_reports_unexpected_eof() {
+        let media = MediaFile::new(b"0123456789ABCDEF");
+        let relay = Relay::start(Arc::new(|_| {})).await.unwrap();
+        let url = relay.route_file(&media.0).unwrap();
+        let mut writer = TruncateOnWrite(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&media.0)
+                .unwrap(),
+        );
+        let request = local_media::Request {
+            token: url.rsplit('/').next().unwrap().to_owned(),
+            kind: local_media::RequestKind::File,
+            range: Some("bytes=6-15".into()),
+        };
+        let error = relay.serve_file(&mut writer, &request).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

@@ -27,6 +27,8 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 #[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 #[cfg(desktop)]
+use tauri::webview::{PageLoadEvent, PageLoadPayload};
+#[cfg(desktop)]
 use tauri::WindowEvent;
 use tauri::{AppHandle, Emitter, Manager, State};
 #[cfg(all(desktop, not(windows)))]
@@ -47,6 +49,9 @@ use store::{Alarm, AppData, Settings, Station, Store};
 pub struct AppState {
     pub emergency_tone: emergency_tone::EmergencyTone,
     pub store: Store,
+    /// Whether `store` opened its file in the `data` folder beside the app.
+    /// Fixed at startup, like the store's path.
+    pub portable: bool,
     pub window_actions: Mutex<WindowActionRequests>,
     pub sched: Mutex<scheduler::SchedState>,
     /// Serialize alarm/settings changes with the final wake refresh before
@@ -410,9 +415,7 @@ mod logon {
         let (Some(entry), Ok(exe)) = (entry(), std::env::current_exe()) else {
             return false;
         };
-        entry
-            .to_lowercase()
-            .contains(&exe.to_string_lossy().to_lowercase())
+        aerowave_core::settings::autostart_command_runs(&entry, &exe.to_string_lossy())
     }
 }
 
@@ -825,7 +828,7 @@ fn local_file_url(_path: &str) -> Option<String> {
 /// Metadata parsing does blocking file I/O, so keep it off the async runtime.
 #[tauri::command]
 #[cfg(desktop)]
-async fn track_artwork(app: AppHandle, path: String) -> Result<Option<String>, String> {
+async fn track_artwork(app: AppHandle, path: String) -> Result<Vec<String>, String> {
     if !app.asset_protocol_scope().is_allowed(&path) {
         return Err("audio file has not been granted access".to_string());
     }
@@ -844,8 +847,8 @@ async fn track_artwork(app: AppHandle, path: String) -> Result<Option<String>, S
 
 #[tauri::command]
 #[cfg(mobile)]
-fn track_artwork(_path: &str) -> Option<String> {
-    None
+fn track_artwork(_path: &str) -> Vec<String> {
+    Vec::new()
 }
 
 #[tauri::command]
@@ -1341,7 +1344,7 @@ fn surface(app: &AppHandle) {
 fn config_location(state: &AppState) -> ConfigLocation {
     ConfigLocation {
         path: state.store.path().to_string_lossy().to_string(),
-        portable: store::portable_data_dir().is_some(),
+        portable: state.portable,
         load_error: state.store.load_error(),
     }
 }
@@ -1523,9 +1526,12 @@ fn setup_app(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle();
     let store = Store::load(handle);
+    let portable = std::env::current_exe()
+        .is_ok_and(|exe| aerowave_core::settings::settings_are_portable(store.path(), &exe));
     app.manage(AppState {
         emergency_tone: emergency_tone::EmergencyTone::new(),
         store,
+        portable,
         window_actions: Mutex::new(WindowActionRequests::default()),
         sched: Mutex::new(scheduler::SchedState::default()),
         power_updates: Mutex::new(()),
@@ -1549,6 +1555,11 @@ fn setup_desktop(app: &tauri::App) -> tauri::Result<()> {
     let handle = app.handle();
     #[cfg(desktop)]
     build_tray(handle)?;
+
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = watch_page_process(&window);
+    }
 
     // A portable copy that has been moved, or reinstalled to a new
     // versioned directory, leaves a logon entry pointing at a path
@@ -1614,6 +1625,82 @@ fn handle_window_event(window: &tauri::Window, event: &WindowEvent) {
     }
 }
 
+/// Release a close or quit whose page can no longer finish saving.
+#[cfg(desktop)]
+fn main_page_lost(app: &AppHandle) {
+    // The first page can start loading before setup has managed the state.
+    if let Some(state) = app.try_state::<AppState>() {
+        state.window_actions.lock().unwrap().page_lost();
+    }
+}
+
+#[cfg(desktop)]
+fn handle_page_load(webview: &tauri::Webview, payload: &PageLoadPayload<'_>) {
+    // `Started` means a new document has already replaced the old page.
+    if webview.label() == "main" && payload.event() == PageLoadEvent::Started {
+        main_page_lost(webview.app_handle());
+    }
+}
+
+/// A crashed page may never load another document, so watch its process too.
+/// Tauri reloads a crashed page on macOS, where `handle_page_load` is enough.
+#[cfg(windows)]
+fn watch_page_process(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+    };
+
+    let app = window.app_handle().clone();
+    window.with_webview(move |webview| {
+        let handler =
+            webview2_com::ProcessFailedEventHandler::create(Box::new(move |_, failure| {
+                let Some(failure) = failure else {
+                    return Ok(());
+                };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                // SAFETY: WebView2 keeps the event arguments alive for this call,
+                // and `kind` is a live local for it to write to.
+                unsafe { failure.ProcessFailedKind(&raw mut kind)? };
+                // The page survives a frame, GPU or utility failure, and an
+                // unresponsive page may only be busy saving.
+                if matches!(
+                    kind,
+                    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                        | COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+                ) {
+                    main_page_lost(&app);
+                }
+                Ok(())
+            }));
+        let mut token = 0;
+        // SAFETY: Tauri runs this on the UI thread that owns the live controller.
+        // WebView2 keeps its own reference to the handler.
+        let watching = unsafe {
+            webview
+                .controller()
+                .CoreWebView2()
+                .and_then(|core| core.add_ProcessFailed(&handler, &raw mut token))
+        };
+        if let Err(error) = watching {
+            eprintln!("aerowave: cannot watch for a crashed page: {error}");
+        }
+    })
+}
+
+/// See the Windows version. WebKitGTK reports only the page's own process here.
+#[cfg(target_os = "linux")]
+fn watch_page_process(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    use webkit2gtk::WebViewExt;
+
+    let app = window.app_handle().clone();
+    window.with_webview(move |webview| {
+        webview
+            .inner()
+            .connect_web_process_terminated(move |_, _| main_page_lost(&app));
+    })
+}
+
 fn platform_builder() -> tauri::Builder<tauri::Wry> {
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
@@ -1623,6 +1710,7 @@ fn platform_builder() -> tauri::Builder<tauri::Wry> {
             surface(app);
         }))
         .on_window_event(handle_window_event)
+        .on_page_load(handle_page_load)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,

@@ -216,7 +216,10 @@ function createHarness(options = {}) {
         if (!listeners.has(name)) listeners.set(name, []);
         listeners.get(name).push(handler);
       } },
-      window: { getCurrentWindow: () => ({}) },
+      window: { getCurrentWindow: () => options.appWindow || {
+        isMaximized: async () => false,
+        onResized: async () => () => {},
+      } },
     } }),
     setTimeout: (fn, ms) => setTimer(fn, ms, false), clearTimeout: (id) => timers.delete(id),
     setInterval: (fn, ms) => setTimer(fn, ms, true), clearInterval: (id) => timers.delete(id),

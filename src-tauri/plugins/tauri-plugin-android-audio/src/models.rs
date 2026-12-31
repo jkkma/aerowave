@@ -381,4 +381,14 @@ pub struct AlarmState {
     #[serde(default)]
     pub audio: Option<AlarmAudioReadiness>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_unreadable: Option<bool>,
+}
+
+impl AlarmState {
+    #[must_use]
+    pub fn saved_alarms_unreadable(&self) -> bool {
+        self.storage_unreadable
+            .unwrap_or(!self.initialized && self.error.is_some())
+    }
 }

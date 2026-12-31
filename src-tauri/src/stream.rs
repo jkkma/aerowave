@@ -494,19 +494,15 @@ async fn station_response(
         if !is_redirect(status) {
             let message = format!("HTTP {status} from {}", without_userinfo(&current));
             #[cfg(windows)]
-            {
-                // A parsed HTTP response has no legacy ICY status line to recover.
-                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    let retry_after = response
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|value| value.to_str().ok());
-                    station_cooldown(&current, Some(station_retry_after(retry_after)));
-                }
-                return Err(ResolveError::refused(message));
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok());
+                station_cooldown(&current, Some(station_retry_after(retry_after)));
             }
-            #[cfg(not(windows))]
-            return Err(ResolveError::new(message, current.as_str()));
+            // A parsed HTTP response has no legacy ICY status line to recover.
+            return Err(ResolveError::refused(message));
         }
         if redirects == MAX_REDIRECTS {
             return Err(ResolveError::refused("too many station redirects"));
@@ -1708,5 +1704,80 @@ mod tests {
             .unwrap();
         assert!(info.direct_fallback_allowed);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn parsed_http_errors_skip_raw_retry_but_allow_a_legacy_icy_alternate() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let playlist = format!("{origin}/busy\n{origin}/missing\n{origin}/redirected\n");
+        let (hits, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while head_end(&request).is_none() {
+                    let mut buf = [0; 1024];
+                    let read = socket.read(&mut buf).await.unwrap();
+                    assert!(read > 0, "fixture received an incomplete request");
+                    request.extend_from_slice(&buf[..read]);
+                }
+                let head = String::from_utf8(request).unwrap();
+                let mut parts = head.split_ascii_whitespace();
+                assert_eq!(parts.next(), Some("GET"));
+                let path = parts.next().unwrap();
+                let protocol = parts.next().unwrap();
+                hits.send((path.to_owned(), protocol.to_owned())).unwrap();
+                let reply = match path {
+                    "/solo-busy" | "/busy" => {
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                    }
+                    "/solo-missing" | "/missing" => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                    }
+                    "/list.m3u" => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{playlist}",
+                        playlist.len()
+                    ),
+                    "/redirected" => "HTTP/1.1 302 Found\r\nLocation: /legacy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                    "/legacy" => "ICY 200 OK\r\nContent-Type: audio/mpeg\r\n\r\nsong".into(),
+                    _ => panic!("unexpected fixture request: {path}"),
+                };
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        for (path, code) in [("/solo-busy", "429"), ("/solo-missing", "404")] {
+            let result = probe(&format!("{origin}{path}"), false, false).await;
+            let error = result.expect_err("the broadcaster sent an HTTP error");
+            assert!(error.contains(code), "{error}");
+            assert_eq!(
+                requests.try_recv().unwrap(),
+                (path.into(), "HTTP/1.1".into())
+            );
+            assert!(
+                requests.try_recv().is_err(),
+                "sent a second request to {path}"
+            );
+        }
+
+        let info = probe(&format!("{origin}/list.m3u"), false, false)
+            .await
+            .unwrap();
+        assert_eq!(info.url, format!("{origin}/legacy"));
+        assert_eq!(info.content_type.as_deref(), Some("audio/mpeg"));
+        let requests: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+        assert_eq!(
+            requests,
+            [
+                ("/list.m3u".into(), "HTTP/1.1".into()),
+                ("/busy".into(), "HTTP/1.1".into()),
+                ("/missing".into(), "HTTP/1.1".into()),
+                ("/redirected".into(), "HTTP/1.1".into()),
+                ("/legacy".into(), "HTTP/1.1".into()),
+                ("/legacy".into(), "HTTP/1.0".into()),
+            ]
+        );
+        server.abort();
     }
 }

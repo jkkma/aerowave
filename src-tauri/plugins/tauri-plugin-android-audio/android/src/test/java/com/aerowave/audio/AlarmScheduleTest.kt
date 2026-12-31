@@ -84,6 +84,27 @@ class AlarmScheduleTest {
   }
 
   @Test
+  fun failedStartBackoffAlwaysLeavesTimeForDeliveryAndTerminates() {
+    val now = 1_000_000L
+    for (remaining in listOf(-1L, 0L, 1L, 4_999L, 5_000L, 9_999L)) {
+      assertEquals(null, AlarmSchedule.deliveryRetryAt(now, now + remaining))
+    }
+    for (remaining in listOf(10_000L, 40_000L, 59_999L, 60_000L, 65_000L, AlarmSchedule.MISSED_WINDOW_MS)) {
+      val end = now + remaining
+      val first = AlarmSchedule.deliveryRetryAt(now, end)!!
+      assertEquals(minOf(now + 60_000L, end - 5_000L), first)
+      var attempt = now
+      while (true) {
+        val retry = AlarmSchedule.deliveryRetryAt(attempt, end) ?: break
+        assertTrue(retry - attempt >= 5_000L)
+        assertTrue(retry < end)
+        attempt = retry
+      }
+      assertTrue(end - attempt < 10_000L)
+    }
+  }
+
+  @Test
   fun occurrenceIdentitySeparatesRegularAndSnoozedDeliveries() {
     assertEquals("wake:123:scheduled", AlarmSchedule.occurrenceId("wake", 123, false))
     assertEquals("wake:123:snooze", AlarmSchedule.occurrenceId("wake", 123, true))

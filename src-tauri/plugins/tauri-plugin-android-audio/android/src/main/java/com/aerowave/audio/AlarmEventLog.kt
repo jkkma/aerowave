@@ -428,8 +428,10 @@ internal class AlarmLogStore(
   private fun readGeneration(file: File): Long? {
     if (!file.exists()) return null
     return runCatching {
-      val head = readBounded(file, 128).toString(Charsets.UTF_8).substringBefore('\n')
-      JSONObject(head).getLong("slotGeneration").takeIf { it > 0 }
+      val head = readBounded(file, 128).toString(Charsets.UTF_8)
+      val terminator = head.indexOf('\n')
+      check(terminator >= 0) { "Incomplete alarm log header" }
+      JSONObject(head.substring(0, terminator)).getLong("slotGeneration").takeIf { it > 0 }
     }.getOrElse { recovered = true; null }
   }
 

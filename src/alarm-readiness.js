@@ -1,12 +1,14 @@
 /* Read-only, on-demand checks. A successful inspection is never a wake test. */
 window.AlarmReadiness = {
-  create({ getContext, readNext, readPower, readAndroid, readConfig, readStorage, readFolder, localTime, formatWhen }) {
+  create({ getContext, readNext, readPower, readAndroid, readConfig, readStorage, readFolder, localTime, formatWhen, formatAlarmTime }) {
     const $ = id => document.querySelector("#readiness-" + id);
     const folderRequests = new Map();
     let generation = 0;
     let inspectedKey = null;
     let busy = false;
-    const key = () => JSON.stringify(getContext());
+    let listedAlarms = null;
+    let listedClock24h;
+    const key = (context = getContext()) => JSON.stringify(context);
     const describeError = error => String(error?.message || error);
     const bounded = (work, ms = 5000) => new Promise(resolve => {
       const timer = setTimeout(() => resolve({ error: "Check timed out. Try again." }), ms);
@@ -47,17 +49,23 @@ window.AlarmReadiness = {
       $("panel").setAttribute("aria-busy", String(on));
     };
     function invalidate() {
-      if (inspectedKey === null || inspectedKey === key()) return;
+      if (inspectedKey === null && !listedAlarms) return;
+      const context = getContext();
+      const clock24h = context.settings.clock24h !== false;
+      if (listedAlarms && listedClock24h !== clock24h) selectAlarms(listedAlarms, clock24h);
+      if (inspectedKey === null || inspectedKey === key(context)) return;
       generation++;
       inspectedKey = null;
       buttons(false);
       $("list").replaceChildren();
       $("summary").textContent = "Setup changed. Check again for current results.";
     }
-    function selectAlarms(alarms) {
+    function selectAlarms(alarms, clock24h) {
+      listedAlarms = alarms;
+      listedClock24h = clock24h;
       const selected = $("alarm").value || "";
       const options = [{ id: "", label: "Next scheduled alarm" }, ...alarms.map(alarm => ({
-        id: alarm.id, label: `${alarm.label || "Alarm"} · ${String(alarm.hour).padStart(2, "0")}:${String(alarm.minute).padStart(2, "0")}${alarm.enabled ? "" : " · off"}`,
+        id: alarm.id, label: `${alarm.label || "Alarm"} · ${formatAlarmTime(alarm.hour, alarm.minute)}${alarm.enabled ? "" : " · off"}`,
       }))];
       $("alarm").replaceChildren(...options.map(option => {
         const element = document.createElement("option");
@@ -137,7 +145,7 @@ window.AlarmReadiness = {
         const native = context.android ? schedule.value : null;
         const next = context.android ? native?.next : schedule.value;
         const alarms = context.android ? native?.alarms || context.alarms : context.alarms;
-        selectAlarms(alarms);
+        selectAlarms(alarms, context.settings.clock24h !== false);
         const chosen = $("alarm").value;
         const alarm = alarms.find(item => item.id === (chosen || next?.alarmId));
         const when = next?.atMs != null ? await bounded(() => localTime(next.atMs)) : {};

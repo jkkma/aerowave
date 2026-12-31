@@ -14,6 +14,7 @@ pub struct Request {
     pub id: u64,
     pub action: Action,
     acknowledged: bool,
+    page_lost: bool,
 }
 
 #[derive(Default)]
@@ -36,6 +37,7 @@ impl Requests {
             id: self.sequence,
             action,
             acknowledged: false,
+            page_lost: false,
         };
         self.pending = Some(request);
         Some(request)
@@ -43,7 +45,7 @@ impl Requests {
 
     pub fn acknowledge(&mut self, id: u64) -> bool {
         match self.pending.as_mut() {
-            Some(request) if request.id == id => {
+            Some(request) if request.id == id && !request.page_lost => {
                 request.acknowledged = true;
                 true
             }
@@ -67,6 +69,23 @@ impl Requests {
         }
         self.pending = None;
         Some(request.action)
+    }
+
+    /// The page that could answer the pending request is gone. Call this only
+    /// for a new document or a dead page process, never for a slow page.
+    pub fn page_lost(&mut self) {
+        let Some(request) = self.pending.as_mut() else {
+            return;
+        };
+        if request.acknowledged {
+            // No completion can follow. Leave the app open, since the save's
+            // result is unknown, and let the next Close or Quit start afresh.
+            self.pending = None;
+        } else {
+            // No page is left to answer this request, so its fallback still
+            // applies. A late reply from the old page must not cancel it.
+            request.page_lost = true;
+        }
     }
 }
 
@@ -120,5 +139,73 @@ mod tests {
         assert_eq!(requests.fallback(close.id), None);
         requests.acknowledge(quit.id);
         assert_eq!(requests.complete(quit.id, true), Some(Action::Quit));
+    }
+
+    #[test]
+    fn losing_a_page_that_acknowledged_quit_allows_a_fresh_request() {
+        for action in [Action::Quit, Action::Close] {
+            let mut requests = Requests::default();
+            let lost = requests.begin(Action::Quit).unwrap();
+            assert!(requests.acknowledge(lost.id));
+            requests.page_lost();
+            // The interrupted save must not turn into a quit by itself.
+            assert_eq!(requests.fallback(lost.id), None);
+
+            let retry = requests
+                .begin(action)
+                .expect("a lost page blocked the retry");
+            assert_ne!(lost.id, retry.id);
+            assert!(!requests.acknowledge(lost.id));
+            assert_eq!(requests.complete(lost.id, true), None);
+            assert!(requests.acknowledge(retry.id));
+            assert_eq!(requests.complete(lost.id, true), None);
+            assert_eq!(requests.fallback(lost.id), None);
+            assert_eq!(requests.complete(retry.id, true), Some(action));
+        }
+    }
+
+    #[test]
+    fn a_slow_live_page_keeps_the_quit_it_acknowledged() {
+        let mut requests = Requests::default();
+        // The first document load has no request to release.
+        requests.page_lost();
+        let quit = requests.begin(Action::Quit).unwrap();
+        assert!(requests.acknowledge(quit.id));
+        assert_eq!(requests.fallback(quit.id), None);
+        assert!(requests.begin(Action::Quit).is_none());
+        assert!(requests.begin(Action::Close).is_none());
+        assert_eq!(requests.complete(quit.id, true), Some(Action::Quit));
+    }
+
+    #[test]
+    fn a_crashed_page_cannot_block_the_next_quit() {
+        for action in [Action::Quit, Action::Close] {
+            let mut requests = Requests::default();
+            let lost = requests.begin(action).unwrap();
+            assert!(requests.acknowledge(lost.id));
+            // The process dies, then WebView2 may also load an error page.
+            requests.page_lost();
+            requests.page_lost();
+
+            // No page answers the retry, so its fallback acts exactly once.
+            let retry = requests
+                .begin(Action::Quit)
+                .expect("a dead page blocked Quit");
+            requests.page_lost();
+            assert_eq!(requests.fallback(lost.id), None);
+            assert_eq!(requests.fallback(retry.id), Some(Action::Quit));
+            assert_eq!(requests.fallback(retry.id), None);
+            assert_eq!(requests.complete(retry.id, true), None);
+        }
+    }
+
+    #[test]
+    fn a_late_reply_from_a_lost_page_does_not_cancel_the_fallback() {
+        let mut requests = Requests::default();
+        let quit = requests.begin(Action::Quit).unwrap();
+        requests.page_lost();
+        assert!(!requests.acknowledge(quit.id));
+        assert_eq!(requests.complete(quit.id, true), None);
+        assert_eq!(requests.fallback(quit.id), Some(Action::Quit));
     }
 }

@@ -16,7 +16,7 @@ function Get-AerowaveWindow {
     [void][AwFind.Win]::SetProcessDPIAware()
     $pids = @(Get-Process aerowave -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
     if (-not $pids) { throw "aerowave is not running" }
-    $found = $null
+    $script:found = $null
     $cb = [AwFind.Win+EnumProc]{
         param($h, $l)
         $wpid = 0; [void][AwFind.Win]::GetWindowThreadProcessId($h, [ref]$wpid)

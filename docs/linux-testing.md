@@ -7,12 +7,13 @@ configuration remains in `tauri.conf.json`.
 ## Build and run
 
 Install the [Tauri Linux prerequisites](https://v2.tauri.app/start/prerequisites/#linux)
-and the audio plugins:
+and the audio dependencies. Rodio and CPAL need the ALSA development files at
+build time:
 
 ```bash
 sudo apt update
-sudo apt install build-essential curl wget file libxdo-dev libssl-dev \
-  libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+sudo apt install build-essential curl wget file pkg-config libxdo-dev libssl-dev \
+  libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev \
   gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
   gstreamer1.0-plugins-ugly gstreamer1.0-libav gvfs-backends
 ```
@@ -64,7 +65,7 @@ changes are respected too.
 
 ## Verification
 
-Run the [repository checks](checks.md), including core and frontend tests, then
+Run the [repository checks](automated-checks.md#focused-local-checks), including core and frontend tests, then
 verify behavior in the actual Linux window. The Windows playback measurements in
 the README are historical evidence for the relay design, not proof of Linux codec
 or media-key support.

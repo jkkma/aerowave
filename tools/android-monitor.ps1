@@ -576,6 +576,7 @@ try {
         $endedUtc = [DateTime]::UtcNow
         $hasReliabilityFailure = $counts.adbDisconnected -gt 0 -or
             $counts.appMissing -gt 0 -or
+            $counts.appRestarts -gt 0 -or
             $counts.mediaNotPlaying -gt 0 -or
             $counts.audioFlingerMissingWhilePlaying -gt 0 -or
             ($counts.comparablePositions -gt 0 -and $counts.positionAdvanced -lt $counts.comparablePositions)

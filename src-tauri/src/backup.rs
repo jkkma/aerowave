@@ -1,12 +1,8 @@
 //! User-visible backup I/O and the guarded restore boundary.
 
 use std::fs;
-#[cfg(desktop)]
-use std::fs::OpenOptions;
 use std::io::Read;
-#[cfg(desktop)]
-use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 #[cfg(desktop)]
@@ -15,7 +11,7 @@ use tauri::{AppHandle, Emitter};
 #[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
 
-use crate::store::{Alarm, AppData};
+use crate::store::{Alarm, AppData, RestoreCallbackError, Store};
 use crate::{scheduler, AppState, CommandApp};
 
 #[derive(Debug, Serialize)]
@@ -36,6 +32,8 @@ pub struct BackupRestoreResult {
     data: AppData,
     #[serde(skip_serializing_if = "Option::is_none")]
     raw_recovery_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unreadable_native_recovery: Option<bool>,
 }
 
 fn parsed(content: &str) -> Result<(AppData, Vec<String>), String> {
@@ -68,21 +66,34 @@ pub fn create_backup(
     alarms: Option<Vec<Alarm>>,
 ) -> Result<String, String> {
     let mut data = state.store.snapshot();
+    let native = tauri_plugin_android_audio::android_alarm_state(app)?;
+    if native.saved_alarms_unreadable() {
+        return Err(native
+            .error
+            .unwrap_or_else(|| "Saved Android alarms could not be read".into()));
+    }
     if let Some(alarms) = alarms {
         data.alarms = alarms;
     } else {
-        let native = tauri_plugin_android_audio::android_alarm_state(app)?;
         data.alarms = native
             .alarms
-            .into_iter()
-            .map(|a| {
-                serde_json::to_value(a)
-                    .and_then(serde_json::from_value)
-                    .map_err(|e| e.to_string())
-            })
+            .iter()
+            .map(android_backup_alarm)
             .collect::<Result<Vec<_>, _>>()?;
     }
     encode(&data)
+}
+
+#[cfg(mobile)]
+fn android_backup_alarm(
+    native: &tauri_plugin_android_audio::AlarmDefinition,
+) -> Result<Alarm, String> {
+    let mut alarm: Alarm = serde_json::to_value(native)
+        .and_then(serde_json::from_value)
+        .map_err(|e| e.to_string())?;
+    alarm.volume = aerowave_core::backup::android_backup_volume(alarm.volume)
+        .ok_or("Saved Android alarm volume is invalid")?;
+    Ok(alarm)
 }
 
 #[tauri::command]
@@ -149,26 +160,65 @@ pub async fn read_backup_file(app: AppHandle) -> Result<Option<String>, String> 
 /// Read the last recorded copy made by Restore. Older versions had no pointer,
 /// so retain a filename scan for those and for an unusable pointer.
 #[tauri::command]
-pub fn read_recovery_backup(state: &AppState) -> Result<Option<String>, String> {
+pub async fn read_recovery_backup(
+    app: AppHandle,
+    state: &AppState,
+) -> Result<Option<RecoveryBackup>, String> {
+    #[cfg(desktop)]
+    let _ = app;
     let dir = state
         .store
         .path()
         .parent()
-        .ok_or_else(|| "Could not locate the settings directory".to_string())?;
-    let pointer = dir.join("aerowave.latest-recovery");
-    if fs::symlink_metadata(&pointer).is_ok_and(|meta| meta.file_type().is_file()) {
-        if let Ok(file) = fs::File::open(&pointer) {
-            let mut bytes = Vec::new();
-            if file.take(129).read_to_end(&mut bytes).is_ok() && bytes.len() <= 128 {
-                if let Ok(target) = std::str::from_utf8(&bytes) {
-                    if let Some(name) = aerowave_core::backup::recovery_pointer_target(target) {
-                        if let Some(content) = read_valid_recovery(&dir.join(name))? {
-                            return Ok(Some(content));
-                        }
-                    }
-                }
-            }
+        .ok_or_else(|| "Could not locate the settings directory".to_string())?
+        .to_path_buf();
+    let recovery = tauri::async_runtime::spawn_blocking(move || find_recovery_backup(&dir))
+        .await
+        .map_err(|e| format!("Recovery reader stopped unexpectedly: {e}"))??;
+    match recovery {
+        None => Ok(None),
+        Some(RecoveryFile::Backup(content)) => Ok(Some(RecoveryBackup::Backup(content))),
+        #[cfg(desktop)]
+        Some(RecoveryFile::Raw(path)) => Err(format!(
+            "The previous setup could not be exported as a backup. The original settings were kept at {}.",
+            path.display()
+        )),
+        #[cfg(mobile)]
+        Some(RecoveryFile::Raw(path)) => {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("Recovery backup name is invalid")?;
+            let includes_unreadable_alarms = fs::symlink_metadata(path.with_extension("json.android-alarms-original"))
+                .is_ok_and(|meta| meta.file_type().is_file());
+            let raw_recovery_saved =
+                tauri_plugin_android_audio::save_android_recovery_file(&app, name).await?;
+            Ok(Some(RecoveryBackup::RawCopy { raw_recovery_saved, includes_unreadable_alarms }))
         }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub enum RecoveryBackup {
+    Backup(String),
+    #[cfg(mobile)]
+    RawCopy {
+        raw_recovery_saved: Option<String>,
+        includes_unreadable_alarms: bool,
+    },
+}
+
+enum RecoveryFile {
+    Backup(String),
+    Raw(PathBuf),
+}
+
+fn find_recovery_backup(dir: &Path) -> Result<Option<RecoveryFile>, String> {
+    if let Some(content) =
+        Store::latest_recovery_path(dir).and_then(|path| read_valid_recovery(&path))
+    {
+        return Ok(Some(content));
     }
     let mut copies = Vec::new();
     for entry in fs::read_dir(dir).map_err(|e| format!("Could not list recovery backups: {e}"))? {
@@ -190,16 +240,16 @@ pub fn read_recovery_backup(state: &AppState) -> Result<Option<String>, String> 
     }
     copies.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     for (_, _, path) in copies {
-        if let Some(content) = read_valid_recovery(&path)? {
+        if let Some(content) = read_valid_recovery(&path) {
             return Ok(Some(content));
         }
     }
     Ok(None)
 }
 
-fn read_valid_recovery(path: &Path) -> Result<Option<String>, String> {
+fn read_valid_recovery(path: &Path) -> Option<RecoveryFile> {
     if !fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()) {
-        return Ok(None);
+        return None;
     }
     if path
         .file_name()
@@ -207,11 +257,12 @@ fn read_valid_recovery(path: &Path) -> Result<Option<String>, String> {
         .and_then(aerowave_core::backup::raw_recovery_name)
         .is_some()
     {
-        return Err(format!("The previous setup could not be exported as a backup. The original settings were kept at {}.", path.display()));
+        return Some(RecoveryFile::Raw(path.to_path_buf()));
     }
-    Ok(read_backup_content(path)
+    read_backup_content(path)
         .ok()
-        .filter(|content| parsed(content).is_ok()))
+        .filter(|content| parsed(content).is_ok())
+        .map(RecoveryFile::Backup)
 }
 
 fn read_backup_content(path: &Path) -> Result<String, String> {
@@ -269,14 +320,13 @@ pub async fn save_backup_file(app: AppHandle, content: String) -> Result<Option<
 
 #[cfg(desktop)]
 fn write_backup_content(path: &Path, content: &str) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| format!("Could not create backup (choose a new file name): {e}"))?;
-    file.write_all(content.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|e| format!("Could not finish backup: {e}"))
+    aerowave_core::backup::write_new_backup(path, content.as_bytes()).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("Could not create backup (choose a new file name): {e}")
+        } else {
+            format!("Could not finish backup: {e}")
+        }
+    })
 }
 
 #[tauri::command]
@@ -294,27 +344,30 @@ pub fn restore_backup(
     #[cfg(mobile)]
     let native = tauri_plugin_android_audio::android_alarm_state(app)?;
     #[cfg(mobile)]
-    let recovery_alarms: Vec<Alarm> = native
-        .alarms
-        .iter()
-        .map(|a| {
-            serde_json::to_value(a)
-                .and_then(serde_json::from_value)
-                .map_err(|e| e.to_string())
-        })
-        .collect::<Result<_, _>>()?;
+    let native_unreadable = native.saved_alarms_unreadable();
+    #[cfg(mobile)]
+    let recovery_alarms = if native_unreadable {
+        None
+    } else {
+        Some(
+            native
+                .alarms
+                .iter()
+                .map(android_backup_alarm)
+                .collect::<Result<Vec<Alarm>, _>>()?,
+        )
+    };
     #[cfg(desktop)]
     let recovery_alarms = None;
-    #[cfg(mobile)]
-    let recovery_alarms = Some(recovery_alarms);
 
     let (restored, recovery_path) = state.store.restore_with(imported, recovery_alarms, |candidate, recovery_path| {
-        state.sched.lock().unwrap().ensure_restore_idle()?;
+        state.sched.lock().unwrap().ensure_restore_idle().map_err(RestoreCallbackError::Rejected)?;
         #[cfg(mobile)]
         {
             let alarms = candidate.alarms.iter().map(|a| {
                 serde_json::to_value(a).and_then(serde_json::from_value).map_err(|e| e.to_string())
-            }).collect::<Result<Vec<tauri_plugin_android_audio::AlarmDefinition>, _>>()?;
+            }).collect::<Result<Vec<tauri_plugin_android_audio::AlarmDefinition>, _>>()
+                .map_err(RestoreCallbackError::Rejected)?;
             let stations = candidate.stations.iter().map(|s| tauri_plugin_android_audio::AlarmStation {
                 id: s.id.clone(), name: s.name.clone(), url: s.url.clone(),
             }).collect();
@@ -322,10 +375,20 @@ pub fn restore_backup(
                 alarms: Some(alarms), expected_revision: Some(native.revision), stations,
                 backup_folder: candidate.settings.backup_folder.clone(),
             };
-            tauri_plugin_android_audio::restore_android_alarms(app, payload).map_err(|e| format!(
-                "Native alarms were not restored ({e}). Settings are unchanged. Recovery backup: {}",
-                recovery_path.display()
-            ))?;
+            let name = recovery_path.file_name().and_then(|name| name.to_str());
+            let archive_name = if native_unreadable {
+                Some(name.ok_or_else(|| RestoreCallbackError::Rejected("Invalid recovery file name".into()))?)
+            } else {
+                None
+            };
+            let rejection = tauri_plugin_android_audio::restore_android_backup_alarms(app, payload, archive_name)
+                .map_err(|e| RestoreCallbackError::Unknown(format!(
+                    "Could not confirm the Android alarm restore ({e}). Check your alarms before retrying. Recovery backup: {}",
+                    recovery_path.display()
+                )))?;
+            if let Some(reason) = rejection {
+                return Err(RestoreCallbackError::Rejected(format!("{reason}. Settings and alarms are unchanged.")));
+            }
         }
         #[cfg(desktop)]
         let _ = (candidate, recovery_path);
@@ -344,8 +407,13 @@ pub fn restore_backup(
         .and_then(|name| name.to_str())
         .and_then(aerowave_core::backup::raw_recovery_name)
         .map(|_| recovery_path.to_string_lossy().into_owned());
+    #[cfg(mobile)]
+    let unreadable_native_recovery = native_unreadable.then_some(true);
+    #[cfg(desktop)]
+    let unreadable_native_recovery = None;
     Ok(BackupRestoreResult {
         data: restored,
         raw_recovery_path,
+        unreadable_native_recovery,
     })
 }

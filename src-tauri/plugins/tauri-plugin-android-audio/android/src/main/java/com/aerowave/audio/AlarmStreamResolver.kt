@@ -27,6 +27,7 @@ internal object AlarmPlaylistParser {
     setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
   )
   private val asxIniReference = Regex("""^\s*ref\d*\s*=\s*(.+?)\s*$""", RegexOption.IGNORE_CASE)
+  private val xmlEntity = Regex("&(?:amp|quot|apos|lt|gt);", RegexOption.IGNORE_CASE)
 
   fun kind(url: String, contentType: String?): AlarmPlaylistKind {
     val mime = contentType.orEmpty().substringBefore(';').trim().lowercase(Locale.ROOT)
@@ -86,12 +87,16 @@ internal object AlarmPlaylistParser {
     return substring(0, at) to substring(at + 1)
   }
 
-  private fun decodeXmlEntities(value: String): String = value
-    .replace("&amp;", "&", ignoreCase = true)
-    .replace("&quot;", "\"", ignoreCase = true)
-    .replace("&apos;", "'", ignoreCase = true)
-    .replace("&lt;", "<", ignoreCase = true)
-    .replace("&gt;", ">", ignoreCase = true)
+  private fun decodeXmlEntities(value: String): String = xmlEntity.replace(value) {
+    when (it.value.lowercase(Locale.ROOT)) {
+      "&amp;" -> "&"
+      "&quot;" -> "\""
+      "&apos;" -> "'"
+      "&lt;" -> "<"
+      "&gt;" -> ">"
+      else -> it.value
+    }
+  }
 
   private const val MAX_CANDIDATES = 64
 }

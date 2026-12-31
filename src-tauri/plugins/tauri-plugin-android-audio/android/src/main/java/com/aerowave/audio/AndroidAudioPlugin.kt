@@ -110,10 +110,17 @@ class SyncAlarmsArgs {
   var expectedRevision: Long? = null
   lateinit var stationsJson: String
   var backupFolder: String? = null
+  var backupRestore: Boolean = false
+  var rawRecoveryName: String? = null
 }
+
+private class BackupRestoreRejected(cause: Exception) : Exception(cause.message, cause)
 
 @InvokeArg
 class SaveBackupFileArgs { lateinit var content: String }
+
+@InvokeArg
+class SaveRecoveryFileArgs { lateinit var name: String }
 
 @InvokeArg
 class AlarmIdArgs {
@@ -214,25 +221,11 @@ class AndroidAudioPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   private fun dispatchPlay(invoke: Invoke, request: PlayRequest) {
-    try {
-      if (rejectWhileAlarmRings(invoke)) return
-      if (PlaybackService.play(request) { state -> invoke.resolve(state.toJsObject()) }) return
-      val stale = AudioStateStore.snapshot(activity)
-      if (request.sleepRevision != null &&
-        stale.sleepTimer.lastFinishedRevision > request.sleepRevision!!
-      ) {
-        invoke.resolve(AudioStateStore.stop(activity).toJsObject())
-        return
-      }
-      val state = AudioStateStore.begin(activity, request)
-      ContextCompat.startForegroundService(
-        activity,
-        PlaybackService.intentFor(activity, PlaybackService.ACTION_PLAY, request),
-      )
-      invoke.resolve(state.toJsObject())
-    } catch (error: Exception) {
-      failPlay(invoke, error)
-    }
+    if (rejectWhileAlarmRings(invoke)) return
+    PlaybackService.play(activity, request,
+      onState = { state -> invoke.resolve(state.toJsObject()) },
+      onError = { error -> failPlay(invoke, error) },
+    )
   }
 
   private fun failPlay(invoke: Invoke, error: Exception) {
@@ -456,27 +449,48 @@ class AndroidAudioPlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun restoreAlarms(invoke: Invoke) {
+    var backupRestore = false
     try {
       val args = invoke.parseArgs(SyncAlarmsArgs::class.java)
-      val incoming = args.alarmsJson?.let { JSONArray(it).mapObjects(::alarmFromJson) }
-        ?: throw IllegalArgumentException("Backup must include alarms")
-      val stations = JSONArray(args.stationsJson).mapObjects(::stationFromJson)
+      backupRestore = args.backupRestore
+      val (incoming, stations) = try {
+        val definitions = args.alarmsJson?.let { JSONArray(it).mapObjects(::alarmFromJson) }
+          ?: throw IllegalArgumentException("Backup must include alarms")
+        definitions to JSONArray(args.stationsJson).mapObjects(::stationFromJson)
+      } catch (error: Exception) {
+        throw BackupRestoreRejected(error)
+      }
       var previousAlarmIds: Set<String> = emptySet()
-      val changed = AlarmStateStore.update(activity) { old ->
-        previousAlarmIds = old.alarms.mapTo(mutableSetOf()) { it.id } +
-          old.scheduled.keys + old.snoozes.keys
-        AlarmStateTransitions.restore(
-          old, incoming, stations, args.backupFolder, args.expectedRevision,
-          AlarmPlaybackService.activeOccurrenceId(),
-        )
+      val archive: ((String) -> Unit)? = args.rawRecoveryName?.takeIf { backupRestore }?.let { name ->
+        { raw ->
+          try {
+            BackupDocuments.preserveNativeRecovery(activity, name, raw)
+          } catch (error: Exception) {
+            throw BackupRestoreRejected(IllegalStateException("Could not preserve saved Android alarms: ${error.message}", error))
+          }
+        }
+      }
+      val changed = AlarmStateStore.updateBeforeCommit(activity, preserveUnreadable = archive) { old ->
+        try {
+          previousAlarmIds = old.alarms.mapTo(mutableSetOf()) { it.id } +
+            old.scheduled.keys + old.snoozes.keys
+          AlarmStateTransitions.restore(
+            old, incoming, stations, args.backupFolder, args.expectedRevision,
+            AlarmPlaybackService.activeOccurrenceId(), archivingUnreadableState = archive != null,
+          )
+        } catch (error: IllegalArgumentException) {
+          throw BackupRestoreRejected(error)
+        }
       }
       // The replacement is durable before any old alarm clock is cancelled.
       // A receiver racing this cleanup can no longer claim its old occurrence.
       previousAlarmIds.forEach { AndroidAlarmScheduler.cancelAlarm(activity, it) }
-      invoke.resolve(changed.toAlarmJsObject(activity))
+      invoke.resolve(if (backupRestore) JSObject() else changed.toAlarmJsObject(activity))
     } catch (error: Exception) {
       AlarmEventLog.record(activity, "plugin.restore_alarms_failed", error = error)
-      invoke.reject(error.message ?: "Unable to restore Android alarms")
+      val reason = error.message ?: "Unable to restore Android alarms"
+      if (backupRestore && error is BackupRestoreRejected) invoke.resolve(JSObject().put("rejected", reason))
+      else invoke.reject(reason)
     }
   }
 
@@ -629,6 +643,27 @@ class AndroidAudioPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  // Called by the app's Rust Previous setup command, not a plugin IPC command.
+  @Command
+  fun saveRecoveryFile(invoke: Invoke) {
+    try {
+      val name = invoke.parseArgs(SaveRecoveryFileArgs::class.java).name
+      startActivityForResult(invoke, BackupDocuments.recoveryIntent(activity, name), "saveRecoveryFileResult")
+    } catch (error: Exception) {
+      invoke.reject(error.message ?: "Unable to save the recovery copy")
+    }
+  }
+
+  @ActivityCallback
+  fun saveRecoveryFileResult(invoke: Invoke, result: ActivityResult) {
+    try {
+      val name = invoke.parseArgs(SaveRecoveryFileArgs::class.java).name
+      BackupDocuments.writeRecoveryResult(activity, invoke, result, name)
+    } catch (error: Exception) {
+      invoke.reject(error.message ?: "Unable to save the recovery copy")
+    }
+  }
+
   @Command
   fun exportAlarmLogs(invoke: Invoke) {
     activity.runOnUiThread {
@@ -742,6 +777,7 @@ private fun SleepTimerInfo.toJsObject(): JSObject = JSObject().apply {
 
 private fun PersistedAlarmState.toAlarmJsObject(context: Context): JSObject = JSObject().apply {
   put("initialized", initialized)
+  put("storageUnreadable", storageUnreadable)
   put("revision", revision)
   put("alarms", JSONArray().also { out -> alarms.forEach { out.put(it.toJson()) } })
   val now = System.currentTimeMillis()

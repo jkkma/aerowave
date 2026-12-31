@@ -92,11 +92,15 @@ tauri-plugin-android-audio = { path = "plugins/tauri-plugin-android-audio" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 image.workspace = true
+# Reports a crashed page. Must stay on the version Tauri's webview handle uses.
+webkit2gtk = { version = "2", features = ["v2_20"] }
 
 [target.'cfg(windows)'.dependencies]
 # auto-launch tells us one bit; the logon entry has more to say than that.
 winreg = "0.55"
 windows-sys.workspace = true
+# Reports a crashed page. Must stay on the version Tauri's webview handle uses.
+webview2-com = "0.38"
 
 [profile.release]
 codegen-units = 1

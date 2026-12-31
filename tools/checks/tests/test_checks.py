@@ -86,10 +86,20 @@ class CoreTests(unittest.TestCase):
             self.assertTrue(core_tests.touches_core({ROOT / "src-tauri/core" / name}))
         self.assertFalse(core_tests.touches_core({ROOT / "src-tauri/src/lib.rs"}))
 
+    def test_workspace_manifest_and_lockfile_reach_core_test_runner(self):
+        for name in ("Cargo.toml", "Cargo.lock"):
+            with self.subTest(name=name), \
+                    patch.object(core_tests, "find_cargo", return_value=(None, None)) as find:
+                code, _, errors = invoke_main(core_tests, [str(ROOT / "src-tauri" / name)])
+                find.assert_called_once_with()
+                self.assertEqual(code, 2)
+                self.assertIn("cargo not found", errors)
+
     def test_unrelated_edit_does_not_look_for_cargo(self):
-        with patch.object(core_tests, "find_cargo") as find:
-            self.assertEqual(invoke_main(core_tests, [str(ROOT / "src/app.js")])[0], 0)
-            find.assert_not_called()
+        for name in ("src/app.js", "Cargo.lock"):
+            with self.subTest(name=name), patch.object(core_tests, "find_cargo") as find:
+                self.assertEqual(invoke_main(core_tests, [str(ROOT / name)])[0], 0)
+                find.assert_not_called()
 
     def test_missing_cargo_fails_direct_check(self):
         with patch.object(core_tests, "find_cargo", return_value=(None, None)):
@@ -192,6 +202,65 @@ class CommandIntegrationTests(unittest.TestCase):
                                         cwd=ROOT / "docs", stdin=subprocess.DEVNULL,
                                         text=True, capture_output=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class IpcSourceTests(unittest.TestCase):
+    def check_source(self, source):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = pathlib.Path(directory)
+            app = fixture / "app.js"
+            app.write_text(source, encoding="utf-8")
+            handlers = fixture / "lib.rs"
+            handlers.write_text(
+                'generate_handler![get_state]; app.emit("alarm-fire", payload);',
+                encoding="utf-8",
+            )
+            with patch.multiple(check_seam, APP_JS=app, LIB_RS=handlers, RUST_SRC=fixture):
+                return invoke_main(check_seam, [])
+
+    def test_registered_and_missing_command_in_both_quote_styles(self):
+        for quote in ("'", '"'):
+            with self.subTest(quote=quote):
+                self.assertEqual(self.check_source(f"invoke({quote}get_state{quote});"), (0, "", ""))
+                code, _, errors = self.check_source(f"invoke({quote}no_handler{quote});")
+                self.assertEqual(code, 2)
+                self.assertIn("  no_handler", errors)
+
+    def test_inert_source_does_not_count_as_invocation(self):
+        for source in (
+            '// invoke("line_comment")\ninvoke("get_state");',
+            '/* invoke("block_comment") */ invoke("get_state");',
+            '''const help = 'https://example.com/\\' invoke("quoted_example")'; invoke("get_state");''',
+            'const help = `Example: invoke("template_text") ${"invoke(\\"nested_string\\")"}`; invoke("get_state");',
+            r'const pattern = /invoke("regex_body")[/]/; invoke("get_state");',
+            r'if (ready) /invoke("regex_statement")/.test(input); invoke("get_state");',
+            r'function run() {} /invoke("regex_after_function")/.test(input);',
+            'function reinvoke(command) {} reinvoke("other_function"); invoke("get_state");',
+            'invoke("computed_prefix" + suffix); invoke("get_state");',
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.check_source(source), (0, "", ""))
+
+    def test_calls_survive_comments_templates_and_division(self):
+        for source in (
+            'invoke /* IPC */ ( /* command */ "missing_after_comment" );',
+            'const output = `value: ${`nested: ${invoke("missing_in_template")}`}`;',
+            'const quotient = n / invoke("missing_after_divide") / 2;',
+            'const quotient = example.if() / invoke("missing_after_member_call") / 2;',
+            'invoke?.("missing_optional", { detail: 1 });',
+            '// mention invoke("ignored")\u2028invoke("missing_after_line_separator");',
+        ):
+            with self.subTest(source=source):
+                code, _, errors = self.check_source(source)
+                self.assertEqual(code, 2)
+                self.assertIn("  missing_", errors)
+
+    def test_only_unmatched_real_listeners_are_advisory(self):
+        code, output, errors = self.check_source(
+            """invoke("get_state"); listen("alarm-fire"); listen("unheard"); // listen("ignored");"""
+        )
+        self.assertEqual((code, output), (0, ""))
+        self.assertEqual(errors, "IPC seam: listened for in app.js but never emitted from Rust: unheard\n")
 
 
 class RepositoryChecksTests(unittest.TestCase):

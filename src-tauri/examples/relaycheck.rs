@@ -30,7 +30,7 @@ mod browse;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Read the head and a little body straight off the socket, so the check does
 /// not depend on the same HTTP client the relay itself uses.
@@ -168,17 +168,8 @@ async fn main() {
     if args.first().is_some_and(|a| a == "--serve") {
         args.remove(0);
         let hls_port = serve_hls_for_testing().await;
-        println!("{{");
-        println!("  \"port\": {},", relay.port);
-        println!("  \"hlsPort\": {hls_port},");
-        println!("  \"routes\": {{");
-        let last = args.len().saturating_sub(1);
-        for (i, url) in args.iter().enumerate() {
-            let comma = if i == last { "" } else { "," };
-            println!("    \"{}\": \"{}\"{}", url, relay.route(url), comma);
-        }
-        println!("  }}");
-        println!("}}");
+        write_route_table(std::io::stdout().lock(), &relay, hls_port, &args)
+            .expect("could not print the relay route table");
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
@@ -250,6 +241,26 @@ async fn main() {
     agreement_checks().await;
 }
 
+fn write_route_table(
+    mut out: impl std::io::Write,
+    relay: &relay::Relay,
+    hls_port: u16,
+    urls: &[String],
+) -> std::io::Result<()> {
+    writeln!(out, "{{")?;
+    writeln!(out, "  \"port\": {},", relay.port)?;
+    writeln!(out, "  \"hlsPort\": {hls_port},")?;
+    writeln!(out, "  \"routes\": {{")?;
+    for (i, url) in urls.iter().enumerate() {
+        let comma = if i + 1 == urls.len() { "" } else { "," };
+        let key = serde_json::to_string(url)?;
+        let route = serde_json::to_string(&relay.route(url))?;
+        writeln!(out, "    {key}: {route}{comma}")?;
+    }
+    writeln!(out, "  }}")?;
+    writeln!(out, "}}")
+}
+
 async fn check_audio_routes(relay: &relay::Relay, urls: &[String]) -> usize {
     let mut played = 0;
     for url in urls {
@@ -305,7 +316,7 @@ async fn agreement_checks() {
         ("IS / any / 128k", "IS", "", "128"),
     ] {
         // The country facet counts all countries for the chosen format and bitrate.
-        let counted = match browse::facets(browse::Query {
+        let facets = match browse::facets(browse::Query {
             country_code: country.into(),
             bitrate: bitrate.into(),
             codec: codec.into(),
@@ -313,11 +324,7 @@ async fn agreement_checks() {
         })
         .await
         {
-            Ok(f) => f
-                .countries
-                .iter()
-                .find(|c| c.code == country)
-                .map_or(0, |c| c.stations),
+            Ok(facets) => facets,
             Err(e) => {
                 println!("  {label:<22} facet FAILED: {e}");
                 continue;
@@ -331,21 +338,36 @@ async fn agreement_checks() {
             ..Default::default()
         };
         sq.limit = 100;
-        let listed = match browse::search(sq).await {
-            Ok(page) => u32::try_from(page.stations.len()).expect("directory page size fits u32"),
+        let page = match browse::search(sq).await {
+            Ok(page) => page,
             Err(e) => {
                 println!("  {label:<22} search FAILED: {e}");
                 continue;
             }
         };
 
-        let verdict = if counted == listed {
-            "agree"
-        } else {
-            "MISMATCH"
-        };
-        println!("  {label:<22} count={counted:<4} search returns={listed:<4} {verdict}");
+        println!(
+            "  {label:<22} {}",
+            facet_comparison(&facets, &page, country)
+        );
     }
+}
+
+fn facet_comparison(facets: &browse::Facets, page: &browse::Page, country: &str) -> String {
+    let counted = facets
+        .countries
+        .iter()
+        .find(|c| c.code == country)
+        .map_or(0, |c| c.stations);
+    let listed = u32::try_from(page.stations.len()).expect("directory page size fits u32");
+    let verdict = if facets.sampled || page.has_more || page.limited {
+        "SKIP (partial tally or page)"
+    } else if counted == listed {
+        "agree"
+    } else {
+        "MISMATCH"
+    };
+    format!("count={counted:<4} search returns={listed:<4} {verdict}")
 }
 
 /// The format and bitrate dropdowns are annotated from these counts, so they
@@ -441,11 +463,8 @@ async fn probe_checks() {
 /// with permissive CORS. Never wire this into the app.
 ///
 ///   GET /open?u=<base64url station url>  -> session id
-///   GET /h/<session>?u=<base64url url>   -> the playlist or segment
+///   GET /h/<session>?u=<base64url url>[&r=<start>-<inclusive end>] -> resource
 async fn serve_hls_for_testing() -> u16 {
-    use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .expect("could not bind the HLS test listener");
@@ -453,94 +472,132 @@ async fn serve_hls_for_testing() -> u16 {
     let sessions = Arc::new(hls::Hls::default());
 
     tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let sessions = sessions.clone();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let sessions = Arc::clone(&sessions);
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let Ok(read) = socket.read(&mut buf).await else {
-                    return;
-                };
-                let head = String::from_utf8_lossy(&buf[..read]).to_string();
-                let mut parts = head.split_whitespace();
-                let method = parts.next().unwrap_or("");
-                let target = parts.next().unwrap_or("");
-                let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Expose-Headers: X-Aerowave-Final\r\n";
-
-                if method == "OPTIONS" {
-                    let _ = socket
-                        .write_all(
-                            format!("HTTP/1.1 204 No Content\r\n{cors}Content-Length: 0\r\nConnection: close\r\n\r\n")
-                                .as_bytes(),
-                        )
-                        .await;
-                    return;
-                }
-
-                let (path, query) = target.split_once('?').unwrap_or((target, ""));
-                let param = |key: &str| -> Option<String> {
-                    query
-                        .split('&')
-                        .filter_map(|p| p.split_once('='))
-                        .find(|(k, _)| *k == key)
-                        .map(|(_, v)| v.to_string())
-                };
-                let decode = |v: &str| {
-                    use base64::Engine;
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .decode(v)
-                        .ok()
-                        .and_then(|b| String::from_utf8(b).ok())
-                };
-
-                if path == "/open" {
-                    let body = param("u")
-                        .and_then(|v| decode(&v))
-                        .and_then(|url| sessions.open(&url))
-                        .unwrap_or_default();
-                    let _ = socket
-                        .write_all(
-                            format!(
-                                "HTTP/1.1 200 OK\r\n{cors}Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
-                            )
-                            .as_bytes(),
-                        )
-                        .await;
-                    return;
-                }
-
-                let session = path.trim_start_matches("/h/").to_string();
-                let url = param("u").and_then(|v| decode(&v)).unwrap_or_default();
-                match sessions.fetch(&session, &url, None).await {
-                    Ok(got) => {
-                        let head = format!(
-                            "HTTP/1.1 {} OK\r\n{cors}Content-Type: {}\r\nX-Aerowave-Final: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            got.status,
-                            got.content_type,
-                            got.final_url,
-                            got.body.len()
-                        );
-                        let _ = socket.write_all(head.as_bytes()).await;
-                        let _ = socket.write_all(&got.body).await;
-                    }
-                    Err(e) => {
-                        eprintln!("hls test listener: {url}: {e}");
-                        let _ = socket
-                            .write_all(
-                                format!("HTTP/1.1 502 Bad Gateway\r\n{cors}Content-Length: 0\r\nConnection: close\r\n\r\n")
-                                    .as_bytes(),
-                            )
-                            .await;
-                    }
-                }
+                serve_hls_request(&mut socket, &sessions, async |session, url, range| {
+                    sessions.fetch(session, url, range).await
+                })
+                .await;
             });
         }
     });
     port
+}
+
+const HLS_HEAD_LIMIT: usize = 8192;
+const HLS_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn read_request_head(
+    socket: &mut (impl AsyncRead + Unpin),
+    deadline: Duration,
+) -> Option<String> {
+    tokio::time::timeout(deadline, async {
+        let mut head = Vec::with_capacity(1024);
+        let mut chunk = [0; 1024];
+        while head.len() < HLS_HEAD_LIMIT {
+            let room = chunk.len().min(HLS_HEAD_LIMIT - head.len());
+            let read = socket.read(&mut chunk[..room]).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            let scan_from = head.len().saturating_sub(3);
+            head.extend_from_slice(&chunk[..read]);
+            if let Some(end) = head[scan_from..].windows(4).position(|b| b == b"\r\n\r\n") {
+                return Some(String::from_utf8_lossy(&head[..scan_from + end + 4]).into_owned());
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn serve_hls_request(
+    socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    sessions: &hls::Hls,
+    fetch: impl AsyncFnOnce(&str, &str, Option<(u64, u64)>) -> Result<hls::Fetched, String>,
+) {
+    let Some(head) = read_request_head(socket, HLS_HEAD_TIMEOUT).await else {
+        return;
+    };
+    let mut parts = head.lines().next().unwrap_or("").split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Expose-Headers: X-Aerowave-Final\r\n";
+
+    if method == "OPTIONS" {
+        let _ = socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 204 No Content\r\n{cors}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await;
+        return;
+    }
+
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let param = |key| {
+        query
+            .rsplit('&')
+            .filter_map(|p| p.split_once('='))
+            .find_map(|(k, v)| (k == key).then_some(v))
+    };
+    let url = param("u")
+        .and_then(|encoded| {
+            use base64::Engine;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(encoded)
+                .ok()
+        })
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_default();
+
+    if path == "/open" {
+        let body = sessions.open(&url).unwrap_or_default();
+        let _ = socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\n{cors}Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            )
+            .await;
+        return;
+    }
+
+    let session = path.trim_start_matches("/h/");
+    let range = param("r").and_then(|r| {
+        let (start, end) = r.split_once('-')?;
+        Some((start.parse().ok()?, end.parse().ok()?))
+    });
+    match fetch(session, &url, range).await {
+        Ok(got) => {
+            let head = format!(
+                "HTTP/1.1 {} OK\r\n{cors}Content-Type: {}\r\nX-Aerowave-Final: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                got.status,
+                got.content_type,
+                got.final_url,
+                got.body.len()
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&got.body).await;
+        }
+        Err(e) => {
+            eprintln!("hls test listener: {url}: {e}");
+            let _ = socket
+                .write_all(
+                    format!("HTTP/1.1 502 Bad Gateway\r\n{cors}Content-Length: 0\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await;
+        }
+    }
 }
 
 /// Exercise hls.rs directly - no transport in the way. In the app these calls
@@ -683,5 +740,265 @@ async fn walk(station: &str) {
             println!("    (nothing to follow)");
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn route_table_round_trips_station_arguments_and_keeps_ordinary_keys() {
+        let relay = relay::Relay::start(Arc::new(|_| {})).await.unwrap();
+        let urls = [
+            String::from("https://station.test/live"),
+            String::from(r#"https://station.test/live?title=a"b\c"#),
+        ];
+        for stations in [&urls[..], &[]] {
+            let mut output = Vec::new();
+            write_route_table(&mut output, &relay, 4321, stations).unwrap();
+
+            let table: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(table["port"], relay.port);
+            assert_eq!(table["hlsPort"], 4321);
+            assert_eq!(table["routes"].as_object().unwrap().len(), stations.len());
+            for station in stations {
+                assert_eq!(table["routes"][station], relay.route(station));
+            }
+        }
+    }
+
+    async fn hls_exchange(
+        request: &str,
+        sessions: &hls::Hls,
+        fetch: impl AsyncFnOnce(&str, &str, Option<(u64, u64)>) -> Result<hls::Fetched, String>,
+    ) -> String {
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        let ((), response) = tokio::join!(
+            async move { serve_hls_request(&mut server, sessions, fetch).await },
+            async {
+                client.write_all(request.as_bytes()).await.unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).await.unwrap();
+                response
+            },
+        );
+        response
+    }
+
+    #[tokio::test]
+    async fn hls_bridge_forwards_inclusive_ranges_and_preserves_full_fetches() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let source = format!("http://station.test:{}/piece.aac", addr.port());
+        let upstream = tokio::spawn(async move {
+            let mut observed = Vec::new();
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let head = read_request_head(&mut socket, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                assert!(head.starts_with("GET /piece.aac HTTP/1.1\r\n"));
+                let range = head.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("range").then(|| value.trim())
+                });
+                let (status, body) = match range {
+                    Some("bytes=1-2") => ("206 Partial Content", "12"),
+                    Some("bytes=4-5") => ("206 Partial Content", "45"),
+                    None => ("200 OK", "0123456789"),
+                    _ => panic!("unexpected upstream Range header: {range:?}"),
+                };
+                observed.push(range.map(str::to_owned));
+                socket.write_all(format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: audio/aac\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes()).await.unwrap();
+            }
+            observed
+        });
+        let client = hls::client_builder()
+            .resolve("station.test", addr)
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let sessions = hls::Hls::default();
+        let session = sessions.open(&source).unwrap();
+        let encoded = URL_SAFE_NO_PAD.encode(&source);
+        for (query, status, body) in [
+            ("&r=1-2", "206", "12"),
+            ("&r=4-5", "206", "45"),
+            ("", "200", "0123456789"),
+            ("&r=invalid", "200", "0123456789"),
+        ] {
+            let request = format!("GET /h/{session}?u={encoded}{query} HTTP/1.1\r\n\r\n");
+            let response = hls_exchange(&request, &sessions, async |session, url, range| {
+                sessions
+                    .fetch_with_client(&client, session, url, range)
+                    .await
+            })
+            .await;
+            let (head, response_body) = response.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+            assert!(head.contains("\r\nContent-Type: audio/aac\r\n"));
+            assert!(head.contains(&format!("\r\nX-Aerowave-Final: {source}\r\n")));
+            assert!(head.contains(&format!("\r\nContent-Length: {}\r\n", body.len())));
+            assert_eq!(response_body, body);
+        }
+        assert_eq!(
+            upstream.await.unwrap(),
+            [
+                Some("bytes=1-2".into()),
+                Some("bytes=4-5".into()),
+                None,
+                None
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn hls_bridge_opens_a_session_after_the_complete_request_in_any_split() {
+        let sessions = hls::Hls::default();
+        let url = URL_SAFE_NO_PAD.encode("https://station.test/playlist.m3u8");
+        let prefix = "GET /open?u=";
+        let request = format!("{prefix}{url} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        for split in [prefix.len(), request.len() - 2, request.len()] {
+            let (mut client, mut server) = tokio::io::duplex(8192);
+            client
+                .write_all(&request.as_bytes()[..split])
+                .await
+                .unwrap();
+            {
+                let mut serve = std::pin::pin!(serve_hls_request(
+                    &mut server,
+                    &sessions,
+                    async |_, _, _| panic!("opening a session must not fetch"),
+                ));
+                if split < request.len() {
+                    assert!(futures_util::poll!(serve.as_mut()).is_pending());
+                    client
+                        .write_all(&request.as_bytes()[split..])
+                        .await
+                        .unwrap();
+                }
+                serve.await;
+            }
+            drop(server);
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            let (head, session) = response.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK"));
+            assert!(!session.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn hls_request_head_rejects_incomplete_oversized_and_stalled_reads() {
+        let deadline = Duration::from_secs(1);
+        let (mut writer, mut reader) = tokio::io::duplex(HLS_HEAD_LIMIT + 4);
+        writer.write_all(b"GET /open?u=").await.unwrap();
+        writer.shutdown().await.unwrap();
+        assert!(read_request_head(&mut reader, deadline).await.is_none());
+
+        for (size, accepted) in [(HLS_HEAD_LIMIT, true), (HLS_HEAD_LIMIT + 1, false)] {
+            let (mut writer, mut reader) = tokio::io::duplex(HLS_HEAD_LIMIT + 4);
+            let mut head = vec![b'x'; size - 4];
+            head.extend_from_slice(b"\r\n\r\n");
+            writer.write_all(&head).await.unwrap();
+            assert_eq!(
+                read_request_head(&mut reader, deadline).await.is_some(),
+                accepted
+            );
+        }
+
+        let (mut writer, mut reader) = tokio::io::duplex(32);
+        writer.write_all(b"GET /open?u=").await.unwrap();
+        assert!(read_request_head(&mut reader, Duration::from_millis(20))
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn facet_comparison_requires_complete_inputs_and_still_reports_real_mismatches() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let discovery = format!("{origin}/json/servers");
+        let directory = browse::DirectoryClient::with_endpoints(
+            discovery,
+            "good.example",
+            "example",
+            Arc::new(move |_| origin.clone()),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let head = read_request_head(&mut socket, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                let target = head.split_whitespace().nth(1).unwrap();
+                let url = reqwest::Url::parse(&format!("http://fixture.test{target}")).unwrap();
+                let body = if url.path() == "/json/servers" {
+                    String::from(r#"[{"name":"good.example"}]"#)
+                } else {
+                    assert!(url.path().ends_with("/stations/search"), "{url}");
+                    let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+                    let country = query["countrycode"].as_ref();
+                    let limit = query["limit"].parse::<usize>().unwrap();
+                    let count = if country == "IS" { 101 } else { 3 };
+                    let rows: Vec<_> = (0..limit.min(count))
+                        .map(|i| {
+                            serde_json::json!({
+                                "name": format!("Station {i}"),
+                                "url": format!("https://stations.test/{i}"),
+                                "countrycode": country,
+                                "country": country,
+                                "codec": "MP3",
+                            })
+                        })
+                        .collect();
+                    serde_json::to_string(&rows).unwrap()
+                };
+                socket.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes()).await.unwrap();
+            }
+        });
+
+        for (country, count, listed, verdict) in [
+            ("IS", 101, 100, "SKIP (partial tally or page)"),
+            ("AL", 3, 3, "agree"),
+        ] {
+            let query = || browse::Query {
+                country_code: country.into(),
+                limit: 100,
+                ..Default::default()
+            };
+            let (mut facets, mut page) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::try_join!(
+                    browse::facets_with(&directory, query()),
+                    browse::search_with(&directory, query())
+                )
+            })
+            .await
+            .expect("local directory fixture timed out")
+            .unwrap();
+            assert_eq!(
+                facet_comparison(&facets, &page, country),
+                format!("count={count:<4} search returns={listed:<4} {verdict}")
+            );
+            if country == "AL" {
+                facets.countries[0].stations += 1;
+                assert!(facet_comparison(&facets, &page, country).ends_with("MISMATCH"));
+                page.limited = true;
+                assert!(facet_comparison(&facets, &page, country).contains("SKIP"));
+                page.limited = false;
+                facets.sampled = true;
+                assert!(facet_comparison(&facets, &page, country).contains("SKIP"));
+            }
+        }
+        server.abort();
     }
 }

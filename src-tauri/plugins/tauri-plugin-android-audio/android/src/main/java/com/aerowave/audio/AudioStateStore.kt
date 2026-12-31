@@ -76,8 +76,10 @@ internal object AudioStateStore {
   private var loaded = false
   private var restoredFromDisk = false
   private var current = PlaybackSnapshot()
+  private var pendingColdPlay: String? = null
 
-  fun begin(context: Context, request: PlayRequest): PlaybackSnapshot = update(context) {
+  fun beginColdPlay(context: Context, request: PlayRequest, startId: String): PlaybackSnapshot = update(context) {
+    pendingColdPlay = startId
     it.copy(
       status = STATUS_BUFFERING,
       generation = request.generation,
@@ -98,6 +100,16 @@ internal object AudioStateStore {
       backupFolder = request.backupFolder,
     )
   }
+
+  fun acceptColdPlay(startId: String?): Boolean = synchronized(lock) {
+    if (startId == null || startId != pendingColdPlay) return false
+    pendingColdPlay = null
+    true
+  }
+
+  fun hasPendingColdPlay(): Boolean = synchronized(lock) { pendingColdPlay != null }
+
+  fun cancelColdPlay() = synchronized(lock) { pendingColdPlay = null }
 
   fun snapshot(context: Context): PlaybackSnapshot = synchronized(lock) {
     ensureLoaded(context)
@@ -120,6 +132,7 @@ internal object AudioStateStore {
   }
 
   fun stop(context: Context): PlaybackSnapshot = update(context) {
+    pendingColdPlay = null
     it.copy(
       status = STATUS_IDLE,
       positionMs = 0,

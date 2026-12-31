@@ -7,6 +7,8 @@ import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
+import android.provider.Settings
 import java.time.Duration
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -248,6 +250,30 @@ class AlarmServiceStarterTest {
       assertNull(AlarmStateStore.snapshot(context).ringing)
       assertTrue(AlarmStateStore.snapshot(context).snoozes.isEmpty())
       assertNull(AlarmPlaybackService.activeOccurrenceId())
+    } finally {
+      context.starts.forEach(AlarmServiceStarter::complete)
+      AlarmPlaybackService.clearPending()
+    }
+  }
+
+  @Test fun anUnboundStartWithFortySecondsLeftRetriesBeforeItsOriginalExpiry() {
+    val context = StartContext()
+    Settings.Global.putInt(context.contentResolver, Settings.Global.BOOT_COUNT, 3)
+    val delivery = scheduledBroadcast(context,
+      System.currentTimeMillis() - AlarmSchedule.MISSED_WINDOW_MS + AlarmServiceStarter.WAKE_TIMEOUT_MS + 40_000L,
+      AndroidAlarmScheduler.ACTION_FIRE)
+    try {
+      AlarmReceiver().onReceive(context, delivery)
+      val claim = AlarmStateStore.snapshot(context).ringing!!
+      Shadows.shadowOf(expiryLooper()).idleFor(Duration.ofMillis(AlarmServiceStarter.WAKE_TIMEOUT_MS))
+      val state = AlarmStateStore.snapshot(context)
+      assertNull(state.ringing)
+      val retry = state.snoozes.getValue(claim.alarm.id)
+      assertEquals(claim.deliveryExpiresElapsedMs, retry.expiresElapsedMs)
+      val retryAt = retry.elapsedDeadlineMs!!
+      assertTrue(retryAt > SystemClock.elapsedRealtime())
+      assertTrue(retryAt < retry.expiresElapsedMs!!)
+      assertTrue(retry.atMs < retry.expiresAtMs!!)
     } finally {
       context.starts.forEach(AlarmServiceStarter::complete)
       AlarmPlaybackService.clearPending()
