@@ -681,16 +681,11 @@ Three.js is vendored into `src/vendor/` rather than fetched from a CDN, because 
 app has to work offline and its content security policy only allows scripts from
 its own origin.
 
-From the repository root, run `npm test` for the frontend tests, repository
-checks and Rust core tests. Use `npm run check:repository` to run just the
-repository checks in `tools/checks/`.
-
-The Rust workspace tests cover ICY and playlist parsing, weekday matching,
-catch-up rules and directory tidying. Run them from the repository root.
-
-```
-cd src-tauri && cargo test --workspace
-```
+Start with the [focused checks](docs/automated-checks.md#focused-local-checks)
+for the files you changed. From the repository root, `npm test` runs the full
+frontend, repository and Rust core suites. See the
+[integration checks](docs/automated-checks.md#full-integration-checks) for
+workspace tests, native compilation and release verification.
 
 Pure logic tests live in `aerowave-core`. On Windows the app crate links WebView2
 and the Win32 GUI stack, so its test harness is switched off in `Cargo.toml`.
