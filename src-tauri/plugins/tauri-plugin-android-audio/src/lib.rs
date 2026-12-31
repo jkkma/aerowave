@@ -15,9 +15,9 @@ use mobile::AndroidAudio;
 pub use models::{
     AlarmDefinition, AlarmIdPayload, AlarmLogExport, AlarmSettingsPayload, AlarmSource, AlarmState,
     AlarmStation, ArtworkPayload, FolderInfo, FolderPathPayload, MetadataEnabledPayload,
-    PlayPayload, PlaybackState, RandomTrackPayload, SaveBackupFilePayload,
-    SetPlayerFullscreenPayload, SkipAlarmPayload, SleepTimer, SleepTimerPayload,
-    SleepTimerSnapshot, SyncAlarmsPayload, TestAlarmPayload, TrackPick, VolumePayload,
+    PlayPayload, PlaybackState, RandomTrackPayload, SaveBackupFilePayload, SkipAlarmPayload,
+    SleepTimer, SleepTimerPayload, SleepTimerSnapshot, SyncAlarmsPayload, TestAlarmPayload,
+    TrackPick, VolumePayload,
 };
 
 use tauri::{
@@ -174,15 +174,12 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
         commands::stop,
         commands::get_state,
         commands::set_volume,
-        commands::set_player_fullscreen,
         commands::update_artwork,
         commands::set_metadata_enabled,
         commands::set_sleep_timer,
         commands::cancel_sleep_timer,
-        commands::get_sleep_timer,
         commands::sync_alarms,
         commands::get_alarm_state,
-        commands::restore_alarms,
         commands::skip_alarm,
         commands::snooze_alarm,
         commands::dismiss_alarm,
@@ -192,8 +189,6 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
         commands::pick_folder,
         commands::folder_info,
         commands::random_track,
-        commands::read_backup_file,
-        commands::save_backup_file,
     ]);
     #[cfg(target_os = "android")]
     let builder = builder.setup(|app, api| {

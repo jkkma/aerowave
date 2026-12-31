@@ -68,22 +68,6 @@ pub enum SleepEffect {
 }
 
 impl SleepSnapshot {
-    /// Compatibility with fixed-clock callers. The desktop passes an elapsed
-    /// clock through `start_monotonic` so wall corrections cannot move a timer.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the duration is outside 1 minute to 24 hours or
-    /// the deadline cannot be represented.
-    pub fn start(&mut self, now_ms: i64, minutes: u32, action: SleepAction) -> Result<(), String> {
-        self.start_monotonic(
-            now_ms,
-            u64::try_from(now_ms).unwrap_or_default(),
-            minutes,
-            action,
-        )
-    }
-
     /// Starts a timer with independent wall-clock and elapsed-clock readings.
     ///
     /// # Errors
@@ -153,22 +137,6 @@ impl SleepSnapshot {
 
     /// A resume must not turn an overdue power timer into an immediate second
     /// suspension or a shutdown. Stop-audio timers can safely finish late.
-    pub fn advance(
-        &mut self,
-        now_ms: i64,
-        ringing: bool,
-        alarm_imminent: bool,
-        resumed: bool,
-    ) -> SleepEffect {
-        self.advance_monotonic(
-            now_ms,
-            u64::try_from(now_ms).unwrap_or_default(),
-            ringing,
-            alarm_imminent,
-            resumed,
-        )
-    }
-
     pub fn advance_monotonic(
         &mut self,
         wall_ms: i64,
@@ -354,6 +322,33 @@ pub fn wake_plan(now_ms: i64, next_alarm_ms: Option<i64>, ringing: bool) -> Wake
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl SleepSnapshot {
+        fn start(&mut self, now_ms: i64, minutes: u32, action: SleepAction) -> Result<(), String> {
+            self.start_monotonic(
+                now_ms,
+                u64::try_from(now_ms).unwrap_or_default(),
+                minutes,
+                action,
+            )
+        }
+
+        fn advance(
+            &mut self,
+            now_ms: i64,
+            ringing: bool,
+            alarm_imminent: bool,
+            resumed: bool,
+        ) -> SleepEffect {
+            self.advance_monotonic(
+                now_ms,
+                u64::try_from(now_ms).unwrap_or_default(),
+                ringing,
+                alarm_imminent,
+                resumed,
+            )
+        }
+    }
 
     fn timer(action: SleepAction) -> SleepSnapshot {
         let mut s = SleepSnapshot::default();
@@ -854,7 +849,7 @@ mod tests {
 
     #[test]
     fn unrelated_next_alarm_and_stale_snoozes_do_not_end_a_live_chain() {
-        use crate::schedule::{next_due_snooze, Snooze};
+        use crate::schedule::{next_due_snooze_elapsed, Snooze};
         use std::collections::HashMap;
 
         let mut hold = AlarmWakeHold::default();
@@ -863,7 +858,7 @@ mod tests {
             ("first".to_string(), Snooze::new(100)),
             ("second".to_string(), Snooze::new(30_000)),
         ]);
-        let (_, stale) = next_due_snooze(&mut pending, 20_000, false);
+        let (_, stale) = next_due_snooze_elapsed(&mut pending, 20_000, 0, false);
         assert_eq!(stale, vec!["first"]);
         // Another scheduled alarm can be earlier than the surviving snooze.
         let plan = hold.plan(
@@ -876,7 +871,7 @@ mod tests {
         assert!(plan.keep_awake && !plan.keep_display_awake);
         assert_eq!(plan.arm_at_ms, Some(20_955_000));
 
-        let (_, stale) = next_due_snooze(&mut pending, 50_000, false);
+        let (_, stale) = next_due_snooze_elapsed(&mut pending, 50_000, 0, false);
         assert_eq!(stale, vec!["second"]);
         assert!(pending.is_empty());
         assert!(!hold.plan(50_000_000, None, false, false, true).keep_awake);

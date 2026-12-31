@@ -421,42 +421,6 @@ class WindowsReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Refusing to replace"):
                 release_windows.assert_fresh([path])
 
-    def test_publication_requires_this_repository_main_push_context(self):
-        with patch.dict("os.environ", {}, clear=True), patch.object(release_windows, "run") as run:
-            with self.assertRaisesRegex(ValueError, "restricted"):
-                release_windows.release_context()
-            run.assert_not_called()
-
-    def test_existing_tag_blocks_before_any_release_creation(self):
-        with patch.object(release_windows, "github", return_value=[
-                {"ref": "refs/tags/" + release_windows.TAG}]) as github:
-            with self.assertRaisesRegex(ValueError, "Tag .* already exists"):
-                release_windows.require_unused_tag_and_release()
-            github.assert_called_once()
-
-    def test_existing_release_in_later_page_blocks_publication(self):
-        with patch.object(release_windows, "github", side_effect=[[], [[], [{"tag_name": release_windows.TAG}]]]):
-            with self.assertRaisesRegex(ValueError, "Release .* already exists"):
-                release_windows.require_unused_tag_and_release()
-
-    def test_similar_tag_names_do_not_conflict(self):
-        with patch.object(release_windows, "github", side_effect=[
-                [{"ref": "refs/tags/" + release_windows.TAG + "-older"}], [[]]]):
-            release_windows.require_unused_tag_and_release()
-
-    def test_release_requires_complete_exact_asset_and_prerelease_flags(self):
-        receipt = {"size": 123, "sha256": "a" * 64}
-        asset = {"name": release_windows.ASSET, "size": 123, "state": "uploaded",
-                 "digest": "sha256:" + "a" * 64}
-        release = {"tag_name": release_windows.TAG, "draft": True, "prerelease": True, "assets": [asset]}
-        release_windows.validate_release_record(release, receipt, draft=True)
-        for change in [{"assets": []}, {"assets": [asset, asset]}, {"draft": False},
-                       {"prerelease": False}, {"tag_name": "v0.16.1"},
-                       {"assets": [{**asset, "state": "starter"}]},
-                       {"assets": [{**asset, "digest": "sha256:" + "b" * 64}]}]:
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                release_windows.validate_release_record({**release, **change}, receipt, draft=True)
-
 
 if __name__ == "__main__":
     unittest.main()

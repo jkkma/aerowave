@@ -3,8 +3,8 @@
 use crate::models::{
     AlarmIdPayload, AlarmLogExport, AlarmSettingsPayload, AlarmState, ArtworkPayload, FolderInfo,
     FolderPathPayload, MetadataEnabledPayload, PlayPayload, PlaybackState, RandomTrackPayload,
-    SaveBackupFilePayload, SetPlayerFullscreenPayload, SkipAlarmPayload, SleepTimerPayload,
-    SleepTimerSnapshot, SyncAlarmsPayload, TestAlarmPayload, TrackPick, VolumePayload,
+    SaveBackupFilePayload, SkipAlarmPayload, SleepTimerPayload, SleepTimerSnapshot,
+    SyncAlarmsPayload, TestAlarmPayload, TrackPick, VolumePayload,
 };
 
 #[tauri::command]
@@ -38,11 +38,6 @@ pub(super) fn set_volume(_payload: VolumePayload) -> PlaybackState {
 }
 
 #[tauri::command]
-pub(super) fn set_player_fullscreen(_payload: SetPlayerFullscreenPayload) -> Result<(), String> {
-    Err("Android player fullscreen is only available on Android".into())
-}
-
-#[tauri::command]
 pub(super) fn update_artwork(_payload: ArtworkPayload) -> PlaybackState {
     PlaybackState::default()
 }
@@ -63,11 +58,6 @@ pub(super) fn cancel_sleep_timer() -> SleepTimerSnapshot {
 }
 
 #[tauri::command]
-pub(super) fn get_sleep_timer() -> SleepTimerSnapshot {
-    SleepTimerSnapshot::default()
-}
-
-#[tauri::command]
 pub(super) fn sync_alarms(_payload: SyncAlarmsPayload) -> Result<AlarmState, String> {
     Err("Android alarms are only available on Android".into())
 }
@@ -77,7 +67,6 @@ pub(super) fn get_alarm_state() -> AlarmState {
     AlarmState::default()
 }
 
-#[tauri::command]
 pub(super) fn restore_alarms(_payload: SyncAlarmsPayload) -> Result<AlarmState, String> {
     Err("Android alarms are only available on Android".into())
 }
@@ -127,12 +116,10 @@ pub(super) fn random_track(_payload: RandomTrackPayload) -> Result<TrackPick, St
     Err("Android folders are only available on Android".into())
 }
 
-#[tauri::command]
 pub(super) fn read_backup_file() -> Result<Option<String>, String> {
     Err("Android documents are only available on Android".into())
 }
 
-#[tauri::command]
 pub(super) fn save_backup_file(_payload: SaveBackupFilePayload) -> Result<Option<String>, String> {
     Err("Android documents are only available on Android".into())
 }

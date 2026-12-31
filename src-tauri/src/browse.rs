@@ -591,7 +591,6 @@ pub struct BrowseStation {
     /// Other submitted or checked addresses in this group of duplicates.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
-    pub homepage: String,
     /// The first tag, ready to go into a saved station.
     pub tag: String,
     /// The whole list as the directory has it, for the line underneath.
@@ -620,7 +619,6 @@ struct Raw {
     name: Option<String>,
     url: Option<String>,
     url_resolved: Option<String>,
-    homepage: Option<String>,
     tags: Option<String>,
     country: Option<String>,
     countrycode: Option<String>,
@@ -1207,7 +1205,6 @@ fn browse_station(entry: Raw) -> Option<BrowseStation> {
         url,
         resolved_url,
         aliases: Vec::new(),
-        homepage: clean_name(entry.homepage.as_deref().unwrap_or_default(), 200),
         tag: first_tag(&tags, 24),
         tags,
         country: clean_name(entry.country.as_deref().unwrap_or_default(), 40),
@@ -1528,6 +1525,48 @@ mod tests {
             assert_eq!(page.has_more, has_more);
             assert!(!page.limited);
         }
+    }
+
+    #[tokio::test]
+    async fn an_odd_or_missing_homepage_does_not_cost_the_page() {
+        let (directory, fixture) = directory_fixture(
+            r#"[
+                {"name":"Missing","url":"https://radio.example/missing","votes":5},
+                {"name":"Text","url":"https://radio.example/text","homepage":"https://radio.example","votes":4},
+                {"name":"Null","url":"https://radio.example/null","homepage":null,"votes":3},
+                {"name":"Number","url":"https://radio.example/number","homepage":7,"votes":2},
+                {"name":"Object","url":"https://radio.example/object","homepage":{"url":[]},"votes":"1"}
+            ]"#
+            .into(),
+        )
+        .await;
+        let page = search_with(
+            &directory,
+            Query {
+                limit: 5,
+                ..Query::default()
+            },
+        )
+        .await
+        .unwrap();
+        fixture.await.unwrap();
+        let stations: Vec<_> = page
+            .stations
+            .iter()
+            .map(|station| (station.name.as_str(), station.url.as_str(), station.votes))
+            .collect();
+        assert_eq!(
+            stations,
+            [
+                ("Missing", "https://radio.example/missing", 5),
+                ("Text", "https://radio.example/text", 4),
+                ("Null", "https://radio.example/null", 3),
+                ("Number", "https://radio.example/number", 2),
+                ("Object", "https://radio.example/object", 1),
+            ]
+        );
+        assert_eq!(page.offered, 5);
+        assert!(page.has_more);
     }
 
     #[tokio::test]

@@ -52,7 +52,8 @@ fn a_forward_delay_keeps_the_original_occurrence_receipt() {
 fn catch_up_remains_eligible_until_its_grace_expires() {
     let tick = clock(7, 10, 0);
     let last_tick = clock(6, 59, 59).timestamp();
-    assert!(schedule::missed_while_asleep(7, 0, &[3], &tick, last_tick));
+    let missed = schedule::missed_while_asleep_except(7, 0, &[3], None, &tick, last_tick);
+    assert!(missed);
     assert_eq!(
         scheduled_claim_key(THURSDAY_MORNING, None, &tick, &clock(7, 15, 0), None).as_deref(),
         Some("2026-12-31 07:00")

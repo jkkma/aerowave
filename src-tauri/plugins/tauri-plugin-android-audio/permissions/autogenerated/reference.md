@@ -10,12 +10,10 @@ Allows Aerowave to control its Android background radio player.
 - `allow-stop`
 - `allow-get-state`
 - `allow-set-volume`
-- `allow-set-player-fullscreen`
 - `allow-update-artwork`
 - `allow-set-metadata-enabled`
 - `allow-set-sleep-timer`
 - `allow-cancel-sleep-timer`
-- `allow-get-sleep-timer`
 - `allow-sync-alarms`
 - `allow-get-alarm-state`
 - `allow-skip-alarm`
@@ -27,8 +25,6 @@ Allows Aerowave to control its Android background radio player.
 - `allow-pick-folder`
 - `allow-folder-info`
 - `allow-random-track`
-- `allow-read-backup-file`
-- `allow-save-backup-file`
 
 ## Permission Table
 
@@ -165,32 +161,6 @@ Enables the get_alarm_state command without any pre-configured scope.
 <td>
 
 Denies the get_alarm_state command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
-`android-audio:allow-get-sleep-timer`
-
-</td>
-<td>
-
-Enables the get_sleep_timer command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
-`android-audio:deny-get-sleep-timer`
-
-</td>
-<td>
-
-Denies the get_sleep_timer command without any pre-configured scope.
 
 </td>
 </tr>
@@ -354,58 +324,6 @@ Denies the random_track command without any pre-configured scope.
 <tr>
 <td>
 
-`android-audio:allow-read-backup-file`
-
-</td>
-<td>
-
-Enables the read_backup_file command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
-`android-audio:deny-read-backup-file`
-
-</td>
-<td>
-
-Denies the read_backup_file command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
-`android-audio:allow-restore-alarms`
-
-</td>
-<td>
-
-Enables the restore_alarms command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
-`android-audio:deny-restore-alarms`
-
-</td>
-<td>
-
-Denies the restore_alarms command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
 `android-audio:allow-resume`
 
 </td>
@@ -432,32 +350,6 @@ Denies the resume command without any pre-configured scope.
 <tr>
 <td>
 
-`android-audio:allow-save-backup-file`
-
-</td>
-<td>
-
-Enables the save_backup_file command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
-`android-audio:deny-save-backup-file`
-
-</td>
-<td>
-
-Denies the save_backup_file command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
 `android-audio:allow-set-metadata-enabled`
 
 </td>
@@ -477,32 +369,6 @@ Enables the set_metadata_enabled command without any pre-configured scope.
 <td>
 
 Denies the set_metadata_enabled command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
-`android-audio:allow-set-player-fullscreen`
-
-</td>
-<td>
-
-Enables the set_player_fullscreen command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
-`android-audio:deny-set-player-fullscreen`
-
-</td>
-<td>
-
-Denies the set_player_fullscreen command without any pre-configured scope.
 
 </td>
 </tr>

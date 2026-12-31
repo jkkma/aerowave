@@ -1,38 +1,5 @@
 //! Stage a change without exposing it to later saves until persistence succeeds.
 
-/// Save a staged change and then replace the live value.
-///
-/// # Errors
-///
-/// Returns the persistence error and leaves the live value unchanged if the
-/// write fails.
-pub fn update<T: Clone, E>(
-    current: &mut T,
-    change: impl FnOnce(&mut T),
-    persist: impl FnOnce(&T) -> Result<(), E>,
-) -> Result<(), E> {
-    update_with(current, change, persist, |current, candidate| {
-        *current = candidate;
-    })
-}
-
-/// Publish related in-memory state only after the candidate reaches storage.
-/// The caller can hold any locks needed to make that publication indivisible.
-///
-/// # Errors
-///
-/// Returns the persistence error and skips the commit if the write fails.
-pub fn update_with<T: Clone, E>(
-    current: &mut T,
-    change: impl FnOnce(&mut T),
-    persist: impl FnOnce(&T) -> Result<(), E>,
-    commit: impl FnOnce(&mut T, T),
-) -> Result<(), E> {
-    let mut candidate = current.clone();
-    change(&mut candidate);
-    commit_candidate(candidate, persist, |candidate| commit(current, candidate))
-}
-
 /// Persist an owned candidate before publishing it. A persistence error leaves
 /// publication to a later attempt, even if the filesystem may have changed.
 ///
@@ -125,6 +92,27 @@ pub fn preserve_original<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn update<T: Clone, E>(
+        current: &mut T,
+        change: impl FnOnce(&mut T),
+        persist: impl FnOnce(&T) -> Result<(), E>,
+    ) -> Result<(), E> {
+        update_with(current, change, persist, |current, candidate| {
+            *current = candidate;
+        })
+    }
+
+    fn update_with<T: Clone, E>(
+        current: &mut T,
+        change: impl FnOnce(&mut T),
+        persist: impl FnOnce(&T) -> Result<(), E>,
+        commit: impl FnOnce(&mut T, T),
+    ) -> Result<(), E> {
+        let mut candidate = current.clone();
+        change(&mut candidate);
+        commit_candidate(candidate, persist, |candidate| commit(current, candidate))
+    }
 
     #[test]
     fn an_owned_candidate_is_published_only_after_a_successful_save() {

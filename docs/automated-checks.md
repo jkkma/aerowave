@@ -152,53 +152,19 @@ signing keys or connected devices are used. An added workflow is not a passing
 CI run: verify the hosted result after the branch is published. Branch-protection
 settings are managed separately.
 
-### One-time Windows 0.16.0 prerelease
+### Windows release validation
 
-The separately authorized publication job runs only for a push to this
-repository's `main`, only while the app version is exactly `0.16.0`, and only
-after every frontend/repository, Rust core and native-compile matrix job has
-succeeded for that same commit. The pushed head commit message must start with
-`Release Aerowave 0.16.0 prerelease`; ordinary later main commits do not attempt
-publication. Pull requests and manual check runs cannot publish. Future versions
-require deliberate workflow/helper changes; deliberately retrying publication
-of `0.16.0` fails on an existing tag or release rather than replacing either.
+The unsigned [Windows v0.16.0 prerelease](https://github.com/jkkma/aerowave/releases/tag/v0.16.0)
+was published on October 16, 2026 (UTC). Its [tagged workflow](https://github.com/jkkma/aerowave/blob/v0.16.0/.github/workflows/checks.yml)
+and [release notes](releases/0.16.0.md) document the retired one-time publisher.
 
-The hosted Windows Server 2022 image supplies Visual Studio 2022 with MSVC C++
-build tools and Windows SDK, Git, PowerShell 7, GitHub CLI and rustup. The job
-selects stable x64 MSVC Rust and Python 3.12, then builds the real release
-executable with `cargo build --release --locked --features tauri/custom-protocol
---bin aerowave`. The explicit dependency feature enables Tauri's production
-protocol configuration, matching a CLI release build. Tauri's tracked frontend
-is embedded directly, so the portable ZIP build does not need an npm
-install, NSIS installer build or signing material. `STATIC_VCRUNTIME=true` asks
-Tauri to link the Visual C++ runtime statically for the portable executable.
-Hosted-runner prerequisites
-are recorded in the [Windows image manifest](https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md).
-
-`tools/checks/release_windows.py` checks the executable's Windows file/product
-version and packages only when the staging directory, versioned ZIP and
-validation receipt are absent. It never invokes `package.py` against existing
-output. ZIP validation requires exactly the x64 EXE, x64 WebView2 loader DLL,
-README, licence and portable `data/README.txt`, verifies CRCs, and compares each
-member to its build/source bytes. The actual ZIP SHA-256 and exact source
-commit are appended to [the 0.16.0 notes](releases/0.16.0.md).
-
-Only this publication job gets `contents: write` through the built-in
-`GITHUB_TOKEN`. It creates `v0.16.0` once at the checked commit, creates a draft
-prerelease, uploads the ZIP without clobbering, downloads it into a fresh
-retained directory and verifies the checksum. It verifies the tag again before
-publishing the populated prerelease, with `make_latest: false`. No empty binary
-release is published. A failure after creating the tag/draft leaves them for
-inspection and stops; it does not delete, retag, overwrite assets, silently
-reuse a draft, or promote an incomplete release. Main-push runs are not
-automatically cancelled by later pushes during publication.
-
-This ZIP is an **unsigned Windows prerelease**. Packaged-window startup,
-audible radio/folder/emergency-tone playback, hidden-window scheduling and
-alarm controls on a real Windows device still need a smoke test. Android
-JVM/signing/device work remains separate and incomplete; this job publishes no
-Android debug or unsigned substitute. It does not update the stable Scoop
-manifest or claim release qualification for untested native behavior.
+The [Windows artifact workflow](../.github/workflows/windows-release-build.yml)
+retains the x64 portable ZIP and installer as workflow artifacts. It verifies
+file and product versions, exact ZIP membership, CRCs and expected build/source
+bytes, then runs a packaged WebView2 startup and playback smoke check. A separate
+Scoop lane checks the published install, update status and persisted data mapping.
+Follow the [Windows testing guide](windows-testing.md) for audible playback,
+hidden-window alarms, native alarm controls and sleep/wake qualification.
 
 ## Android and physical-device gates
 

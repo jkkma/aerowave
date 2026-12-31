@@ -573,26 +573,6 @@ async fn random_track(
     Ok(remember_pick(&state, &picked))
 }
 
-/// A readiness check must not consume the shuffle history used by real listening.
-#[tauri::command]
-async fn preview_track(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    path: String,
-) -> Result<TrackPick, String> {
-    require_desktop_feature()?;
-    let picked = pick_track(&app, &state, &path, false).await?;
-    Ok(TrackPick {
-        name: picked
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default(),
-        path: picked.path.to_string_lossy().to_string(),
-        total: picked.total,
-    })
-}
-
 /// A random track from the backup folder - what the webview reaches for when
 /// a stream will not play.
 #[tauri::command]
@@ -1127,19 +1107,6 @@ fn window_render_visible() -> bool {
     true
 }
 
-#[tauri::command]
-#[cfg(desktop)]
-fn hide_window(CommandApp(app): CommandApp<'_>) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.hide();
-        emit_render_visibility(app);
-    }
-}
-
-#[cfg(mobile)]
-#[tauri::command]
-fn hide_window() {}
-
 #[cfg(desktop)]
 pub(crate) fn emit_render_visibility(app: &AppHandle) {
     // Native getters wait on the UI thread. The alarm clock can call this while
@@ -1150,14 +1117,6 @@ pub(crate) fn emit_render_visibility(app: &AppHandle) {
             let _ = emitter.emit("window-render-visibility", visible);
         }
     });
-}
-
-#[tauri::command]
-fn quit_app(CommandApp(app): CommandApp<'_>) {
-    #[cfg(desktop)]
-    queue_window_action(app, WindowAction::Quit);
-    #[cfg(mobile)]
-    app.exit(0);
 }
 
 #[derive(Clone, Serialize)]
@@ -1745,7 +1704,6 @@ pub fn run() {
             pick_folder,
             folder_info,
             random_track,
-            preview_track,
             backup_track,
             probe_stream,
             relay_url,
@@ -1775,8 +1733,6 @@ pub fn run() {
             set_emergency_tone_volume,
             fade_emergency_tone,
             window_render_visible,
-            hide_window,
-            quit_app,
             request_window_action,
             acknowledge_window_action,
             complete_window_action,

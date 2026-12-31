@@ -66,14 +66,6 @@ impl Snooze {
 
 /// Leave due snoozes queued until a ring actually claims one. A slow source
 /// resolution can overlap an edit that cancels the occurrence.
-pub fn next_due_snooze<S: BuildHasher>(
-    pending: &mut HashMap<String, Snooze, S>,
-    now: i64,
-    busy: bool,
-) -> (Option<String>, Vec<String>) {
-    next_due_snooze_elapsed(pending, now, 0, busy)
-}
-
 pub fn next_due_snooze_elapsed<S: BuildHasher>(
     pending: &mut HashMap<String, Snooze, S>,
     now: i64,
@@ -128,17 +120,6 @@ pub fn cancelled_alarms(previous: &[(&str, bool)], current: &[(&str, bool)]) -> 
             },
         )
         .collect()
-}
-
-#[must_use]
-pub fn alarm_may_fire(
-    is_snooze: bool,
-    enabled: bool,
-    snooze: Option<Snooze>,
-    now: i64,
-    busy: bool,
-) -> bool {
-    alarm_may_fire_elapsed(is_snooze, enabled, snooze, now, 0, busy)
 }
 
 #[must_use]
@@ -335,17 +316,8 @@ pub fn future_skipped_occurrence<Tz: TimeZone>(
     (at.timestamp() > from.timestamp()).then_some(at.timestamp())
 }
 
-/// The most recent moment this alarm was due, at or before `now`. Used to
-/// work out whether its turn passed while the machine was asleep.
-pub fn last_occurrence_before<Tz: TimeZone>(
-    hour: u32,
-    minute: u32,
-    days: &[u32],
-    now: &DateTime<Tz>,
-) -> Option<i64> {
-    last_occurrence_before_except(hour, minute, days, None, now)
-}
-
+/// The most recent due moment at or before `now`. Recurring alarms can skip
+/// one local date.
 pub fn last_occurrence_before_except<Tz: TimeZone>(
     hour: u32,
     minute: u32,
@@ -372,16 +344,6 @@ pub fn last_occurrence_before_except<Tz: TimeZone>(
 }
 
 /// Did this alarm's moment pass unnoticed while the machine was asleep?
-pub fn missed_while_asleep<Tz: TimeZone>(
-    hour: u32,
-    minute: u32,
-    days: &[u32],
-    now: &DateTime<Tz>,
-    last_tick: i64,
-) -> bool {
-    missed_while_asleep_except(hour, minute, days, None, now, last_tick)
-}
-
 pub fn missed_while_asleep_except<Tz: TimeZone>(
     hour: u32,
     minute: u32,
@@ -401,19 +363,8 @@ pub fn missed_while_asleep_except<Tz: TimeZone>(
 }
 
 /// Recheck alarm priority immediately before a PC power action commits. The
-/// wall clock or saved alarms may change after the ordinary scheduler tick;
-/// `next_occurrence` skips the current minute and cannot answer this question.
-pub fn unclaimed_due_alarm<Tz: TimeZone>(
-    hour: u32,
-    minute: u32,
-    days: &[u32],
-    now: &DateTime<Tz>,
-    last_tick: i64,
-    last_fired_key: Option<&str>,
-) -> bool {
-    unclaimed_due_alarm_except(hour, minute, days, None, now, last_tick, last_fired_key)
-}
-
+/// wall clock or saved alarms may change after the ordinary scheduler tick.
+/// This recheck includes the current minute.
 pub fn unclaimed_due_alarm_except<Tz: TimeZone>(
     hour: u32,
     minute: u32,
@@ -433,7 +384,10 @@ pub fn unclaimed_due_alarm_except<Tz: TimeZone>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        missed_while_asleep_except as missed_alarm, unclaimed_due_alarm_except as unclaimed_alarm,
+        *,
+    };
     use chrono::{FixedOffset, NaiveDate};
 
     #[test]
@@ -442,25 +396,22 @@ mod tests {
             ("first".into(), Snooze::new(100)),
             ("second".into(), Snooze::new(110)),
         ]);
-        assert_eq!(
-            next_due_snooze(&mut pending, 120, false).0.as_deref(),
-            Some("first")
-        );
+        let (due, _) = next_due_snooze_elapsed(&mut pending, 120, 0, false);
+        assert_eq!(due.as_deref(), Some("first"));
         assert_eq!(pending.len(), 2);
         pending.remove("first");
-        assert_eq!(next_due_snooze(&mut pending, 121, true).0, None);
+        assert_eq!(next_due_snooze_elapsed(&mut pending, 121, 0, true).0, None);
         assert_eq!(pending.get("second").unwrap().at, 110);
         // The first alarm can ring longer than the catch-up grace period.
-        assert_eq!(next_due_snooze(&mut pending, 2000, true).0, None);
-        assert_eq!(
-            next_due_snooze(&mut pending, 2001, false).0.as_deref(),
-            Some("second")
-        );
-        assert!(alarm_may_fire(
+        assert_eq!(next_due_snooze_elapsed(&mut pending, 2000, 0, true).0, None);
+        let (due, _) = next_due_snooze_elapsed(&mut pending, 2001, 0, false);
+        assert_eq!(due.as_deref(), Some("second"));
+        assert!(alarm_may_fire_elapsed(
             true,
             false,
             pending.get("second").copied(),
             2001,
+            0,
             false
         ));
     }
@@ -472,7 +423,7 @@ mod tests {
             ("future".into(), Snooze::new(2000)),
         ]);
         assert_eq!(
-            next_due_snooze(&mut pending, 1000, true),
+            next_due_snooze_elapsed(&mut pending, 1000, 0, true),
             (None, vec!["old".into()])
         );
         assert_eq!(pending.len(), 1);
@@ -487,22 +438,25 @@ mod tests {
 
     #[test]
     fn a_cancelled_or_postponed_snooze_cannot_fire_after_source_resolution() {
-        assert!(!alarm_may_fire(true, true, None, 100, false));
-        assert!(!alarm_may_fire(
+        assert!(!alarm_may_fire_elapsed(true, true, None, 100, 0, false));
+        assert!(!alarm_may_fire_elapsed(
             true,
             true,
             Some(Snooze::new(110)),
             100,
+            0,
             false
         ));
-        assert!(!alarm_may_fire(false, false, None, 100, false));
+        assert!(!alarm_may_fire_elapsed(false, false, None, 100, 0, false));
         let ready = Snooze {
             at: 90,
             elapsed_deadline_ms: None,
             ready: true,
         };
-        assert!(alarm_may_fire(true, false, Some(ready), 100, false));
-        assert!(!alarm_may_fire(true, false, Some(ready), 100, true));
+        let can_fire_while_idle = alarm_may_fire_elapsed(true, false, Some(ready), 100, 0, false);
+        let can_fire_while_busy = alarm_may_fire_elapsed(true, false, Some(ready), 100, 0, true);
+        assert!(can_fire_while_idle);
+        assert!(!can_fire_while_busy);
     }
 
     #[test]
@@ -636,7 +590,7 @@ mod tests {
     fn a_missed_alarm_inside_the_grace_window_is_caught_up() {
         let now = at(7, 7, 35); // woke at 07:35
         let last_tick = at(7, 7, 20).timestamp(); // asleep since 07:20
-        assert!(missed_while_asleep(7, 30, &[], &now, last_tick));
+        assert!(missed_alarm(7, 30, &[], None, &now, last_tick));
     }
 
     #[test]
@@ -644,7 +598,7 @@ mod tests {
         let now = at(7, 7, 31);
         for seconds_asleep in [61, 75, 90] {
             let last_tick = now.timestamp() - seconds_asleep;
-            assert!(missed_while_asleep(7, 30, &[], &now, last_tick));
+            assert!(missed_alarm(7, 30, &[], None, &now, last_tick));
         }
     }
 
@@ -652,7 +606,7 @@ mod tests {
     fn an_alarm_missed_by_hours_is_left_alone() {
         let now = at(7, 12, 0);
         let last_tick = at(7, 6, 0).timestamp();
-        assert!(!missed_while_asleep(7, 30, &[], &now, last_tick));
+        assert!(!missed_alarm(7, 30, &[], None, &now, last_tick));
     }
 
     #[test]
@@ -660,7 +614,7 @@ mod tests {
         let now = at(7, 7, 31);
         for seconds_after_alarm in [0, 15] {
             let last_tick = at(7, 7, 30).timestamp() + seconds_after_alarm;
-            assert!(!missed_while_asleep(7, 30, &[], &now, last_tick));
+            assert!(!missed_alarm(7, 30, &[], None, &now, last_tick));
         }
     }
 
@@ -668,33 +622,36 @@ mod tests {
     fn catchup_requires_a_previous_tick_and_forward_clock_progress() {
         let now = at(7, 7, 31);
         for last_tick in [0, now.timestamp(), now.timestamp() + 60] {
-            assert!(!missed_while_asleep(7, 30, &[], &now, last_tick));
+            assert!(!missed_alarm(7, 30, &[], None, &now, last_tick));
         }
     }
 
     #[test]
     fn final_power_check_blocks_an_unclaimed_alarm_in_its_minute() {
         let now = at(7, 7, 30) + Duration::seconds(10);
-        assert!(unclaimed_due_alarm(
+        assert!(unclaimed_alarm(
             7,
             30,
             &[],
+            None,
             &now,
             now.timestamp() - 1,
             None
         ));
-        assert!(!unclaimed_due_alarm(
+        assert!(!unclaimed_alarm(
             7,
             30,
             &[],
+            None,
             &now,
             now.timestamp() - 1,
             Some("2026-09-07 07:30")
         ));
-        assert!(!unclaimed_due_alarm(
+        assert!(!unclaimed_alarm(
             7,
             30,
             &[1],
+            None,
             &now,
             now.timestamp() - 1,
             None
@@ -705,35 +662,39 @@ mod tests {
     fn final_power_check_catches_a_crossed_minute_within_grace() {
         let before = at(7, 7, 29) + Duration::seconds(50);
         let after = at(7, 7, 31) + Duration::seconds(10);
-        assert!(unclaimed_due_alarm(
+        assert!(unclaimed_alarm(
             7,
             30,
             &[],
+            None,
             &after,
             before.timestamp(),
             None
         ));
-        assert!(!unclaimed_due_alarm(
+        assert!(!unclaimed_alarm(
             7,
             30,
             &[],
+            None,
             &after,
             before.timestamp(),
             Some("2026-09-07 07:31")
         ));
-        assert!(!unclaimed_due_alarm(
+        assert!(!unclaimed_alarm(
             7,
             30,
             &[1],
+            None,
             &after,
             before.timestamp(),
             None
         ));
         let too_late = at(7, 7, 46);
-        assert!(!unclaimed_due_alarm(
+        assert!(!unclaimed_alarm(
             7,
             30,
             &[],
+            None,
             &too_late,
             before.timestamp(),
             None
@@ -744,11 +705,12 @@ mod tests {
     fn catchup_stops_at_the_grace_boundary() {
         let last_tick = at(7, 7, 29).timestamp();
         let boundary = at(7, 7, 45);
-        assert!(missed_while_asleep(7, 30, &[], &boundary, last_tick));
-        assert!(!missed_while_asleep(
+        assert!(missed_alarm(7, 30, &[], None, &boundary, last_tick));
+        assert!(!missed_alarm(
             7,
             30,
             &[],
+            None,
             &(boundary + Duration::seconds(1)),
             last_tick
         ));
@@ -1065,7 +1027,7 @@ mod tests {
             Some(following.timestamp())
         );
         assert_eq!(
-            last_occurrence_before(2, 30, &[6], &later),
+            last_occurrence_before_except(2, 30, &[6], None, &later),
             Some(earlier.timestamp())
         );
         for offset in [Duration::zero(), Duration::seconds(59)] {
@@ -1085,16 +1047,18 @@ mod tests {
         let snooze_key = (earlier + Duration::minutes(5))
             .format("%Y-%m-%d %H:%M")
             .to_string();
-        assert!(unclaimed_due_alarm(2, 30, &[6], &earlier, first_tick, None));
-        assert!(!unclaimed_due_alarm(
+        let due = unclaimed_alarm(2, 30, &[6], None, &earlier, first_tick, None);
+        assert!(due);
+        assert!(!unclaimed_alarm(
             2,
             30,
             &[6],
+            None,
             &later,
             last_tick,
             Some(&snooze_key)
         ));
-        assert!(!unclaimed_due_alarm(2, 30, &[6], &later, last_tick, None));
+        assert!(!unclaimed_alarm(2, 30, &[6], None, &later, last_tick, None));
     }
 
     /// Just before midnight, evaluated just after it: the alarm that has only
@@ -1103,7 +1067,7 @@ mod tests {
     fn a_late_alarm_is_caught_up_across_midnight() {
         let now = at(8, 0, 5); // 00:05 on the 8th
         let last_tick = at(7, 23, 50).timestamp(); // asleep since 23:50 on the 7th
-        assert!(missed_while_asleep(23, 55, &[], &now, last_tick));
+        assert!(missed_alarm(23, 55, &[], None, &now, last_tick));
     }
 
     #[test]
@@ -1111,6 +1075,6 @@ mod tests {
         let now = at(7, 7, 35);
         let last_tick = at(7, 7, 20).timestamp();
         // Tuesday-only alarm, and today is Monday.
-        assert!(!missed_while_asleep(7, 30, &[1], &now, last_tick));
+        assert!(!missed_alarm(7, 30, &[1], None, &now, last_tick));
     }
 }

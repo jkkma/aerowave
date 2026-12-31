@@ -624,10 +624,6 @@ pub struct DirectoryStreamGroups<'a> {
 }
 
 impl<'a> DirectoryStreamGroups<'a> {
-    pub fn add(&mut self, submitted: &'a str, resolved: &'a str) -> usize {
-        self.add_with_uuid(submitted, resolved, None)
-    }
-
     pub fn add_with_uuid(
         &mut self,
         submitted: &'a str,
@@ -682,12 +678,6 @@ impl<'a> DirectoryStreamGroups<'a> {
 pub struct DirectoryStreamIdentity {
     pub id: String,
     pub legacy_ids: Vec<String>,
-}
-
-/// The current identifier used for a new save.
-#[must_use]
-pub fn directory_stream_id(url: &str, resolved_url: &str) -> Option<String> {
-    directory_stream_identity(url, resolved_url).map(|identity| identity.id)
 }
 
 /// Remember a directory match without retaining its checked URL. A permanent
@@ -867,12 +857,6 @@ pub fn directory_tag_buckets<S: std::hash::BuildHasher>(
 /// search can find. A public stream may have several submissions with different
 /// countries or tags. Discarding the later submission globally would erase a
 /// real target bucket even though filtering by that bucket still returns it.
-pub fn tally_directory_facets<'a>(
-    entries: impl IntoIterator<Item = DirectoryFacetEntry<'a>>,
-) -> DirectoryFacetTally {
-    tally_directory_facets_with_uuids(entries.into_iter().map(|entry| (entry, None)), false)
-}
-
 pub fn tally_directory_facets_with_uuids<'a>(
     entries: impl IntoIterator<Item = (DirectoryFacetEntry<'a>, Option<&'a str>)>,
     exact: bool,
@@ -1052,19 +1036,12 @@ pub const BITRATE_BANDS: [BitrateBand; 9] = [
 
 /// Where in `BITRATE_BANDS` a reported rate falls, or `None` when it falls
 /// between them - including the 0 that means the directory has no bitrate for
-/// the station. The index is what a tally counting into a fixed row of slots
-/// wants; `bitrate_band` is the same answer for anyone who wants the band.
+/// the station. The index selects the slot in the bitrate tally.
 #[must_use]
 pub fn bitrate_band_index(kbps: u32) -> Option<usize> {
     BITRATE_BANDS
         .iter()
         .position(|band| kbps >= band.min && kbps <= band.max)
-}
-
-/// The band a reported rate falls in, on the same terms.
-#[must_use]
-pub fn bitrate_band(kbps: u32) -> Option<&'static BitrateBand> {
-    bitrate_band_index(kbps).map(|slot| &BITRATE_BANDS[slot])
 }
 
 /// The band a dropdown value names, or `None` for "any bitrate" - and for
@@ -1077,6 +1054,16 @@ pub fn bitrate_band_by_key(key: &str) -> Option<&'static BitrateBand> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn directory_stream_id(url: &str, resolved_url: &str) -> Option<String> {
+        directory_stream_identity(url, resolved_url).map(|identity| identity.id)
+    }
+
+    fn tally_directory_facets<'a>(
+        entries: impl IntoIterator<Item = DirectoryFacetEntry<'a>>,
+    ) -> DirectoryFacetTally {
+        tally_directory_facets_with_uuids(entries.into_iter().map(|entry| (entry, None)), false)
+    }
 
     #[test]
     fn reads_an_image_by_its_first_bytes() {
@@ -1533,7 +1520,7 @@ mod tests {
     }
 
     fn band_of(kbps: u32) -> Option<&'static str> {
-        bitrate_band(kbps).map(|band| band.key)
+        bitrate_band_index(kbps).map(|slot| BITRATE_BANDS[slot].key)
     }
 
     #[test]
@@ -1564,14 +1551,6 @@ mod tests {
         assert_eq!(band_of(56), None);
         assert_eq!(band_of(112), None);
         assert_eq!(band_of(319), None);
-    }
-
-    #[test]
-    fn the_index_and_the_band_are_the_same_answer() {
-        for kbps in [0u32, 1, 47, 48, 56, 192, 320, 321, 9999] {
-            let by_index = bitrate_band_index(kbps).map(|slot| BITRATE_BANDS[slot].key);
-            assert_eq!(by_index, band_of(kbps), "disagreed about {kbps}");
-        }
     }
 
     #[test]

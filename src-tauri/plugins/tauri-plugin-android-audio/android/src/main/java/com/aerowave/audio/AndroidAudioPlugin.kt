@@ -74,11 +74,6 @@ class SetVolumeArgs {
 }
 
 @InvokeArg
-class SetPlayerFullscreenArgs {
-  var enabled: Boolean = false
-}
-
-@InvokeArg
 class ArtworkArgs {
   var generation: Long = 0
   lateinit var sourceUrl: String
@@ -162,7 +157,7 @@ class AndroidAudioPlugin(private val activity: Activity) : Plugin(activity) {
     // A recreated WebView starts in the ordinary window layout even if the
     // previous page left the main activity in immersive mode.
     activity.runOnUiThread {
-      if (!activity.isFinishing && !activity.isDestroyed) applyPlayerFullscreen(false)
+      if (!activity.isFinishing && !activity.isDestroyed) restorePlayerSystemBars()
     }
     val restoredFromPreviousProcess = AudioStateStore.restoredFromPreviousProcess(activity)
     val stale = AudioStateStore.snapshot(activity)
@@ -305,39 +300,13 @@ class AndroidAudioPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
-  @Command
-  fun setPlayerFullscreen(invoke: Invoke) {
-    try {
-      val enabled = invoke.parseArgs(SetPlayerFullscreenArgs::class.java).enabled
-      activity.runOnUiThread {
-        try {
-          if (activity.isFinishing || activity.isDestroyed || !applyPlayerFullscreen(enabled)) {
-            invoke.reject("Player window is not available")
-          } else {
-            invoke.resolve()
-          }
-        } catch (error: Exception) {
-          invoke.reject(error.message ?: "Unable to change player fullscreen")
-        }
-      }
-    } catch (error: Exception) {
-      invoke.reject(error.message ?: "Unable to change player fullscreen")
-    }
-  }
-
-  private fun applyPlayerFullscreen(enabled: Boolean): Boolean {
-    val content = activity.findViewById<View>(android.R.id.content) ?: return false
+  private fun restorePlayerSystemBars() {
+    val content = activity.findViewById<View>(android.R.id.content) ?: return
     WindowInsetsControllerCompat(activity.window, content).apply {
-      systemBarsBehavior = if (enabled) {
-        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-      } else {
-        WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
-      }
-      if (enabled) hide(WindowInsetsCompat.Type.systemBars())
-      else show(WindowInsetsCompat.Type.systemBars())
+      systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+      show(WindowInsetsCompat.Type.systemBars())
     }
     ViewCompat.requestApplyInsets(content)
-    return true
   }
 
   @Command
@@ -389,13 +358,6 @@ class AndroidAudioPlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun cancelSleepTimer(invoke: Invoke) {
     PlaybackService.cancelSleepTimer(activity) { state ->
-      invoke.resolve(state.sleepTimer.toJsObject())
-    }
-  }
-
-  @Command
-  fun getSleepTimer(invoke: Invoke) {
-    PlaybackService.snapshot(activity) { state ->
       invoke.resolve(state.sleepTimer.toJsObject())
     }
   }

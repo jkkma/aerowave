@@ -15,8 +15,5 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.11.4"
-  },
-  "dependencies": {
-    "three": "^0.185.1"
   }
 }

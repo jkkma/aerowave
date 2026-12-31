@@ -3304,8 +3304,6 @@ function stepFolder(delta) {
 
 /** Rows per request. Two screenfuls: enough to browse, small enough to be quick. */
 const BROWSE_PAGE = 40;
-/** The backend deliberately caps directory traversal rather than pretending it is finite. */
-const BROWSE_MAX_OFFSET = 1000;
 /** What the directory calls each chosen filter, and what to call it in a list. */
 let browseTag = "";
 let browseTagLabel = "";
@@ -3674,7 +3672,6 @@ async function browseSearch(more, nameOverride, { refreshFacets = false } = {}) 
   if (more && browseResults.length > 0) syncBrowseBusyState();
   else renderBrowse();
   try {
-    const offset = browseOffset;
     const page = await invoke("browse_stations", {
       query: {
         name,
@@ -3683,7 +3680,7 @@ async function browseSearch(more, nameOverride, { refreshFacets = false } = {}) 
         codec: browseCodec,
         bitrate: browseBitrate,
         limit: BROWSE_PAGE,
-        offset,
+        offset: browseOffset,
       },
     });
     // A newer search started while this one was out: that one owns the list,
@@ -3699,9 +3696,7 @@ async function browseSearch(more, nameOverride, { refreshFacets = false } = {}) 
     rememberBrowseDirectoryUuids();
     // `offered` is counted before cleanup, so zero surviving rows cannot mean
     // end-of-results. Rust applies the explicit offset cap and reports this.
-    browseMore = typeof page.hasMore === "boolean"
-      ? page.hasMore
-      : page.offered >= BROWSE_PAGE && offset < BROWSE_MAX_OFFSET;
+    browseMore = page.hasMore;
     browseLimited = !!page.limited;
     browseSearched = true;
     browseNote(

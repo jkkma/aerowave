@@ -506,15 +506,23 @@ test("a cleaned-empty page retains More when the backend says another page exist
   assert.equal(h.evaluate("browseResults[0].name"), "Later");
 });
 
-test("legacy page replies cannot paginate beyond the explicit offset cap", async () => {
+test("the native page flags allow the last offset and stop further paging", async () => {
+  const offsets = [];
   const h = browseHarness(({ query }) => {
-    assert.equal(query.offset, 1000);
-    return { offered: 40, stations: [directoryStation("Cap", "https://cap.test/live")] };
+    offsets.push(query.offset);
+    return query.offset === 960
+      ? { offered: 40, hasMore: true, limited: false, stations: [] }
+      : { offered: 40, hasMore: false, limited: true, stations: [directoryStation("Cap", "https://cap.test/live")] };
   });
   seedSelects(h);
-  h.evaluate('browseName = "cap"; browseOffset = 1000; browseMore = true');
+  h.evaluate('browseName = "cap"; browseOffset = 960; browseMore = true');
   await h.evaluate("browseSearch(true)");
+  assert.equal(h.evaluate("browseMore"), true);
+  await h.el("#browse-list").querySelector(".browse-more").dispatch("click");
   assert.equal(h.evaluate("browseMore"), false);
+  assert.equal(h.el("#browse-list").querySelector(".browse-more"), null);
+  await h.evaluate("browseSearch(true)");
+  assert.deepEqual(offsets, [960, 1000]);
 });
 
 test("Browse explains a reached directory cap after keeping rows loaded so far", async () => {

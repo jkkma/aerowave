@@ -7,9 +7,8 @@ use tauri::{
 use crate::models::{
     AlarmIdPayload, AlarmLogExport, AlarmSettingsPayload, AlarmState, ArtworkPayload, FolderInfo,
     FolderPathPayload, MetadataEnabledPayload, PlayPayload, PlaybackState, RandomTrackPayload,
-    SaveBackupFilePayload, SetPlayerFullscreenPayload, SkipAlarmPayload, SleepTimerPayload,
-    SleepTimerSnapshot, StreamTitlePayload, SyncAlarmsPayload, TestAlarmPayload, TrackPick,
-    VolumePayload,
+    SaveBackupFilePayload, SkipAlarmPayload, SleepTimerPayload, SleepTimerSnapshot,
+    StreamTitlePayload, SyncAlarmsPayload, TestAlarmPayload, TrackPick, VolumePayload,
 };
 use serde::Serialize;
 
@@ -71,23 +70,10 @@ impl<'de, R: Runtime> CommandArg<'de, R> for &'de AndroidAudio<R> {
 }
 
 impl<R: Runtime> AndroidAudio<R> {
-    pub fn set_player_fullscreen(&self, payload: SetPlayerFullscreenPayload) -> Result<(), String> {
-        self.0
-            .run_mobile_plugin::<serde_json::Value>("setPlayerFullscreen", payload)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
-
     pub fn update_stream_title(&self, payload: StreamTitlePayload) -> Result<(), String> {
         self.0
             .run_mobile_plugin::<serde_json::Value>("updateStreamTitle", payload)
             .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
-
-    pub fn get_sleep_timer(&self) -> Result<SleepTimerSnapshot, String> {
-        self.0
-            .run_mobile_plugin("getSleepTimer", ())
             .map_err(|error| error.to_string())
     }
 
@@ -198,14 +184,6 @@ pub(super) fn set_volume<R: Runtime>(
 }
 
 #[tauri::command]
-pub(super) fn set_player_fullscreen<R: Runtime>(
-    audio: &AndroidAudio<R>,
-    payload: SetPlayerFullscreenPayload,
-) -> Result<(), String> {
-    audio.set_player_fullscreen(payload)
-}
-
-#[tauri::command]
 pub(super) fn update_artwork<R: Runtime>(
     audio: &AndroidAudio<R>,
     payload: ArtworkPayload,
@@ -249,13 +227,6 @@ pub(super) fn cancel_sleep_timer<R: Runtime>(
 }
 
 #[tauri::command]
-pub(super) fn get_sleep_timer<R: Runtime>(
-    audio: &AndroidAudio<R>,
-) -> Result<SleepTimerSnapshot, String> {
-    audio.get_sleep_timer()
-}
-
-#[tauri::command]
 pub(super) fn sync_alarms<R: Runtime>(
     audio: &AndroidAudio<R>,
     payload: SyncAlarmsPayload,
@@ -270,14 +241,6 @@ pub(super) fn sync_alarms<R: Runtime>(
 #[tauri::command]
 pub(super) fn get_alarm_state<R: Runtime>(audio: &AndroidAudio<R>) -> Result<AlarmState, String> {
     audio.get_alarm_state()
-}
-
-#[tauri::command]
-pub(super) fn restore_alarms<R: Runtime>(
-    audio: &AndroidAudio<R>,
-    payload: SyncAlarmsPayload,
-) -> Result<AlarmState, String> {
-    audio.restore_alarms(payload)
 }
 
 #[tauri::command]
@@ -378,19 +341,4 @@ pub(super) fn random_track<R: Runtime>(
         .0
         .run_mobile_plugin("randomTrack", payload)
         .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub(super) async fn read_backup_file<R: Runtime>(
-    audio: &AndroidAudio<R>,
-) -> Result<Option<String>, String> {
-    audio.read_backup_file().await
-}
-
-#[tauri::command]
-pub(super) async fn save_backup_file<R: Runtime>(
-    audio: &AndroidAudio<R>,
-    payload: SaveBackupFilePayload,
-) -> Result<Option<String>, String> {
-    audio.save_backup_file(payload).await
 }

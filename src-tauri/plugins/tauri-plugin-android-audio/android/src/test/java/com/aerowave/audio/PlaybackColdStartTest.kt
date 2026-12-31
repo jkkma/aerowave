@@ -5,11 +5,13 @@ import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
 import android.os.Looper
+import android.webkit.WebView
 import androidx.media3.exoplayer.ExoPlayer
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.PluginHandle
 import app.tauri.plugin.PluginManager
 import com.fasterxml.jackson.databind.ObjectMapper
+import java.time.Duration
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -125,6 +127,52 @@ class PlaybackColdStartTest {
         assertEquals(url, player(service).currentMediaItem?.localConfiguration?.uri.toString())
         assertTrue(player(service).playWhenReady)
         assertFalse(shadowOf(service).isStoppedBySelf)
+      } finally { controller.destroy() }
+    } finally { activity.pause().stop().destroy() }
+  }
+
+  @Test fun webViewReloadReadsActiveAndExpiredSleepTimersFromFullPlaybackState() {
+    val activity = Robolectric.buildActivity(QueuingActivity::class.java).setup()
+    try {
+      val host = activity.get()
+      val initial = plugin(host)
+      args.put("url", "content://fixture/track").put("sourceFolder", "content://fixture/music")
+      val queued = play(initial, host)
+      val controller = Robolectric.buildService(PlaybackService::class.java).create()
+      try {
+        val service = controller.get()
+        // The clock and bridge run without waiting for a document provider.
+        player(service).removeListener(service)
+        service.onStartCommand(queued, 0, 1)
+        assertEquals(STATUS_PAUSED, call(initial, "pause", JSONObject()).getString("status"))
+        val armed = call(initial, "setSleepTimer", JSONObject().put("minutes", 1))
+        val revision = armed.getLong("revision")
+
+        fun playbackAfterReload(): JSONObject {
+          val webView = WebView(host)
+          val reloaded = plugin(host)
+          return try {
+            reloaded.load(webView)
+            call(reloaded, "getState", JSONObject())
+          } finally { webView.destroy() }
+        }
+
+        val running = playbackAfterReload()
+        assertEquals(STATUS_PAUSED, running.getString("status"))
+        assertEquals(8L, running.getLong("generation"))
+        val active = running.getJSONObject("sleepTimer")
+        assertEquals(revision, active.getLong("revision"))
+        val timer = active.getJSONObject("timer")
+        assertEquals(armed.getJSONObject("timer").getLong("endsAtMs"), timer.getLong("endsAtMs"))
+        assertTrue(timer.getLong("remainingMs") in 1L..60_000L)
+
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMinutes(1))
+        val expired = playbackAfterReload()
+        assertEquals(STATUS_IDLE, expired.getString("status"))
+        val finished = expired.getJSONObject("sleepTimer")
+        assertEquals(revision + 1, finished.getLong("revision"))
+        assertEquals(SLEEP_OUTCOME_FINISHED, finished.getString("outcome"))
+        assertTrue(finished.isNull("timer"))
       } finally { controller.destroy() }
     } finally { activity.pause().stop().destroy() }
   }

@@ -17,11 +17,8 @@ use crate::{scheduler, AppState, CommandApp};
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupPreview {
-    data: AppData,
     station_count: usize,
     alarm_count: usize,
-    enabled_alarm_count: usize,
-    has_folder_paths: bool,
     warnings: Vec<String>,
 }
 
@@ -119,10 +116,7 @@ pub fn inspect_backup(content: &str) -> Result<BackupPreview, String> {
     Ok(BackupPreview {
         station_count: data.stations.len(),
         alarm_count: data.alarms.len(),
-        enabled_alarm_count: data.alarms.iter().filter(|a| a.enabled).count(),
-        has_folder_paths,
         warnings,
-        data,
     })
 }
 
