@@ -16,8 +16,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: checks-${{ github.workflow }}-${{ github.ref }}
-  # A later main push must not interrupt a tag/asset publication half-way.
+  # Each push has its own vendor delta. A shared group replaces pending runs.
+  group: checks-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -28,6 +28,9 @@ jobs:
     name: Frontend and repository (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    outputs:
+      # Only Linux emits a value. Empty matrix outputs do not overwrite it.
+      skip-rust: ${{ steps.rust-scope.outputs.skip }}
     strategy:
       fail-fast: false
       matrix:
@@ -37,6 +40,33 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check for documentation and contributor guidance changes only
+        id: rust-scope
+        if: >-
+          runner.os == 'Linux' && (github.event_name == 'pull_request' ||
+          (github.event_name == 'push' && toJSON(github.event.forced) == 'false' &&
+           github.event.head_commit.message && !startsWith(github.event.head_commit.message, 'Release ')))
+        continue-on-error: true
+        shell: bash
+        env:
+          BASE_SHA: ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.sha) || (github.event_name == 'push' && github.event.before) }}
+        run: |
+          # Prove the base is available and belongs to the tested history.
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 0
+          git merge-base --is-ancestor "$BASE_SHA" HEAD || exit 0
+          # An intentional empty commit still runs the Rust checks.
+          if git diff --quiet --no-ext-diff --no-textconv --ignore-submodules=none "$BASE_SHA" HEAD --; then
+            exit 0
+          elif [[ $? != 1 ]]; then
+            exit 0
+          fi
+          # Treat renames as deletion plus addition to inspect both paths.
+          if git diff --quiet --no-ext-diff --no-textconv --no-renames --ignore-submodules=none "$BASE_SHA" HEAD -- \
+              ':(top,exclude,literal)README.md' ':(top,exclude,literal)AGENTS.md' \
+              ':(top,exclude,glob)docs/**/*.md' \
+              ':(top,exclude,glob).agents/skills/**' ':(top,exclude,glob).codex/agents/**'; then
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '24'
@@ -54,15 +84,16 @@ jobs:
           AEROWAVE_CHECK_BASE: ${{ inputs.base || github.event.pull_request.base.sha || github.event.before }}
         run: npm run check:repository
 
+  # Keep the platform check names even when the job condition prevents scheduling.
   rust-core:
-    name: Rust core (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Rust core (ubuntu-24.04)
+    needs: regressions
+    if: &run-rust >-
+      ${{ !cancelled() &&
+      (needs.regressions.result != 'success' || needs.regressions.outputs.skip-rust != 'true') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2022]
-    steps:
+    steps: &rust-core-steps
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
@@ -71,15 +102,24 @@ jobs:
       - name: Test GUI-independent core with the committed lockfile
         run: cargo +stable test --manifest-path src-tauri/Cargo.toml --locked -p aerowave-core
 
+  rust-core-windows:
+    name: Rust core (windows-2022)
+    needs: regressions
+    if: *run-rust
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps: *rust-core-steps
+
   native-check:
-    name: Native compile check (${{ matrix.os }})
+    name: Native compile check (ubuntu-24.04)
+    needs: regressions
+    if: *run-rust
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
-      fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022]
-    steps:
+        os: [ubuntu-24.04]
+    steps: &native-steps
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
@@ -151,10 +191,23 @@ jobs:
               src-tauri/target/debug/examples/networkcheck
           '
 
+  native-check-windows:
+    name: Native compile check (windows-2022)
+    needs: regressions
+    if: *run-rust
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        os: [windows-2022]
+    steps: *native-steps
+
   prerelease-0-16-0:
     name: Publish Windows 0.16.0 prerelease
-    needs: [regressions, rust-core, native-check]
+    needs: [regressions, rust-core, rust-core-windows, native-check, native-check-windows]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'jkkma/aerowave' && startsWith(github.event.head_commit.message, 'Release Aerowave 0.16.0 prerelease')
+    # Serialize publication attempts after all of this push's checks succeed.
+    concurrency: checks-${{ github.workflow }}-windows-prerelease-0-16-0
     runs-on: windows-2022
     timeout-minutes: 60
     permissions:
