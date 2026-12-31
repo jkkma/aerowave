@@ -607,17 +607,17 @@ one recovery attempt. The native alarm controls also offer **Resume sound**.
 
 ### Zorin OS / Ubuntu Linux
 
-Download the x64 `.deb` from [Releases](https://github.com/jkkma/aerowave/releases),
-then install it with `sudo apt install ./Aerowave_<version>_amd64.deb` from the
-download directory. Open Aerowave from the applications menu. The package declares
-the WebKitGTK and GStreamer dependencies needed for the interface and audio
-playback. The 0.10.0 package was built and tested on Zorin OS 18.1 / Ubuntu 24.04.
+Download the x64 package `Aerowave_0.10.0_amd64.deb` from [v0.10.0](https://github.com/jkkma/aerowave/releases/tag/v0.10.0).
+From the download directory, run `sudo apt install ./Aerowave_0.10.0_amd64.deb` and open Aerowave from the applications menu.
+The package declares WebKitGTK and GStreamer dependencies for the interface and playback.
+It was built and tested on Zorin OS 18.1 / Ubuntu 24.04.
 
 To build from source, follow the [Linux setup and testing guide](https://github.com/jkkma/aerowave/blob/main/docs/linux-testing.md).
 
 Settings normally live in `~/.config/com.aerowave.radio/aerowave.json`, or under
 `$XDG_CONFIG_HOME/com.aerowave.radio/` when that variable is set. Settings shows the
 active settings location.
+For portable builds, a sibling `data` directory takes precedence and stores settings in `data/aerowave.json`.
 
 ### Windows
 
@@ -717,8 +717,7 @@ cargo --config 'profile.dev.package.reqwest.debug=2' build --manifest-path src-t
 
 The [Linux testing guide](https://github.com/jkkma/aerowave/blob/main/docs/linux-testing.md) covers native builds and playback
 checks. The [Windows testing guide](https://github.com/jkkma/aerowave/blob/main/docs/windows-testing.md) preserves native input
-and accessibility lessons, and the [development handoff](https://github.com/jkkma/aerowave/blob/main/docs/development-handoff.md)
-records the older local work that still needs reconciliation with this version.
+and accessibility lessons. The [development handoff](https://github.com/jkkma/aerowave/blob/main/docs/development-handoff.md) records the September 2026 power-feature migration.
 
 ```
 src/                 index.html, styles.css, app.js  — the face and playback
@@ -747,11 +746,6 @@ while you were already looking at it. The Rust thread ticks once a second and
 emits `alarm-fire`; the webview plays the selected media while a separate native
 audio thread owns the offline emergency tone. Snooze goes back through Rust for
 the same reason.
-
-Config lives in `data/aerowave.json` beside the executable when that folder exists.
-Otherwise it uses `%APPDATA%\com.aerowave.radio\aerowave.json` on Windows and
-`$XDG_CONFIG_HOME/com.aerowave.radio/aerowave.json` on Linux, with `~/.config` as the
-Linux default when `XDG_CONFIG_HOME` is unset.
 
 `python tools/package.py --build` produces the portable zip the Scoop manifest points
 at, and prints its SHA-256. The first pack also creates `dist/Aerowave`. To test

@@ -2,13 +2,6 @@
 //!
 //! Why this exists: a media element cannot choose its own request headers, and
 //! a number of broadcasters decide whether to answer on the strength of them.
-//! `SomaFM` returns `403 text/html` to the webview's User-Agent and
-//! `200 audio/mpeg` to an ordinary browser's - measured by sending both down
-//! the same proxy and changing nothing else, which is also how the guess that
-//! this was a codec problem was ruled out. `MEDIA_ERR_SRC_NOT_SUPPORTED` is
-//! what the element reports for a 403 error page, for a refused connection and
-//! for a codec it cannot decode alike, so "cannot decode" was never what it
-//! actually meant.
 //!
 //! Relaying also puts playlist resolution, redirects and Shoutcast v1 on the
 //! side that already knows how to do all three.
@@ -526,30 +519,24 @@ impl Relay {
             content_type,
             &source.info.url,
         );
+        // `primed` is stream, not preamble: the metadata blocks are counted
+        // from the first body byte, so it goes through the same strip as
+        // everything after it.
+        if !source.primed.is_empty() {
+            pipe.write(socket, &source.primed).await?;
+        }
         match source.body {
-            RelayBody::Http { response, primed } => {
+            RelayBody::Http(response) => {
                 // reqwest has already undone the chunked framing. Forwarding
                 // the upstream socket raw instead would splice the chunk
                 // sizes into the audio, which is silence with extra steps.
-                if !primed.is_empty() {
-                    pipe.write(socket, &primed).await?;
-                }
                 let mut body = response.bytes_stream();
                 while let Some(chunk) = body.next().await {
                     let Ok(chunk) = chunk else { break };
                     pipe.write(socket, &chunk).await?;
                 }
             }
-            RelayBody::Icy {
-                socket: mut upstream,
-                primed,
-            } => {
-                // `primed` is stream, not preamble: the metadata blocks are
-                // counted from the first body byte, so it goes through the
-                // same strip as everything after it.
-                if !primed.is_empty() {
-                    pipe.write(socket, &primed).await?;
-                }
+            RelayBody::Icy(mut upstream) => {
                 let mut chunk = vec![0u8; 16 * 1024];
                 loop {
                     let Ok(Ok(read)) =

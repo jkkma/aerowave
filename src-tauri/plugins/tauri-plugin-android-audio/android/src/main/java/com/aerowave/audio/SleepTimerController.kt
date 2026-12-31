@@ -14,7 +14,6 @@ internal data class SleepTimerSnapshot(
   val revision: Long = 0,
   val timer: SleepTimerInfo? = null,
   val outcome: String? = null,
-  val error: String? = null,
   val lastFinishedRevision: Long = 0,
 )
 
@@ -41,7 +40,6 @@ internal class SleepTimerController(
       revision = current.revision + 1,
       timer = SleepTimerInfo(minutes, wallDeadline, elapsedDeadline, durationMs),
       outcome = null,
-      error = null,
     )
     return snapshot()
   }
@@ -52,7 +50,6 @@ internal class SleepTimerController(
       revision = current.revision + 1,
       timer = null,
       outcome = SLEEP_OUTCOME_CANCELLED,
-      error = null,
     )
     return snapshot()
   }
@@ -65,7 +62,6 @@ internal class SleepTimerController(
       revision = finishedRevision,
       timer = null,
       outcome = SLEEP_OUTCOME_FINISHED,
-      error = null,
       lastFinishedRevision = finishedRevision,
     )
     return true

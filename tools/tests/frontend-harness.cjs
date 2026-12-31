@@ -12,6 +12,7 @@ class Element {
     this.style = { setProperty() {} };
     this.attributes = new Map();
     this.handlers = new Map();
+    this.captureHandlers = new Map();
     this.className = "";
     this.textContent = "";
     this.value = "";
@@ -56,24 +57,40 @@ class Element {
   setAttribute(key, value) { this.attributes.set(key, String(value)); }
   getAttribute(key) { return this.attributes.get(key) ?? null; }
   removeAttribute(key) { this.attributes.delete(key); if (key === "src") this.src = ""; }
-  addEventListener(type, handler) {
-    if (!this.handlers.has(type)) this.handlers.set(type, []);
-    this.handlers.get(type).push(handler);
+  addEventListener(type, handler, options) {
+    const handlers = options === true || options?.capture ? this.captureHandlers : this.handlers;
+    if (!handlers.has(type)) handlers.set(type, []);
+    handlers.get(type).push(handler);
   }
-  removeEventListener(type, handler) {
-    this.handlers.set(type, (this.handlers.get(type) || []).filter((fn) => fn !== handler));
+  removeEventListener(type, handler, options) {
+    const handlers = options === true || options?.capture ? this.captureHandlers : this.handlers;
+    handlers.set(type, (handlers.get(type) || []).filter((fn) => fn !== handler));
   }
   async dispatch(type, options = {}) {
     const event = {
       type, target: this, currentTarget: this, defaultPrevented: false, stopped: false,
       preventDefault() { this.defaultPrevented = true; },
       stopPropagation() { this.stopped = true; },
+      stopImmediatePropagation() { this.stopped = this.immediateStopped = true; },
       ...options,
     };
     const pending = [];
-    for (let node = this; node; node = event.stopped ? null : node.parentElement) {
+    const path = [];
+    for (let node = this; node; node = node.parentElement) path.push(node);
+    const dispatchTo = (node, handlers) => {
       event.currentTarget = node;
-      for (const handler of node.handlers.get(type) || []) pending.push(handler(event));
+      for (const handler of handlers.get(type) || []) {
+        if (event.immediateStopped) break;
+        pending.push(handler(event));
+      }
+    };
+    for (const node of [...path].reverse()) {
+      if (event.stopped) break;
+      dispatchTo(node, node.captureHandlers);
+    }
+    for (const node of path) {
+      if (event.stopped) break;
+      dispatchTo(node, node.handlers);
     }
     await Promise.all(pending);
     return event;
@@ -144,6 +161,7 @@ function createHarness(options = {}) {
   document.querySelector = (selector) => selector.startsWith("#") ? el(selector) : (queries.get(selector)?.[0] || null);
   document.querySelectorAll = (selector) => queries.get(selector) || [];
   queries.set("[data-setting='wakeForAlarms'] .sw", [el("#wake-switch")]);
+  options.seedDom?.({ document, el });
   class Audio extends Element {
     constructor() {
       super("audio");
@@ -245,4 +263,51 @@ function createHarness(options = {}) {
 }
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
-module.exports = { createHarness, deferred, flush, Element };
+
+function option(value, label) {
+  const el = new Element("option");
+  el.value = value;
+  el.textContent = label;
+  return el;
+}
+
+function editorHarness(options) {
+  const h = createHarness(options);
+  const days = Array.from({ length: 7 }, (_, day) => {
+    const button = new Element("button");
+    button.dataset.day = String(day);
+    return button;
+  });
+  const presets = ["once", "weekdays", "weekends", "daily"].map((repeat) => {
+    const button = new Element("button");
+    button.dataset.repeat = repeat;
+    return button;
+  });
+  h.queries.set("#al-days button", days);
+  h.queries.set("#al-repeat-presets .chip", presets);
+  const quick = [15, 30].map((minutes) => {
+    const button = new Element("button");
+    button.dataset.mins = String(minutes);
+    return button;
+  });
+  h.queries.set("#al-quick .chip", quick);
+  h.evaluate('clockNow = {hour:6, minute:0}; state.stations = [{id:"radio",name:"Morning radio"}]; wire()');
+  return { h, days, presets, quick };
+}
+
+function seedTabs(h, names) {
+  h.queries.set(".tab", names.map((name, index) => {
+    const tab = h.el(`#tab-${name}`);
+    tab.dataset.pane = name;
+    tab.classList.toggle("on", index === 0);
+    return tab;
+  }));
+  h.queries.set(".pane", names.map((name, index) => {
+    const pane = h.el(`#pane-${name}`);
+    pane.id = `pane-${name}`;
+    pane.classList.toggle("on", index === 0);
+    return pane;
+  }));
+}
+
+module.exports = { createHarness, deferred, flush, Element, option, editorHarness, seedTabs };

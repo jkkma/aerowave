@@ -33,7 +33,8 @@ const results = h => h.el("#readiness-list").children.map(row => row.children.ma
 
 test("desktop readiness inspects configuration without HTTP probes or playback and never verifies audible wake", async () => {
   const h = harness();
-  await h.evaluate("alarmReadiness.refresh()");
+  h.evaluate("wire()");
+  await h.el("#readiness-check").dispatch("click");
   const text = results(h);
   assert.match(text, /Next scheduled alarm · Scheduled Morning · .*07:30/);
   assert.match(text, /Selected station · Saved link found Morning radio/);
@@ -234,7 +235,7 @@ test("slow folder providers time out; retries reuse existing work and cap unfini
   await flush();
 });
 
-test("returning from system settings expires the old snapshot instead of retaining stale volume", async () => {
+test("returning focus expires the previous desktop readiness snapshot", async () => {
   const h = harness();
   h.evaluate("wire()");
   await h.evaluate("alarmReadiness.refresh()");
@@ -277,8 +278,16 @@ test("readiness and Android sync fall back cleanly when structuredClone is unava
       : undefined,
   });
   h.evaluate("structuredClone = undefined");
+  await h.evaluate("refreshAndroidAlarms()");
   await h.evaluate("alarmReadiness.refresh()");
   assert.match(results(h), /Saved settings · Readable/);
+  assert.match(results(h), /Selected station · Saved link found Morning radio/);
+  assert.match(results(h), /Backup folder · Files found 3 supported audio files/);
   await h.evaluate("syncAndroidAlarms(false)");
-  assert.equal(h.calls.some(c => c.command.endsWith("|sync_alarms")), true);
+  assert.deepEqual(h.calls.filter(({ command }) => command.endsWith("|sync_alarms"))
+    .map(({ args }) => JSON.parse(JSON.stringify(args.payload))), [{
+    stations: [{ id: "radio", name: "Morning radio", url: "https://radio.test/live" }],
+    backupFolder: "/backup", expectedRevision: 1,
+  }]);
+  assert.equal(h.evaluate("androidAlarmSnapshot.revision"), 2);
 });

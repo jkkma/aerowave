@@ -42,6 +42,9 @@ import java.util.concurrent.Executor
 import java.util.concurrent.FutureTask
 import java.util.concurrent.RejectedExecutionException
 
+private fun RingingRecord.shouldAutoSnooze(): Boolean =
+  trigger != "test" && autoSnoozesUsed < alarm.autoSnoozes
+
 class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
   private val handler = Handler(Looper.getMainLooper())
   private lateinit var player: ExoPlayer
@@ -75,7 +78,7 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
   private var userAgent = "Aerowave/0.0.0"
   private lateinit var ringWakeLock: PowerManager.WakeLock
   private lateinit var preparationWakeLock: PowerManager.WakeLock
-  internal var sourceExecutor: Executor = AlarmSourceTasks
+  internal var sourceExecutor: Executor = alarmSourceTasks
   internal var stationStreamResolver: (String, String) -> ResolvedAlarmStream = AlarmStreamResolver::resolve
   internal var folderTrackResolver: (Context, String, String?) -> TrackPick = { context, folder, exclude ->
     DocumentLibrary.randomTrack(context, folder, exclude).also {
@@ -177,11 +180,7 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
   }
   private val autoStop = Runnable {
     val current = ring ?: return@Runnable
-    if (current.trigger != "test" && current.autoSnoozesUsed < current.alarm.autoSnoozes) {
-      finishRing(current.occurrenceId, snooze = true, auto = true, origin = "automatic_timeout")
-    } else {
-      finishRing(current.occurrenceId, snooze = false, auto = true, origin = "automatic_timeout")
-    }
+    finishRing(current.occurrenceId, snooze = current.shouldAutoSnooze(), auto = true, origin = "automatic_timeout")
   }
   private val progressWatchdog = object : Runnable {
     override fun run() {
@@ -324,8 +323,6 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
       mapOf("startId" to startId, "flags" to flags, "action" to when (intent?.action) {
         ACTION_PREPARE -> "prepare"
         ACTION_RING -> "ring"
-        ACTION_SNOOZE -> "snooze"
-        ACTION_DISMISS -> "dismiss"
         null -> "restart"
         else -> "unknown"
       }))
@@ -345,12 +342,7 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
           }
         }
         else -> {
-          when (intent?.action) {
-            ACTION_RING -> startRing(intent.getStringExtra(EXTRA_OCCURRENCE_ID))
-            ACTION_SNOOZE -> finishRing(intent.getStringExtra(EXTRA_OCCURRENCE_ID), true, false)
-            ACTION_DISMISS -> finishRing(intent.getStringExtra(EXTRA_OCCURRENCE_ID), false, false)
-            else -> startRing(null)
-          }
+          startRing(if (intent?.action == ACTION_RING) occurrence else null)
           START_REDELIVER_INTENT
         }
       }
@@ -403,10 +395,6 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
   }
 
   private fun startPreparation(intent: Intent) {
-    if (ring != null) {
-      AlarmEventLog.record(this, "prepare.rejected", ring?.occurrenceId, mapOf("reason" to "ring_active"))
-      return
-    }
     val alarmId = intent.getStringExtra(EXTRA_ALARM_ID) ?: return
     val occurrenceId = intent.getStringExtra(EXTRA_OCCURRENCE_ID) ?: return
     val expectedAtMs = intent.getLongExtra(EXTRA_AT_MS, -1L)
@@ -496,13 +484,7 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
     diagnostics?.sourceStart("station", uri, isHls)
     player.volume = 0f
     player.repeatMode = Player.REPEAT_MODE_OFF
-    val item = MediaItem.Builder()
-      .setUri(uri)
-      .setMediaId(uri)
-      .setMediaMetadata(MediaMetadata.Builder().setTitle(candidate.stationName).build())
-      .apply { if (isHls) setMimeType(MimeTypes.APPLICATION_M3U8) }
-      .build()
-    player.setMediaItem(item)
+    player.setMediaItem(alarmMediaItem(uri, candidate.stationName, isHls))
     player.prepare()
     player.play()
   }
@@ -713,8 +695,7 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
     onFailure: (Throwable, Long) -> Unit,
   ) {
     invalidateSourceResolution()
-    // Selection has its own deadline: no player exists yet for the playback
-    // watchdog to observe, and a DocumentsProvider can ignore cancellation.
+    // Playback progress cannot time source selection, and providers can ignore cancellation.
     handler.removeCallbacks(progressWatchdog)
     fadeProgress.pause()
     val token = sourceResolutionToken
@@ -1029,13 +1010,7 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
     resetProgressLogging()
     handler.removeCallbacks(progressWatchdog)
     handler.post(progressWatchdog)
-    val item = MediaItem.Builder()
-      .setUri(uri)
-      .setMediaId(uri)
-      .setMediaMetadata(MediaMetadata.Builder().setTitle(title).build())
-      .apply { if (isHls) setMimeType(MimeTypes.APPLICATION_M3U8) }
-      .build()
-    player.setMediaItem(item)
+    player.setMediaItem(alarmMediaItem(uri, title, isHls))
     player.prepare()
     if (focusGranted && !focusPaused) player.play()
     updateRingingSource(
@@ -1139,6 +1114,17 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
     }
   }
 
+  private fun alarmMediaItem(uri: String, title: String, isHls: Boolean): MediaItem =
+    MediaItem.Builder()
+      .setUri(uri)
+      .setMediaId(uri)
+      .setMediaMetadata(MediaMetadata.Builder().setTitle(title).build())
+      .apply { if (isHls) setMimeType(MimeTypes.APPLICATION_M3U8) }
+      .build()
+
+  private fun lacksPlayableAudio(tracks: Tracks): Boolean =
+    !tracks.isEmpty && !hasPlayableAudioTrack(tracks)
+
   override fun onPlaybackStateChanged(playbackState: Int) {
     diagnostics?.playerState(playbackState, player.isLoading, player.isPlaying)
     if (ring != null || preparation != null) AlarmEventLog.record(this, "source.player_state",
@@ -1147,8 +1133,8 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
         "isLoading" to player.isLoading, "isPlaying" to player.isPlaying,
         "duringPreparation" to (ring == null)))
     if (preparation != null && ring == null) {
-      if (playbackState == Player.STATE_READY && !player.currentTracks.isEmpty &&
-        !hasPlayableAudioTrack(player.currentTracks)) retryPreparation("no_audio_track")
+      if (playbackState == Player.STATE_READY && lacksPlayableAudio(player.currentTracks))
+        retryPreparation("no_audio_track")
       else if (playbackState == Player.STATE_ENDED && preparationUri != null) {
         retryPreparation("station_ended")
       }
@@ -1193,8 +1179,8 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
     diagnostics?.tracks(tracks)
     logSelectedFormats(tracks)
     if (preparation != null && ring == null) {
-      if (player.playbackState == Player.STATE_READY && !tracks.isEmpty &&
-        !hasPlayableAudioTrack(tracks)) retryPreparation("no_audio_track")
+      if (player.playbackState == Player.STATE_READY && lacksPlayableAudio(tracks))
+        retryPreparation("no_audio_track")
       return
     }
     rejectSourceWithoutAudio()
@@ -1502,7 +1488,6 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
   }
 
   private fun createChannel() {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
     val audio = PlatformAudioAttributes.Builder()
       .setUsage(PlatformAudioAttributes.USAGE_ALARM)
       .setContentType(PlatformAudioAttributes.CONTENT_TYPE_MUSIC)
@@ -1661,10 +1646,6 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
     }
   }
 
-  private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-    enqueueFocusChange(change, focusRequestToken, ring?.occurrenceId)
-  }
-
   private fun retryAlarmFocus(origin: String) {
     if (ring == null || completionFade.action != null) return
     cancelFocusRecovery()
@@ -1683,21 +1664,14 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
       .setUsage(PlatformAudioAttributes.USAGE_MEDIA)
       .setContentType(PlatformAudioAttributes.CONTENT_TYPE_MUSIC)
       .build()
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      audioFocusRequest?.let(audioManager::abandonAudioFocusRequest)
-      val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-        .setAudioAttributes(attributes)
-        .setAcceptsDelayedFocusGain(true)
-        .setOnAudioFocusChangeListener(listener, handler)
-        .build()
-      audioFocusRequest = request
-      applyFocusRequestResult(audioManager.requestAudioFocus(request))
-    } else {
-      @Suppress("DEPRECATION")
-      applyFocusRequestResult(audioManager.requestAudioFocus(
-        listener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
-      ))
-    }
+    audioFocusRequest?.let(audioManager::abandonAudioFocusRequest)
+    val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+      .setAudioAttributes(attributes)
+      .setAcceptsDelayedFocusGain(true)
+      .setOnAudioFocusChangeListener(listener, handler)
+      .build()
+    audioFocusRequest = request
+    applyFocusRequestResult(audioManager.requestAudioFocus(request))
   }
 
   private fun applyFocusRequestResult(result: Int) {
@@ -1720,13 +1694,8 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
     cancelFocusRecovery()
     focusRecoverable = false
     AlarmEventLog.record(this, "focus.abandon", ring?.occurrenceId)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      audioFocusRequest?.let(audioManager::abandonAudioFocusRequest)
-      audioFocusRequest = null
-    } else {
-      @Suppress("DEPRECATION")
-      audioManager.abandonAudioFocus(focusListener)
-    }
+    audioFocusRequest?.let(audioManager::abandonAudioFocusRequest)
+    audioFocusRequest = null
     focusGranted = false
     focusPaused = false
     focusError = null
@@ -1849,11 +1818,6 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
       }
     }
 
-    @JvmStatic
-    fun dismissIfMatching(context: Context, occurrenceId: String) {
-      stopIfMatching(context, occurrenceId, snooze = false)
-    }
-
     internal fun activeOccurrenceId(): String? =
       instance?.ring?.occurrenceId ?: pendingOccurrenceId
 
@@ -1959,8 +1923,7 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
           if (current.occurrenceId != occurrenceId) return@post
           service.finishRing(
             occurrenceId,
-            snooze = current.trigger != "test" &&
-              current.autoSnoozesUsed < current.alarm.autoSnoozes,
+            snooze = current.shouldAutoSnooze(),
             auto = true,
             origin = "automatic_timeout",
           )
@@ -1969,7 +1932,7 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
       }
       val current = AlarmStateStore.snapshot(context).ringing ?: return
       if (current.occurrenceId != occurrenceId) return
-      val snooze = current.trigger != "test" && current.autoSnoozesUsed < current.alarm.autoSnoozes
+      val snooze = current.shouldAutoSnooze()
       AlarmEventLog.record(context, "ring.finish_requested", occurrenceId,
         mapOf("origin" to "automatic_timeout", "snooze" to snooze, "auto" to true, "liveService" to false))
       try {
@@ -1987,17 +1950,9 @@ class AlarmPlaybackService : Service(), Player.Listener, SensorEventListener {
       NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID)
     }
 
-    internal fun alarmChannelEnabled(context: Context): Boolean {
-      if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
-      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
-      return context.getSystemService(NotificationManager::class.java)
-        .getNotificationChannel(CHANNEL_ID)?.importance != NotificationManager.IMPORTANCE_NONE
-    }
-
     internal fun alarmChannelImportance(context: Context): Int? =
-      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) null else
-        context.getSystemService(NotificationManager::class.java)
-          .getNotificationChannel(CHANNEL_ID)?.importance
+      context.getSystemService(NotificationManager::class.java)
+        .getNotificationChannel(CHANNEL_ID)?.importance
   }
 }
 

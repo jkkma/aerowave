@@ -215,11 +215,9 @@ test("Android skips queue behind sync writes and use the revision returned by th
   const first = { alarmId: "wake", nextAtMs: firstAtMs, skippedAtMs: null };
   const later = { alarmId: "wake", nextAtMs: followingAtMs, skippedAtMs: firstAtMs };
   let latest = androidSnapshot(7, [alarm], [first]);
-  let skipPayload = null;
-  const h = createHarness({ navigator: androidNavigator, invoke: (command, args) => {
+  const h = createHarness({ navigator: androidNavigator, invoke: (command) => {
     if (command.endsWith("|sync_alarms")) return syncResult.promise;
     if (command.endsWith("|skip_alarm")) {
-      skipPayload = args.payload;
       latest = androidSnapshot(9, [makeAlarm({ skipDate: "2031-02-03" })], [later]);
       return latest;
     }
@@ -243,12 +241,8 @@ test("Android skips queue behind sync writes and use the revision returned by th
   syncResult.resolve(latest);
   await flush();
   const skipCall = h.calls.find((call) => call.command.endsWith("|skip_alarm"));
-  assert.ok(skipCall);
-  assert.deepEqual(JSON.parse(JSON.stringify(skipPayload)), {
-    id: "wake", skip: true, expectedAtMs: firstAtMs, expectedRevision: 8,
-  });
-  assert.deepEqual(JSON.parse(JSON.stringify(skipCall.args)), {
-    payload: JSON.parse(JSON.stringify(skipPayload)),
+  assert.deepEqual(JSON.parse(JSON.stringify(skipCall?.args ?? null)), {
+    payload: { id: "wake", skip: true, expectedAtMs: firstAtMs, expectedRevision: 8 },
   });
 
   await Promise.all([sync, click]);

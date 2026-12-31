@@ -1,27 +1,9 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { createHarness, deferred, Element } = require("./frontend-harness.cjs");
-
-function editorHarness(options) {
-  const h = createHarness(options);
-  const days = Array.from({ length: 7 }, (_, day) => {
-    const button = new Element("button");
-    button.dataset.day = String(day);
-    return button;
-  });
-  const presets = ["once", "weekdays", "weekends", "daily"].map((repeat) => {
-    const button = new Element("button");
-    button.dataset.repeat = repeat;
-    return button;
-  });
-  h.queries.set("#al-days button", days);
-  h.queries.set("#al-repeat-presets .chip", presets);
-  h.evaluate('clockNow = {hour:6, minute:0}; state.stations = [{id:"radio",name:"Morning radio"}]; wire()');
-  return { h, days, presets };
-}
+const { createHarness, deferred, Element, editorHarness } = require("./frontend-harness.cjs");
 
 test("repeat presets, custom days and Ring in keep the saved repeat and accessible state in sync", async () => {
-  const { h, days, presets } = editorHarness({ invoke: command => command === "local_time" ? { hour: 8, minute: 15 } : undefined });
+  const { h, days, presets, quick } = editorHarness({ invoke: command => command === "local_time" ? { hour: 8, minute: 15 } : undefined });
   h.evaluate("openAlarmEditor(null)");
   h.el("#al-station").value = "radio";
   await presets[1].dispatch("click");
@@ -31,7 +13,8 @@ test("repeat presets, custom days and Ring in keep the saved repeat and accessib
   assert.deepEqual(Array.from(h.evaluate("editorDays")), [0, 1, 2, 3]);
   assert.equal(presets.every(button => button.getAttribute("aria-pressed") === "false"), true);
   assert.match(h.el("#al-dayhint").textContent, /Mon, Tue, Wed, Thu/);
-  await h.evaluate("setEditorTimeIn(15)");
+  await quick[0].dispatch("click");
+  assert.equal(quick[0].getAttribute("aria-pressed"), "true");
   assert.equal(days.every(button => button.getAttribute("aria-pressed") === "false"), true);
   assert.equal(presets[0].getAttribute("aria-pressed"), "true");
   assert.equal(h.evaluate("editorDays.length"), 0);
@@ -40,10 +23,11 @@ test("repeat presets, custom days and Ring in keep the saved repeat and accessib
 
 test("a repeat choice supersedes an unresolved Ring in without resetting the chosen schedule", async () => {
   const local = deferred();
-  const { h, presets } = editorHarness({ invoke: command => command === "local_time" ? local.promise : undefined });
+  const { h, presets, quick } = editorHarness({ invoke: command => command === "local_time" ? local.promise : undefined });
   h.evaluate("openAlarmEditor(null)");
   h.el("#al-station").value = "radio";
-  const pending = h.evaluate("setEditorTimeIn(30)");
+  const pending = quick[1].dispatch("click");
+  assert.equal(h.calls.filter(({ command }) => command === "local_time").length, 1);
   await presets[2].dispatch("click");
   local.resolve({ hour: 8, minute: 30 });
   await pending;
@@ -354,8 +338,9 @@ test("clock24h toggle validates drafts in the old format before converting or re
   let nativeAlarms = [{ ...afternoon }];
   let nativeSettings = { clock24h: true };
   const savedPayloads = [];
-  const { h } = editorHarness({
+  const h = createHarness({
     invoke: (command, args) => {
+      if (command === "local_time") return { year: 2031, month: 2, day: 3, hour: 6, minute: 0, second: 0 };
       if (command === "save_alarms") {
         nativeAlarms = args.alarms.map((alarm) => ({ ...alarm }));
         savedPayloads.push(nativeAlarms);
@@ -389,8 +374,7 @@ test("clock24h toggle validates drafts in the old format before converting or re
   clockRow.append(clockLabel, clockSwitch);
   h.queries.set("#al-meridiem .chip", meridiem);
   h.queries.set(".settings .row", [clockRow]);
-  h.context.initialAlarms = nativeAlarms;
-  h.evaluate("state.alarms = initialAlarms; state.settings.clock24h = true; wire()");
+  await h.evaluate("boot()");
 
   h.evaluate("openAlarmEditor(null)");
   h.el("#al-station").value = "radio";
@@ -460,7 +444,7 @@ test("clock24h toggle validates drafts in the old format before converting or re
   assert.equal(meridiem[1].getAttribute("aria-pressed"), "true");
   h.el("#al-minute").value = "60";
   nativeSettings = { clock24h: true };
-  await h.evaluate("loadState()");
+  await h.emit("settings-updated");
   assert.equal(h.el("#al-hour").value, "14");
   assert.equal(h.el("#al-minute").value, "60");
   assert.equal(h.el("#al-minute").getAttribute("aria-invalid"), "true");

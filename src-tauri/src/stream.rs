@@ -2,10 +2,8 @@
 //! playable stream URL, and reading the "now playing" title out of the
 //! ICY metadata the server interleaves with the audio.
 //!
-//! The <audio> element cannot see ICY metadata, so the title has to be read
-//! here on a separate, short-lived connection. One connection, not two:
-//! `resolve` hands back the live response it already opened rather than just
-//! its URL, so a probe does not fetch the same stream twice.
+//! <audio> cannot see ICY titles. A probe reads one from the response `resolve`
+//! already opened; the relay reads them from the playback body it is pumping.
 
 #[cfg(windows)]
 use std::collections::HashMap;
@@ -32,17 +30,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// What to tell a directory or a broadcaster we are. Both like to know, and
 /// radio-browser asks outright. Carry the real version.
 pub const UA: &str = concat!("Aerowave/", env!("CARGO_PKG_VERSION"));
-/// 0.5.0 told broadcasters we were Edge, on the strength of `SomaFM` answering
-/// `403` to one User-Agent and `200` to a browser's. That measurement was an
-/// artefact: the agent `SomaFM` refused belonged to the browser the test ran in,
-/// not to anything this app ever sends. `SomaFM` serves the name below quite
-/// happily, and pretending to be a browser cost real stations - Shoutcast v1
-/// sniffs the other way and hands a browser its admin page instead of the
-/// stream, which is a `text/html` body the player then reports as an
-/// undecodable one. Every Radio Caprice mount went silent that way.
-///
-/// Measured over 60 stations, one per host: this name got audio from 40, the
-/// browser string from 38, and there was no station the browser string won.
 const MAX_META_BYTES: usize = 512 * 1024;
 /// A response head is a few hundred bytes. Anything still writing one after
 /// this much is not going to stop on its own.
@@ -391,12 +378,9 @@ impl Selection {
     fn into_prepared(self, network: StationNetwork) -> Result<PreparedStation, String> {
         let info = self.info(network);
         let metaint = self.source.interval()?;
-        let body = match self.source {
-            Resolved::Stream { resp, primed, .. } => RelayBody::Http {
-                response: resp,
-                primed,
-            },
-            Resolved::Icy { socket, primed, .. } => RelayBody::Icy { socket, primed },
+        let (body, primed) = match self.source {
+            Resolved::Stream { resp, primed, .. } => (RelayBody::Http(resp), primed),
+            Resolved::Icy { socket, primed, .. } => (RelayBody::Icy(socket), primed),
             Resolved::Hls {
                 #[cfg(windows)]
                 manifest,
@@ -415,6 +399,7 @@ impl Selection {
             relay: Some(RelaySource {
                 info,
                 body,
+                primed,
                 metaint,
             }),
             #[cfg(windows)]
@@ -519,27 +504,30 @@ async fn station_response(
     unreachable!("the redirect limit returns before another request")
 }
 
-/// Read a playlist body, refusing to buffer more than the cap.
-async fn read_capped(resp: reqwest::Response, mut body: Vec<u8>) -> Result<Vec<u8>, String> {
+/// Append the rest of a response to the bytes already read from it, refusing
+/// to buffer more than the cap. `what` names the resource in errors.
+async fn read_capped(
+    resp: reqwest::Response,
+    mut body: Vec<u8>,
+    cap: usize,
+    what: &str,
+) -> Result<Vec<u8>, String> {
     if let Some(len) = resp.content_length() {
-        if usize::try_from(len).map_or(true, |len| len > MAX_PLAYLIST_BYTES) {
+        if usize::try_from(len).map_or(true, |len| len > cap) {
             return Err(format!(
-                "that playlist claims to be {len} bytes; the limit is {MAX_PLAYLIST_BYTES}"
+                "that {what} claims to be {len} bytes; the limit is {cap}"
             ));
         }
     }
-    if body.len() > MAX_PLAYLIST_BYTES {
-        return Err(format!(
-            "that playlist ran past the {MAX_PLAYLIST_BYTES}-byte limit"
-        ));
+    let too_long = || format!("that {what} ran past the {cap}-byte limit");
+    if body.len() > cap {
+        return Err(too_long());
     }
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| describe(&e.without_url()))?;
-        if body.len() + chunk.len() > MAX_PLAYLIST_BYTES {
-            return Err(format!(
-                "that playlist ran past the {MAX_PLAYLIST_BYTES}-byte limit"
-            ));
+        if body.len() + chunk.len() > cap {
+            return Err(too_long());
         }
         body.extend_from_slice(&chunk);
     }
@@ -623,7 +611,7 @@ async fn open_candidate(
     if playlist {
         #[cfg(windows)]
         let status = resp.status().as_u16();
-        let bytes = read_capped(resp, primed)
+        let bytes = read_capped(resp, primed, MAX_PLAYLIST_BYTES, "playlist")
             .await
             .map_err(ResolveError::refused)?;
         let utf8 = String::from_utf8_lossy(&bytes);
@@ -1251,20 +1239,16 @@ async fn http_probe(
 
 /// An upstream the relay can pump from, however the server chose to answer.
 pub enum RelayBody {
-    Http {
-        response: reqwest::Response,
-        primed: Vec<u8>,
-    },
-    /// Shoutcast v1: the socket, plus the audio that arrived with the head.
-    Icy {
-        socket: tokio::net::TcpStream,
-        primed: Vec<u8>,
-    },
+    Http(reqwest::Response),
+    /// The raw Shoutcast v1 socket.
+    Icy(tokio::net::TcpStream),
 }
 
 pub struct RelaySource {
     pub info: StreamInfo,
     pub body: RelayBody,
+    /// Audio already read from `body` while the station was being checked.
+    pub primed: Vec<u8>,
     /// What `icy-metaint` said, or 0 for a server interleaving nothing. The
     /// relay strips the blocks this far apart back out; see `MetaStrip`.
     pub metaint: usize,
@@ -1389,23 +1373,7 @@ pub async fn fetch_once(
         let status = resp.status().as_u16();
         let content_type = content_type_of(&resp);
         let final_url = without_userinfo(&url);
-
-        if let Some(len) = resp.content_length() {
-            if usize::try_from(len).map_or(true, |len| len > cap) {
-                return Err(format!(
-                    "that file claims to be {len} bytes; the limit is {cap}"
-                ));
-            }
-        }
-        let mut body: Vec<u8> = Vec::new();
-        let mut chunks = resp.bytes_stream();
-        while let Some(chunk) = chunks.next().await {
-            let chunk = chunk.map_err(|e| describe(&e.without_url()))?;
-            if body.len() + chunk.len() > cap {
-                return Err(format!("that file ran past the {cap}-byte limit"));
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = read_capped(resp, Vec::new(), cap, "file").await?;
         Ok(crate::hls::Fetched {
             status,
             content_type: if content_type.is_empty() {
@@ -1438,6 +1406,20 @@ pub async fn probe(url: &str, want_title: bool, skip_resolve: bool) -> Result<St
     }
 }
 
+/// Read one request head, however fragmented, for a fixture server.
+#[cfg(test)]
+pub(crate) async fn fixture_request_head(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut head = Vec::new();
+    while head_end(&head).is_none() {
+        let mut chunk = [0; 1024];
+        let read = socket.read(&mut chunk).await.unwrap();
+        assert!(read > 0, "fixture received an incomplete request");
+        assert!(head.len() < 8192, "fixture received an oversized request");
+        head.extend_from_slice(&chunk[..read]);
+    }
+    head
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1456,14 +1438,7 @@ mod tests {
             let mut hits = Vec::new();
             while hits.len() < 6 {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                while head_end(&request).is_none() {
-                    let mut buf = [0; 1024];
-                    let read = socket.read(&mut buf).await.unwrap();
-                    assert!(read > 0);
-                    request.extend_from_slice(&buf[..read]);
-                }
-                let line = String::from_utf8(request).unwrap();
+                let line = String::from_utf8(fixture_request_head(&mut socket).await).unwrap();
                 let target = line.split_ascii_whitespace().nth(1).unwrap();
                 let reply = match target {
                     "/listen" => format!("HTTP/1.1 302 Found\r\nLocation: http://cdn.test:{}/signed/master.m3u8?token=one-use\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", addr.port()),
@@ -1608,13 +1583,7 @@ mod tests {
                 else {
                     break;
                 };
-                let mut head = Vec::new();
-                while head_end(&head).is_none() {
-                    let mut buf = [0; 1024];
-                    let read = socket.read(&mut buf).await.unwrap();
-                    assert!(read > 0);
-                    head.extend_from_slice(&buf[..read]);
-                }
+                let head = fixture_request_head(&mut socket).await;
                 connections += 1;
                 let response = if head.starts_with(b"GET /private ") {
                     "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\nsong"
@@ -1715,14 +1684,7 @@ mod tests {
         let server = tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                while head_end(&request).is_none() {
-                    let mut buf = [0; 1024];
-                    let read = socket.read(&mut buf).await.unwrap();
-                    assert!(read > 0, "fixture received an incomplete request");
-                    request.extend_from_slice(&buf[..read]);
-                }
-                let head = String::from_utf8(request).unwrap();
+                let head = String::from_utf8(fixture_request_head(&mut socket).await).unwrap();
                 let mut parts = head.split_ascii_whitespace();
                 assert_eq!(parts.next(), Some("GET"));
                 let path = parts.next().unwrap();

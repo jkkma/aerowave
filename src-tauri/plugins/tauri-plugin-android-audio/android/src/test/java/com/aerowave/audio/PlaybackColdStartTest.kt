@@ -93,6 +93,7 @@ class PlaybackColdStartTest {
       try {
         assertEquals(STATUS_BUFFERING, AudioStateStore.snapshot(restarted.get()).status)
         restarted.get().onStartCommand(replacement, 0, 2)
+        assertNull(AudioStateStore.snapshot(restarted.get()).stationId)
         assertEquals(url, player(restarted.get()).currentMediaItem?.localConfiguration?.uri.toString())
         assertTrue(player(restarted.get()).playWhenReady)
       } finally { restarted.destroy() }
@@ -103,6 +104,7 @@ class PlaybackColdStartTest {
     val activity = Robolectric.buildActivity(QueuingActivity::class.java).setup()
     try {
       val plugin = plugin(activity.get())
+      args.put("stationId", "saved-station")
       val canceled = play(plugin, activity.get())
       stop(plugin)
       val replacement = play(plugin, activity.get())
@@ -116,6 +118,7 @@ class PlaybackColdStartTest {
         assertEquals(STATUS_BUFFERING, AudioStateStore.snapshot(service).status)
 
         service.onStartCommand(replacement, 0, 2)
+        assertEquals("saved-station", AudioStateStore.snapshot(service).stationId)
         assertEquals(url, player(service).currentMediaItem?.localConfiguration?.uri.toString())
         assertTrue(player(service).playWhenReady)
         service.onStartCommand(canceled, 0, 3)

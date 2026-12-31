@@ -42,14 +42,18 @@ class AlarmSourceRecoveryTest {
   /** Continues after cancellation, like a provider stuck in an uninterruptible Binder call. */
   private class UncooperativeOperation : Executor {
     val started = CountDownLatch(1)
+    val interrupted = CountDownLatch(1)
     val release = CountDownLatch(1)
+    var input = emptyList<String?>()
+      private set
     private var thread: Thread? = null
     override fun execute(command: Runnable) {
       thread = Thread(command, "alarm-provider-fixture").apply { isDaemon = true; start() }
     }
-    fun waitForRelease() {
+    fun waitForRelease(vararg input: String?) {
+      this.input = input.toList()
       started.countDown()
-      while (release.count > 0) try { release.await() } catch (_: InterruptedException) { }
+      while (release.count > 0) try { release.await() } catch (_: InterruptedException) { interrupted.countDown() }
     }
     fun finish() {
       release.countDown()
@@ -83,22 +87,26 @@ class AlarmSourceRecoveryTest {
       val tone = Tone()
       val controller = start(active("source:$station", station), tone) { service ->
         service.sourceExecutor = operation
-        service.folderTrackResolver = { _, _, _ ->
-          operation.waitForRelease()
+        service.folderTrackResolver = { _, folder, excluded ->
+          operation.waitForRelease("folder", folder, excluded)
           TrackPick("content://fixture/late-track", "Late track", 1)
         }
-        service.stationStreamResolver = { _, _ ->
-          operation.waitForRelease()
+        service.stationStreamResolver = { url, _ ->
+          operation.waitForRelease("station", url)
           ResolvedAlarmStream("https://radio.test/late", false)
         }
       }
       try {
         assertTrue(operation.started.await(5, TimeUnit.SECONDS))
+        assertEquals(if (station) listOf("station", "https://radio.test/live")
+          else listOf("folder", "content://fixture/tree/music", null), operation.input)
         idle(AlarmPlaybackService.SOURCE_SELECTION_TIMEOUT_MS - 1)
         assertFalse(tone.playing)
         idle(1)
         assertTrue(tone.playing)
         assertEquals("tone", AlarmStateStore.snapshot(context).ringing?.sourceKind)
+        assertTrue("Timeout must interrupt the running resolver before its late reply",
+          operation.interrupted.await(5, TimeUnit.SECONDS))
         operation.finish()
         idle()
         assertTrue(tone.playing)
@@ -150,7 +158,7 @@ class AlarmSourceRecoveryTest {
     }
     try {
       assertTrue(operation.started.await(5, TimeUnit.SECONDS))
-      AlarmPlaybackService.dismissIfMatching(context, "source:one")
+      AlarmPlaybackService.stopIfMatching(context, "source:one", snooze = false)
       idle()
       operation.finish()
       idle(AlarmPlaybackService.SOURCE_SELECTION_TIMEOUT_MS + 1)

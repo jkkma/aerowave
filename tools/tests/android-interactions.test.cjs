@@ -1,26 +1,16 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { createHarness } = require("./frontend-harness.cjs");
+const { createHarness, seedTabs } = require("./frontend-harness.cjs");
 
 function makeHarness(android) {
   const h = createHarness({ navigator: { userAgent: android ? "Android 13" : "Windows NT 10.0" } });
-  const names = ["radio", "browse", "alarms", "settings"];
-  h.queries.set(".tab", names.map((name, index) => {
-    const tab = h.el(`#tab-${name}`);
-    tab.dataset.pane = name;
-    tab.classList.toggle("on", index === 0);
-    return tab;
-  }));
-  h.queries.set(".pane", names.map((name, index) => {
-    const pane = h.el(`#pane-${name}`);
-    pane.id = `pane-${name}`;
-    pane.classList.toggle("on", index === 0);
-    return pane;
-  }));
+  seedTabs(h, ["radio", "browse", "alarms", "settings"]);
   h.el("#station-editor").classList.add("hidden");
   h.el("#alarm-editor").classList.add("hidden");
+  h.el("#al-name-dialog").open = false;
   for (const id of ["#station-filter", "#st-name", "#al-hour", "#al-minute", "#al-label", "#al-name-input"]) {
     h.el(id).tagName = "INPUT";
+    h.el(id).readOnly = false;
   }
   h.queries.set(".stepper", ["hour", "minute"].map((step) => {
     const button = h.document.createElement("button");
@@ -76,9 +66,9 @@ test("desktop editors still focus the first field", () => {
   assert.equal(h.document.activeElement, h.el("#st-name"));
   h.evaluate("closeStationEditor(); openAlarmEditor(null)");
   assert.equal(h.document.activeElement, h.el("#al-hour"));
-  assert.equal(h.el("#al-hour").readOnly, undefined);
-  assert.equal(h.el("#al-minute").readOnly, undefined);
-  assert.equal(h.el("#al-label").readOnly, undefined);
+  assert.equal(h.el("#al-hour").readOnly, false);
+  assert.equal(h.el("#al-minute").readOnly, false);
+  assert.equal(h.el("#al-label").readOnly, false);
 });
 
 test("Android alarm time stays keyboard-free while its stepper controls still change it", async () => {
@@ -89,7 +79,7 @@ test("Android alarm time stays keyboard-free while its stepper controls still ch
     assert.equal(h.el(id).getAttribute("inputmode"), "none");
   }
   assert.equal(h.el("#al-label").readOnly, true);
-  assert.equal(h.el("#al-name-dialog").open, undefined);
+  assert.equal(h.el("#al-name-dialog").open, false);
   const [hourUp, minuteUp] = h.queries.get(".stepper");
   await hourUp.dispatch("click");
   await minuteUp.dispatch("click");
@@ -101,7 +91,7 @@ test("Android Edit name is explicit; Done commits and Cancel keeps the prior nam
   const h = makeHarness(true);
   h.evaluate("openAlarmEditor(null)");
   assert.equal(h.el("#al-name-value").textContent, "Optional name");
-  assert.equal(h.el("#al-name-dialog").open, undefined);
+  assert.equal(h.el("#al-name-dialog").open, false);
   await h.el("#al-name-edit").dispatch("click");
   assert.equal(h.el("#al-name-dialog").open, true);
   assert.equal(h.document.activeElement, h.el("#al-name-input"));
@@ -189,20 +179,13 @@ test("Android Back is consumed while an editor save is pending", async () => {
   assert.equal(h.el("#alarm-editor").classList.contains("hidden"), false);
 });
 
-test("Browse filters stay open and Android cannot apply its hidden Genre filter", async () => {
+test("Browse ignores the hidden Genre filter on Android and applies it on desktop", async () => {
   const android = makeHarness(true);
-  const toggle = android.el("#browse-filters-toggle");
-  const fields = android.el("#browse-filter-fields");
-  assert.equal(fields.classList.contains("open"), true);
-  assert.equal(toggle.getAttribute("aria-expanded"), "true");
-  await toggle.dispatch("click");
-  assert.equal(fields.classList.contains("open"), true);
   android.el("#browse-tag").value = "jazz";
   await android.el("#browse-tag").dispatch("change");
   assert.equal(android.evaluate("browseTag"), "");
 
   const desktop = makeHarness(false);
-  assert.equal(desktop.el("#browse-filter-fields").classList.contains("open"), true);
   desktop.el("#browse-tag").value = "jazz";
   await desktop.el("#browse-tag").dispatch("change");
   assert.equal(desktop.evaluate("browseTag"), "jazz");

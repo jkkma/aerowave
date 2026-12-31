@@ -6,6 +6,8 @@
 
 #[path = "../src/hls.rs"]
 mod hls;
+#[path = "../core/src/media_test_support.rs"]
+mod media_test_support;
 #[path = "../src/relay.rs"]
 mod relay;
 #[path = "../src/stream.rs"]
@@ -76,44 +78,15 @@ async fn icy_fixture(
     format!("http://127.0.0.1:{port}/stream")
 }
 
-fn vorbis_comments(fields: &[&str]) -> Vec<u8> {
-    let vendor = b"Aerowave network fixture";
-    let mut out = Vec::new();
-    out.extend_from_slice(
-        &u32::try_from(vendor.len())
-            .expect("comment fixture length fits u32")
-            .to_le_bytes(),
-    );
-    out.extend_from_slice(vendor);
-    out.extend_from_slice(
-        &u32::try_from(fields.len())
-            .expect("comment fixture length fits u32")
-            .to_le_bytes(),
-    );
-    for field in fields {
-        out.extend_from_slice(
-            &u32::try_from(field.len())
-                .expect("comment fixture length fits u32")
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(field.as_bytes());
-    }
-    out
-}
-
 fn opus_tags_page(serial: u32, fields: &[&str]) -> Vec<u8> {
     let mut packet = b"OpusTags".to_vec();
-    packet.extend(vorbis_comments(fields));
+    packet.extend(media_test_support::vorbis_comments(
+        b"Aerowave network fixture",
+        fields,
+    ));
     let mut laces = vec![255; packet.len() / 255];
     laces.push(u8::try_from(packet.len() % 255).expect("Ogg lace remainder fits u8"));
-    let mut page = vec![0; 27];
-    page[..4].copy_from_slice(b"OggS");
-    page[5] = 2;
-    page[14..18].copy_from_slice(&serial.to_le_bytes());
-    page[26] = u8::try_from(laces.len()).expect("fixture has at most 255 laces");
-    page.extend(laces);
-    page.extend(packet);
-    page
+    media_test_support::ogg_page(2, serial, 0, &laces, &packet)
 }
 
 async fn http_stream_fixture(content_type: &'static str, body: Vec<u8>) -> String {
@@ -203,14 +176,7 @@ async fn raw_icy_ip_literals() {
     println!("PASS: raw ICY IPv4 and IPv6 literals reach probes and relay playback with valid Host headers");
 }
 
-async fn native_container_metadata() {
-    let mut body = opus_tags_page(1, &["ARTIST=Fixture Artist", "TITLE=Native One"]);
-    body.extend(opus_tags_page(2, &["TITLE="]));
-    let source = http_stream_fixture("application/ogg", body.clone()).await;
-
-    let info = stream::probe(&source, true, false).await.unwrap();
-    assert_eq!(info.title.as_deref(), Some("Fixture Artist — Native One"));
-
+async fn relay_with_titles() -> (Arc<relay::Relay>, Arc<Mutex<Vec<String>>>) {
     let heard = Arc::new(Mutex::new(Vec::new()));
     let sink = heard.clone();
     let relay = relay::Relay::start(Arc::new(move |event| {
@@ -220,6 +186,18 @@ async fn native_container_metadata() {
     }))
     .await
     .unwrap();
+    (relay, heard)
+}
+
+async fn native_container_metadata() {
+    let mut body = opus_tags_page(1, &["ARTIST=Fixture Artist", "TITLE=Native One"]);
+    body.extend(opus_tags_page(2, &["TITLE="]));
+    let source = http_stream_fixture("application/ogg", body.clone()).await;
+
+    let info = stream::probe(&source, true, false).await.unwrap();
+    assert_eq!(info.title.as_deref(), Some("Fixture Artist — Native One"));
+
+    let (relay, heard) = relay_with_titles().await;
     let response = reqwest::get(relay.route(&source)).await.unwrap();
     assert!(response.status().is_success());
     assert_eq!(response.bytes().await.unwrap().as_ref(), body);
@@ -249,15 +227,7 @@ async fn xml_icy_titles() {
     let info = stream::probe(&source, true, false).await.unwrap();
     assert_eq!(info.title.as_deref(), Some(expected));
 
-    let heard = Arc::new(Mutex::new(Vec::new()));
-    let sink = heard.clone();
-    let relay = relay::Relay::start(Arc::new(move |event| {
-        if let relay::RelayEvent::Title { title, .. } = event {
-            sink.lock().unwrap().push(title.to_string());
-        }
-    }))
-    .await
-    .unwrap();
+    let (relay, heard) = relay_with_titles().await;
     let response = reqwest::get(relay.route(&source)).await.unwrap();
     assert!(response.status().is_success());
     assert_eq!(response.bytes().await.unwrap().as_ref(), &[b'a'; 32]);
@@ -338,15 +308,7 @@ async fn wrapped_icy_fallback() {
         assert_eq!(info.title.as_deref(), Some("Wrapped v1"));
         assert_eq!(info.name.as_deref(), Some("Wrapped fixture"));
 
-        let heard = Arc::new(Mutex::new(Vec::new()));
-        let sink = heard.clone();
-        let relay = relay::Relay::start(Arc::new(move |event| {
-            if let relay::RelayEvent::Title { title, .. } = event {
-                sink.lock().unwrap().push(title.to_string());
-            }
-        }))
-        .await
-        .unwrap();
+        let (relay, heard) = relay_with_titles().await;
         let response = reqwest::get(relay.route(&source)).await.unwrap();
         assert!(response.status().is_success());
         let audio = response.bytes().await.unwrap();
@@ -430,15 +392,7 @@ async fn large_interval() {
     body.extend(metadata);
     body.extend(vec![b'b'; 4096]);
     let source = icy_fixture(body, Some(interval), false, false).await;
-    let heard = Arc::new(Mutex::new(Vec::new()));
-    let sink = heard.clone();
-    let relay = relay::Relay::start(Arc::new(move |event| {
-        if let relay::RelayEvent::Title { title, .. } = event {
-            sink.lock().unwrap().push(title.to_string());
-        }
-    }))
-    .await
-    .unwrap();
+    let (relay, heard) = relay_with_titles().await;
     let response = reqwest::get(relay.route(&source)).await.unwrap();
     assert!(response.status().is_success());
     let audio = response.bytes().await.unwrap();
@@ -646,6 +600,15 @@ async fn local_files() {
     println!("PASS: local file relay streams full files and concurrent ranges, returns 416, conceals paths, rejects foreign hosts/methods/tokens, and bounds retained handles");
 }
 
+#[cfg(test)]
+async fn write_text_response(socket: &mut TcpStream, mime: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(response.as_bytes()).await.unwrap();
+}
+
 #[tokio::test]
 async fn playlists_reach_a_working_alternate_and_keep_redirected_audio_bytes() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -695,11 +658,7 @@ async fn playlists_reach_a_working_alternate_and_keep_redirected_audio_bytes() {
                     "/song" => ("audio/mpeg", "song"),
                     _ => panic!("Unexpected fixture path {path}"),
                 };
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket.write_all(response.as_bytes()).await.unwrap();
+                write_text_response(&mut socket, mime, body).await;
             });
         }
     });
@@ -835,11 +794,7 @@ async fn a_late_mount_survives_failover_to_a_missing_entry() {
                 match head.split_whitespace().nth(1).unwrap() {
                     "/list.m3u" => {
                         let body = "#EXTM3U\n/signed\n/missing\n";
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        socket.write_all(response.as_bytes()).await.unwrap();
+                        write_text_response(&mut socket, "audio/x-mpegurl", body).await;
                     }
                     "/signed" => {
                         let token = observed_redirects.fetch_add(1, Ordering::SeqCst) + 1;
@@ -896,11 +851,7 @@ async fn playlists_check_for_audio_before_skipping_the_remaining_entries() {
                 let path = request.split_whitespace().nth(1).unwrap();
                 if let Some(first) = path.strip_prefix("/list.m3u?first=") {
                     let body = format!("#EXTM3U\n/{first}\n/song\n");
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    socket.write_all(response.as_bytes()).await.unwrap();
+                    write_text_response(&mut socket, "audio/x-mpegurl", &body).await;
                     return;
                 }
                 let response: &[u8] = match path {
@@ -971,15 +922,7 @@ async fn quiet_relay_route_strips_metadata_without_announcing_it() {
     body.resize(4 + 1 + 32, 0);
     body.extend_from_slice(b"more");
     let station = icy_fixture(body, Some(4), false, false).await;
-    let titles = Arc::new(Mutex::new(Vec::new()));
-    let heard = titles.clone();
-    let relay = relay::Relay::start(Arc::new(move |event| {
-        if let relay::RelayEvent::Title { title, .. } = event {
-            heard.lock().unwrap().push(title.to_string());
-        }
-    }))
-    .await
-    .unwrap();
+    let (relay, titles) = relay_with_titles().await;
     let quiet = relay.quiet_route(&station);
     let live = relay.route(&station);
     assert_ne!(quiet, live);
@@ -1155,11 +1098,7 @@ async fn preparation_keeps_working_alternates_across_formats_and_slow_mounts() {
                         return;
                     }
                 };
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket.write_all(response.as_bytes()).await.unwrap();
+                write_text_response(&mut socket, mime, body).await;
             });
         }
     });
@@ -1250,11 +1189,7 @@ async fn a_failed_entry_is_skipped_before_issuing_another_signed_redirect() {
                 ),
                 _ => panic!("Unexpected fixture path {path}"),
             };
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
+            write_text_response(&mut socket, mime, body).await;
         }
     });
     let station = format!("http://{addr}/outer.m3u");

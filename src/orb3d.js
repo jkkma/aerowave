@@ -69,8 +69,6 @@ const state = {
   scene: null,
   camera: null,
   orb: null,
-  canvas: null,
-  host: null,
   // Signed, and started already going the idle way: easing in from the other
   // direction would spend the first second of every launch turning back.
   spin: IDLE_DIR * IDLE_SPIN,
@@ -359,7 +357,7 @@ function setImage(src) {
     return;
   }
   const image = new Image();
-  // A picture that will not load leaves the crystal it already had.
+  // A failed current image load restores the original crystal.
   image.onerror = () => { if (mine === logoToken) wear(state.crystal, CORE_EMISSIVE); };
   image.onload = () => {
     if (mine !== logoToken) return;
@@ -433,7 +431,6 @@ export function buildOrb() {
   patchOrbShader(orb.material);
   measure(state.crystal);
   group.add(orb);
-  group.userData.spinning = [orb];
   state.core = orb;
 
   // Tipped just enough to see a little of the top while it turns; the spin
@@ -451,7 +448,7 @@ function step(dt) {
   const turn = advanceOrbMotion(state, target, dt, SPIN_RESPONSE, KICK_DECAY);
 
   // Horizontal only: one axis, no tumble and no nod.
-  for (const mesh of state.orb.userData.spinning) mesh.rotation.y += turn;
+  state.core.rotation.y += turn;
 }
 
 /** Click it and it spins up - and keeps turning the way you shoved it. */
@@ -496,8 +493,6 @@ function init() {
     return false;
   }
 
-  state.host = host;
-  state.canvas = canvas;
   // A fixed low-resolution buffer; CSS stretches it up to the orb's size.
   state.renderer.setPixelRatio(1);
   state.renderer.setSize(RENDER_SIZE, RENDER_SIZE, false);

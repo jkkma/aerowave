@@ -126,12 +126,15 @@ test("long track titles remain available in the tooltip and media session, then 
   assert.equal(h.el("#np-track").title, "Waiting for track information");
 });
 
-test("late metadata polling cannot replace a relay title or a newer station", async () => {
+test("a pending title probe cannot replace the same stream's newer relay title", async () => {
   const probe = deferred();
   const h = mediaHarness({ invoke: (command, args) => command === "probe_stream" && args.wantTitle ? probe.promise : undefined });
   await h.evaluate("play({kind:'station',url:'https://radio.test/live',title:'Station'})");
   const poll = h.fireTimer(h.evaluate("player.metaTimer"));
+  assert.deepEqual(h.calls.filter(({ command, args }) => command === "probe_stream" && args.wantTitle)
+    .map(({ args }) => args.url), ["https://radio.test/live"]);
   h.evaluate("onStreamTitle({relayUrl: mediaLoad?.relayUrl, url:'https://radio.test/live',title:'Current'})");
+  assert.equal(h.el("#np-track").textContent, "Current");
   probe.resolve({ title: "Older" });
   await poll;
   assert.equal(h.el("#np-track").textContent, "Current");
@@ -599,12 +602,17 @@ test("a late artwork response cannot overwrite a station edit or a newer source"
   assert.equal(h.evaluate("player.artwork"), null);
 });
 
-test("changing a saved stream clears its derived logo and HLS hint", async () => {
-  const h = artHarness();
+test("changing a saved stream persists the new URL and clears its derived logo and HLS hint", async () => {
+  const h = artHarness((command) => command === "save_stations" ? null : undefined);
   h.evaluate("wire(); openStationEditor(state.stations[0]); editingStation.hls=true");
   h.el("#st-name").value = "New station";
   h.el("#st-url").value = "https://radio.test/new";
   await h.el("#station-editor").dispatch("submit");
+  const writes = h.calls.filter(({ command }) => command === "save_stations");
+  assert.deepEqual(writes.map(({ args }) => {
+    const { id, url, logo, hls } = args.stations.find((station) => station.id === "saved");
+    return { id, url, logo, hls };
+  }), [{ id: "saved", url: "https://radio.test/new", logo: "", hls: false }]);
   assert.equal(h.evaluate("state.stations[0].logo"), "");
   assert.equal(h.evaluate("state.stations[0].hls"), false);
 });

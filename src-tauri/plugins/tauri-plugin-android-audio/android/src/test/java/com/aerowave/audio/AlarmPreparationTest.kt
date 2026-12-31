@@ -90,6 +90,21 @@ class AlarmPreparationTest {
       alarms = listOf(oneShot), regular = emptyList(),
       snoozes = listOf(held.copy(heldKind = "tone")),
     ), now))
+    assertNull(AlarmPreparation.next(state(
+      alarms = listOf(oneShot), regular = emptyList(),
+      snoozes = listOf(held.copy(heldKind = null)),
+    ), now))
+    assertNull(AlarmPreparation.next(state(
+      alarms = listOf(oneShot), regular = emptyList(),
+      snoozes = listOf(held.copy(heldUri = null, heldKind = "backup")),
+    ), now))
+    val unheld = AlarmPreparation.next(state(
+      alarms = listOf(oneShot), regular = emptyList(),
+      snoozes = listOf(held.copy(heldUri = null, heldKind = null)),
+    ), now)!!
+    assertTrue(unheld.snoozed)
+    assertNull(unheld.heldUri)
+    assertEquals("jazz", unheld.stationId)
   }
 
   @Test fun staleOccurrenceOrEditedStationInvalidatesPreparation() {

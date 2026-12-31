@@ -7,7 +7,7 @@
 //! plays the selected media, with a separate native emergency tone as fallback.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -23,9 +23,7 @@ use aerowave_core::sleep::{
 use aerowave_core::source_resolution::{
     accepts_result, cancel_unresolved_ring, Decision, Resolution,
 };
-#[cfg(desktop)]
-use chrono::DateTime;
-use chrono::Local;
+use chrono::{DateTime, Local};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
@@ -323,6 +321,15 @@ impl SchedState {
         (self.ringing.is_some() && self.preview_alarm.is_none()) || !self.snoozed.is_empty()
     }
 
+    /// End the current ring and invalidate results still arriving for it.
+    fn clear_ring(&mut self) {
+        self.ringing = None;
+        self.preview_alarm = None;
+        self.payload = None;
+        self.ring_generation = self.ring_generation.wrapping_add(1);
+        self.auto_stop_at_elapsed_ms = None;
+    }
+
     pub fn cancel_pending(&mut self, alarm_id: &str) {
         self.snoozed.remove(alarm_id);
         self.holds.release(alarm_id);
@@ -337,11 +344,7 @@ impl SchedState {
             self.preview_alarm.is_some(),
             self.payload.is_some(),
         ) {
-            self.ringing = None;
-            self.preview_alarm = None;
-            self.payload = None;
-            self.ring_generation = self.ring_generation.wrapping_add(1);
-            self.auto_stop_at_elapsed_ms = None;
+            self.clear_ring();
         }
         if !self.active_alarm_cycle() {
             self.wake_hold = AlarmWakeHold::default();
@@ -402,15 +405,6 @@ pub struct AlarmOccurrence {
     pub alarm_id: String,
     pub next_at_ms: Option<i64>,
     pub skipped_at_ms: Option<i64>,
-}
-
-/// What a track shows under: its file name, with the extension trimmed off
-/// later by the webview.
-fn track_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || "track".into(),
-        |name| name.to_string_lossy().into_owned(),
-    )
 }
 
 impl FirePayload {
@@ -502,17 +496,15 @@ fn begin_source(
         AlarmSource::Station { .. } => None,
     };
     let mut gate = Box::new(Resolution::new(0));
-    // Submit backup first. It has its own worker, so a stalled preferred share
-    // cannot prevent a responsive local backup from returning.
-    let backup = backup_folder.as_ref().and_then(|folder| {
+    let submit = |folder: &str, held: Option<PathBuf>, backup: bool| {
         let app = app.clone();
         state
             .scanner
             .pick(
                 PathBuf::from(folder),
-                None,
+                held,
                 state.recent.clone(),
-                true,
+                backup,
                 move |path| {
                     app.asset_protocol_scope()
                         .allow_file(path)
@@ -520,7 +512,12 @@ fn begin_source(
                 },
             )
             .ok()
-    });
+    };
+    // Submit backup first. It has its own worker, so a stalled preferred share
+    // cannot prevent a responsive local backup from returning.
+    let backup = backup_folder
+        .as_deref()
+        .and_then(|folder| submit(folder, None, true));
     if backup.is_none() {
         gate.backup(None, 0);
     }
@@ -533,23 +530,9 @@ fn begin_source(
             .held_for(&alarm.id, trigger, folder)
             .map(PathBuf::from)
     });
-    let preferred = preferred_folder.as_ref().and_then(|folder| {
-        let app = app.clone();
-        state
-            .scanner
-            .pick(
-                PathBuf::from(folder),
-                held,
-                state.recent.clone(),
-                false,
-                move |path| {
-                    app.asset_protocol_scope()
-                        .allow_file(path)
-                        .map_err(|e| e.to_string())
-                },
-            )
-            .ok()
-    });
+    let preferred = preferred_folder
+        .as_deref()
+        .and_then(|folder| submit(folder, held, false));
     if preferred.is_none() {
         gate.preferred(None, 0);
     }
@@ -616,7 +599,9 @@ impl PendingSource {
             let path = track.to_string_lossy().to_string();
             state.recent.remember(&track, total);
             payload.kind = "folder".into();
-            payload.title = Some(track_name(&track));
+            payload.title = track
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
             if own {
                 if let Some(folder) = self
                     .preferred_folder
@@ -645,15 +630,19 @@ impl PendingSource {
 }
 
 /// Bring the window back from wherever it went and put it in front.
-fn surface_window(app: &AppHandle) {
+fn surface_window(app: &AppHandle, topmost: bool) {
     #[cfg(desktop)]
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
-        let _ = w.set_always_on_top(true);
+        if topmost {
+            let _ = w.set_always_on_top(true);
+        }
         let _ = w.set_focus();
         crate::emit_render_visibility(app);
     }
+    #[cfg(not(desktop))]
+    let _ = (app, topmost);
 }
 
 #[cfg(desktop)]
@@ -755,7 +744,7 @@ fn fire(
                 generation,
             ) {
                 let payload = sched.publish_payload(payload);
-                surface_window(app);
+                surface_window(app, true);
                 let _ = app.emit("alarm-fire", payload);
             }
         }
@@ -779,20 +768,12 @@ pub fn dismiss_test(app: &AppHandle, alarm_id: &str, occurrence: u64) -> Result<
             return Err("That alarm test is no longer active".into());
         }
         state.emergency_tone.stop(sched.ring_generation);
-        sched.preview_alarm = None;
-        sched.payload = None;
-        sched.ring_generation = sched.ring_generation.wrapping_add(1);
-        sched.auto_stop_at_elapsed_ms = None;
-        if sched.ringing.as_deref() == Some(alarm_id) {
-            sched.ringing = None;
-        }
+        sched.clear_ring();
         // Keep the decision and the window change together so a newly claimed
         // real ring cannot lose its always-on-top grab to this old preview.
-        if sched.ringing.is_none() {
-            #[cfg(desktop)]
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.set_always_on_top(false);
-            }
+        #[cfg(desktop)]
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.set_always_on_top(false);
         }
     }
     refresh(app);
@@ -829,11 +810,7 @@ pub fn dismiss(
     sched.snoozed.remove(alarm_id);
     if sched.ringing.as_deref() == Some(alarm_id) {
         state.emergency_tone.stop(sched.ring_generation);
-        sched.ringing = None;
-        sched.preview_alarm = None;
-        sched.payload = None;
-        sched.ring_generation = sched.ring_generation.wrapping_add(1);
-        sched.auto_stop_at_elapsed_ms = None;
+        sched.clear_ring();
     }
     if sched.ringing.is_none() {
         if sched.snoozed.is_empty() {
@@ -902,10 +879,7 @@ pub fn snooze(
         sched.wake_hold.alarm_fired(wake_enabled);
         if sched.ringing.as_deref() == Some(alarm_id) {
             state.emergency_tone.stop(sched.ring_generation);
-            sched.ringing = None;
-            sched.payload = None;
-            sched.ring_generation = sched.ring_generation.wrapping_add(1);
-            sched.auto_stop_at_elapsed_ms = None;
+            sched.clear_ring();
         }
         if sched.ringing.is_none() {
             #[cfg(desktop)]
@@ -920,6 +894,19 @@ pub fn snooze(
     Ok(at_ms)
 }
 
+fn next_scheduled_secs(state: &AppState, alarm: &Alarm, now: &DateTime<Local>) -> Option<i64> {
+    if !state.store.scheduled_enabled(alarm) {
+        return None;
+    }
+    schedule::next_occurrence_except(
+        alarm.hour,
+        alarm.minute,
+        &alarm.days,
+        alarm.skip_date.as_deref(),
+        now,
+    )
+}
+
 pub fn next_alarm(app: &AppHandle) -> Option<NextAlarm> {
     let state = app.state::<AppState>();
     let alarms = state.store.data.lock().unwrap().alarms.clone();
@@ -930,22 +917,12 @@ pub fn next_alarm(app: &AppHandle) -> Option<NextAlarm> {
 
     let mut best: Option<(i64, &Alarm, bool)> = None;
     for alarm in &alarms {
-        let mut candidates: Vec<(i64, bool)> = Vec::new();
-        if let Some(snooze) = snoozed.get(&alarm.id) {
-            candidates.push((snooze.projected_at_ms(now_wall_ms, now_elapsed_ms), true));
-        }
-        if state.store.scheduled_enabled(alarm) {
-            if let Some(at) = schedule::next_occurrence_except(
-                alarm.hour,
-                alarm.minute,
-                &alarm.days,
-                alarm.skip_date.as_deref(),
-                &now,
-            ) {
-                candidates.push((at.saturating_mul(1000), false));
-            }
-        }
-        for (at, is_snooze) in candidates {
+        let snooze = snoozed
+            .get(&alarm.id)
+            .map(|snooze| (snooze.projected_at_ms(now_wall_ms, now_elapsed_ms), true));
+        let scheduled = next_scheduled_secs(&state, alarm, &now)
+            .map(|seconds| (seconds.saturating_mul(1000), false));
+        for (at, is_snooze) in [snooze, scheduled].into_iter().flatten() {
             if best.is_none_or(|(b, _, _)| at < b) {
                 best = Some((at, alarm, is_snooze));
             }
@@ -968,19 +945,7 @@ pub fn alarm_occurrences(app: &AppHandle) -> Vec<AlarmOccurrence> {
     alarms
         .into_iter()
         .map(|alarm| {
-            let next_at_ms = state
-                .store
-                .scheduled_enabled(&alarm)
-                .then(|| {
-                    schedule::next_occurrence_except(
-                        alarm.hour,
-                        alarm.minute,
-                        &alarm.days,
-                        alarm.skip_date.as_deref(),
-                        &now,
-                    )
-                })
-                .flatten()
+            let next_at_ms = next_scheduled_secs(&state, &alarm, &now)
                 .and_then(|seconds| seconds.checked_mul(1000));
             let skipped_at_ms = alarm
                 .enabled
@@ -1131,7 +1096,7 @@ fn poll_source(app: &AppHandle, pending: &mut Option<PendingSource>) {
             sched.ring_generation,
             generation,
         ) {
-            surface_window(app);
+            surface_window(app, true);
             let _ = app.emit("alarm-fire", payload);
         }
     }
@@ -1397,13 +1362,7 @@ fn tick_sleep(
     }
     if effect == SleepEffect::Countdown {
         // Do not take the alarm's always-on-top grab for a timer prompt.
-        #[cfg(desktop)]
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.unminimize();
-            let _ = w.show();
-            let _ = w.set_focus();
-            crate::emit_render_visibility(app);
-        }
+        surface_window(app, false);
     }
     if let SleepEffect::Execute(action) = effect {
         if action == SleepAction::Stop {

@@ -161,21 +161,21 @@ impl<R: Seek> Seek for ReadBudget<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media_test_support::{ogg_page as encode_ogg_page, vorbis_comments};
     use lofty::picture::{MimeType, Picture};
     use std::io::Cursor;
 
-    // A real 1x1 transparent PNG keeps the fixtures representative without
+    // A real 1x1 opaque red PNG keeps the fixtures representative without
     // making the repository carry binary test files.
     const PNG: &[u8] = &[
         0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
         b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
         0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, b'I', b'D', b'A', b'T', 0x08, 0xd7, 0x63, 0xf8,
-        0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+        0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x72, 0x9c, 0x52, 0x67, 0x00, 0x00,
         0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
     ];
 
-    // A checksum-valid 1×1 red PNG used for the decoder fallback regression.
-    const BACK_COVER_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQI12P4z8DwHwAFAAH/cpxSZwAAAABJRU5ErkJggg==";
+    const PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQI12P4z8DwHwAFAAH/cpxSZwAAAABJRU5ErkJggg==";
 
     #[test]
     fn reads_front_cover_from_an_mp3_id3_tag() {
@@ -187,24 +187,20 @@ mod tests {
 
         let actual = embedded_artwork_data_url(&mut Cursor::new(bytes));
 
-        assert_eq!(actual, Some(format_data_url("image/png", PNG)));
+        assert_eq!(actual.as_deref(), Some(PNG_DATA_URL));
     }
 
     #[test]
     fn includes_the_usable_back_cover_after_a_corrupt_front_cover() {
         let signature_only = b"\x89PNG\r\n\x1a\n";
-        let cover = BASE64.decode(BACK_COVER_BASE64).unwrap();
         let bytes = mp3_with_pictures(&[
-            (PictureType::CoverBack, &cover),
+            (PictureType::CoverBack, PNG),
             (PictureType::CoverFront, signature_only),
         ]);
 
         assert_eq!(
             embedded_artwork_candidates(&mut Cursor::new(bytes)),
-            [
-                "data:image/png;base64,iVBORw0KGgo=".to_string(),
-                format!("data:image/png;base64,{BACK_COVER_BASE64}"),
-            ],
+            ["data:image/png;base64,iVBORw0KGgo=", PNG_DATA_URL,],
         );
     }
 
@@ -214,7 +210,7 @@ mod tests {
 
         let actual = embedded_artwork_data_url(&mut Cursor::new(bytes));
 
-        assert_eq!(actual, Some(format_data_url("image/png", PNG)));
+        assert_eq!(actual.as_deref(), Some(PNG_DATA_URL));
     }
 
     #[test]
@@ -223,7 +219,7 @@ mod tests {
 
         let actual = embedded_artwork_data_url(&mut Cursor::new(bytes));
 
-        assert_eq!(actual, Some(format_data_url("image/png", PNG)));
+        assert_eq!(actual.as_deref(), Some(PNG_DATA_URL));
     }
 
     #[test]
@@ -232,7 +228,7 @@ mod tests {
 
         let actual = embedded_artwork_data_url(&mut Cursor::new(bytes));
 
-        assert_eq!(actual, Some(format_data_url("image/png", PNG)));
+        assert_eq!(actual.as_deref(), Some(PNG_DATA_URL));
     }
 
     #[test]
@@ -282,7 +278,7 @@ mod tests {
 
         let candidates = picture_data_urls([&front, &front, &back].into_iter());
         assert_eq!(candidates.len(), 2);
-        assert_eq!(candidates[1], format_data_url("image/png", PNG));
+        assert_eq!(candidates[1], PNG_DATA_URL);
         assert_eq!(
             picture_data_urls(std::iter::repeat_n(&back, MAX_ARTWORK_CANDIDATES + 1)).len(),
             MAX_ARTWORK_CANDIDATES,
@@ -367,15 +363,7 @@ mod tests {
         let picture = BASE64.encode(flac_picture(picture_type, data));
         let comment = format!("METADATA_BLOCK_PICTURE={picture}");
         let mut tags = b"OpusTags".to_vec();
-        tags.extend_from_slice(&8u32.to_le_bytes());
-        tags.extend_from_slice(b"Aerowave");
-        tags.extend_from_slice(&1u32.to_le_bytes());
-        tags.extend_from_slice(
-            &u32::try_from(comment.len())
-                .expect("fixture length fits u32")
-                .to_le_bytes(),
-        );
-        tags.extend_from_slice(comment.as_bytes());
+        tags.extend(vorbis_comments(b"Aerowave", &[&comment]));
 
         let mut out = ogg_page(head, 2, 0);
         out.extend_from_slice(&ogg_page(&tags, 0, 1));
@@ -416,15 +404,7 @@ mod tests {
     fn ogg_page(packet: &[u8], header_type: u8, sequence: u32) -> Vec<u8> {
         let mut lacing = vec![255; packet.len() / 255];
         lacing.push(u8::try_from(packet.len() % 255).expect("Ogg lace remainder fits u8"));
-        let mut page = b"OggS\x00".to_vec();
-        page.push(header_type);
-        page.extend_from_slice(&0u64.to_le_bytes());
-        page.extend_from_slice(&1u32.to_le_bytes());
-        page.extend_from_slice(&sequence.to_le_bytes());
-        page.extend_from_slice(&0u32.to_le_bytes());
-        page.push(u8::try_from(lacing.len()).expect("fixture has at most 255 laces"));
-        page.extend_from_slice(&lacing);
-        page.extend_from_slice(packet);
+        let mut page = encode_ogg_page(header_type, 1, sequence, &lacing, packet);
         let checksum = ogg_crc(&page);
         page[22..26].copy_from_slice(&checksum.to_le_bytes());
         page

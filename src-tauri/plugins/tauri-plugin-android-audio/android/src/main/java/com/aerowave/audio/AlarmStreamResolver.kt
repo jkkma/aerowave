@@ -58,7 +58,9 @@ internal object AlarmPlaylistParser {
     val entries = when (kind) {
       AlarmPlaylistKind.NONE -> emptyList()
       AlarmPlaylistKind.PLS -> body.lineSequence().mapNotNull { line ->
-        val (key, value) = line.splitOnce('=') ?: return@mapNotNull null
+        val parts = line.split('=', limit = 2)
+        if (parts.size < 2) return@mapNotNull null
+        val (key, value) = parts
         value.trim().takeIf {
           key.trim().matches(Regex("file\\d+", RegexOption.IGNORE_CASE)) && it.isNotEmpty()
         }
@@ -79,12 +81,6 @@ internal object AlarmPlaylistParser {
       }
     }
     return entries.distinct().take(MAX_CANDIDATES)
-  }
-
-  private fun String.splitOnce(delimiter: Char): Pair<String, String>? {
-    val at = indexOf(delimiter)
-    if (at < 0) return null
-    return substring(0, at) to substring(at + 1)
   }
 
   private fun decodeXmlEntities(value: String): String = xmlEntity.replace(value) {
@@ -200,8 +196,7 @@ internal object AlarmStreamResolver {
         }
         val kind = AlarmPlaylistParser.kind(finalUrl.toString(), contentType)
         if (kind == AlarmPlaylistKind.NONE) {
-          // Closing an unconsumed body leaves stream bytes to Media3 instead
-          // of spending the resolver's budget reading live audio.
+          // Skip the live body here because Media3 opens its own connection.
           return ResolvedAlarmStream(finalUrl.toString(), isHls = false)
         }
 
@@ -268,9 +263,6 @@ internal object AlarmStreamResolver {
       while (true) {
         remainingMs()
         val allowed = MAX_PLAYLIST_BYTES + 1 - output.size()
-        if (allowed <= 0) {
-          throw CandidateFailure("The station playlist is larger than 256 KiB")
-        }
         val read = input.read(buffer, 0, minOf(buffer.size, allowed))
         if (read < 0) break
         output.write(buffer, 0, read)

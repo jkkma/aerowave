@@ -161,8 +161,10 @@ mod tests {
         let mut mp3 = Vec::new();
         let mut adts = Vec::new();
         for i in 0..100 {
-            let header = [255, 251, if i % 2 == 0 { 0x90 } else { 0xb0 }, 0];
-            let mut packet = vec![0; mp3_frame_length(&header).unwrap()];
+            let (bitrate, length) = [(0x90, 417), (0xb0, 626)][i % 2];
+            let header = [255, 251, bitrate, 0];
+            assert_eq!(mp3_frame_length(&header), Some(length));
+            let mut packet = vec![0; length];
             packet[..4].copy_from_slice(&header);
             mp3.extend(packet);
             let size: u16 = if i % 2 == 0 { 210 } else { 480 };

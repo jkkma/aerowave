@@ -485,7 +485,9 @@ test("a direct fallback resumes polling after a relay title and ignores late rel
   const h = createHarness({ invoke: (command, args) => command === "probe_stream"
     ? { url: args.url, hls: false, directFallbackAllowed: true, title: args.wantTitle ? "Direct song" : null } : undefined });
   await h.evaluate("play({ kind: 'station', url: 'http://192.168.1.22/live', title: 'Live' })");
-  h.evaluate("onStreamTitle({relayUrl: mediaLoad?.relayUrl,  url: 'http://192.168.1.22/live', title: 'Relay song' })");
+  h.context.relayUrl = h.audios[0].src;
+  h.evaluate("onStreamTitle({relayUrl, url: 'http://192.168.1.22/live', title: 'Relay song' })");
+  assert.equal(h.el("#np-track").textContent, "Relay song");
   assert.equal(h.evaluate("player.metaTimer"), null);
   h.audios[0].error = { code: 4 };
   await h.audios[0].dispatch("error");
@@ -493,7 +495,7 @@ test("a direct fallback resumes polling after a relay title and ignores late rel
   assert.equal(h.audios[0].src, "http://192.168.1.22/live");
   assert.equal(h.calls.filter(({ command, args }) => command === "probe_stream" && args.wantTitle).length, 1);
   assert.equal(h.el("#np-track").textContent, "Direct song");
-  h.evaluate("onStreamTitle({relayUrl: mediaLoad?.relayUrl,  url: 'http://192.168.1.22/live', title: 'Late relay song' })");
+  h.evaluate("onStreamTitle({relayUrl, url: 'http://192.168.1.22/live', title: 'Late relay song' })");
   assert.equal(h.el("#np-track").textContent, "Direct song");
 });
 
@@ -787,8 +789,10 @@ test("Windows HLS playback and reconnect reuse the prepared session and the retu
   const request = new URL(loader.request.context.url);
   assert.equal(request.pathname, "/prepared-1");
   assert.equal(Buffer.from(request.searchParams.get("u"), "base64url").toString(), manifest);
-  loader.request.callbacks.onSuccess({ url: request.href }, {}, loader.request.context, { getResponseHeader: () => manifest });
-  assert.equal(new URL("audio/live.m3u8", base).href, "https://cdn.test/signed/audio/live.m3u8");
+  loader.request.callbacks.onSuccess({ url: request.href }, {}, loader.request.context, {
+    getResponseHeader: (name) => name.toLowerCase() === "x-aerowave-final" ? "https://edge.test/redirected/live.m3u8" : null,
+  });
+  assert.equal(new URL("audio/live.m3u8", base).href, "https://edge.test/redirected/audio/live.m3u8");
   // A prepared manifest may have spent its token, so recovery resolves again.
   h.hlsInstances[0].emit("ERROR", { fatal: true });
   await h.fireTimer(h.evaluate("player.retryTimer"));
@@ -992,13 +996,17 @@ test("HLS byte ranges and per-session loader URLs survive concurrent playback an
   assert.equal(proxied.searchParams.get("r"), "100-199");
   assert.equal(Buffer.from(proxied.searchParams.get("u"), "base64url").toString(), context.url);
   assert.equal(context.url, "https://cdn.test/audio.aac");
-  loader.request.callbacks.onSuccess({ url: proxied.href }, {}, loader.request.context, { getResponseHeader: () => "https://cdn.test/final.aac" });
+  loader.request.callbacks.onSuccess({ url: proxied.href }, {}, loader.request.context, {
+    getResponseHeader: (name) => name.toLowerCase() === "x-aerowave-final" ? "https://cdn.test/final.aac" : null,
+  });
   assert.equal(received[0].url, "https://cdn.test/final.aac");
   assert.equal(received[2], context);
   const other = h.evaluate("new LoaderB()");
-  other.load({ url: "https://cdn.test/list.m3u8" }, {}, {});
+  other.load({ url: "https://cdn.test/list.m3u8" }, {}, { onSuccess: (...args) => { received = args; } });
   assert.equal(new URL(other.request.context.url).searchParams.has("r"), false);
   assert.equal(new URL(other.request.context.url).pathname, "/b");
+  other.request.callbacks.onSuccess({ url: other.request.context.url }, {}, other.request.context, { getResponseHeader: () => null });
+  assert.equal(received[0].url, "https://cdn.test/list.m3u8");
 });
 
 test("station decode waits past metadata and succeeds only when playable", async () => {
@@ -1171,13 +1179,13 @@ test("superseded playback closes an HLS session returned after Stop", async () =
 
 const androidNavigator = { userAgent: "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36" };
 
-test("Android sends a resolved HLS manifest to Media3 without hls.js or the relay", async () => {
+test("Android sends a known or probed HLS manifest to Media3 without hls.js or the relay", async () => {
+  const manifest = "https://cdn.test/live.m3u8";
+  const submitted = "https://radio.test/live";
   const h = createHarness({
     navigator: androidNavigator,
     invoke: (command, args) => {
-      if (command === "plugin:android-audio|stop") {
-        return { status: "idle", generation: 0, sourceUrl: null, title: null, stationId: null, positionMs: 0, volume: 0.8, error: null, trackTitle: null };
-      }
+      if (command === "probe_stream" && args.url === submitted) return { url: manifest, hls: true };
       if (command === "plugin:android-audio|play") {
         return { status: "buffering", generation: args.payload.generation, sourceUrl: args.payload.sourceUrl, title: args.payload.title, stationId: null, positionMs: 0, volume: 0.8, error: null, trackTitle: null };
       }
@@ -1185,11 +1193,12 @@ test("Android sends a resolved HLS manifest to Media3 without hls.js or the rela
     },
   });
 
-  await h.evaluate("play({ kind: 'station', url: 'https://cdn.test/live.m3u8', title: 'Android HLS', hls: true })");
-  const call = h.calls.find(({ command }) => command === "plugin:android-audio|play");
-  assert.equal(call.args.payload.url, "https://cdn.test/live.m3u8");
-  assert.equal(call.args.payload.sourceUrl, "https://cdn.test/live.m3u8");
-  assert.equal(call.args.payload.isHls, true);
+  await h.evaluate(`play({ kind: "station", url: ${JSON.stringify(manifest)}, title: "Known HLS", hls: true })`);
+  await h.evaluate(`play({ kind: "station", url: ${JSON.stringify(submitted)}, title: "Probed HLS" })`);
+  assert.deepEqual(h.calls.filter(({ command }) => command === "plugin:android-audio|play")
+    .map(({ args: { payload } }) => [payload.url, payload.sourceUrl, payload.stationUrl, payload.isHls]), [
+    [manifest, manifest, manifest, true], [manifest, manifest, submitted, true],
+  ]);
   assert.equal(h.calls.some(({ command }) => command === "relay_url"), false);
   assert.equal(h.hlsInstances.length, 0);
   assert.equal(h.audios[0].src, "");
@@ -1201,9 +1210,6 @@ test("a stale Android play reply cannot replace a newer station", async () => {
   const h = createHarness({
     navigator: androidNavigator,
     invoke: (command, args) => {
-      if (command === "plugin:android-audio|stop") {
-        return { status: "idle", generation: 0, sourceUrl: null, title: null, stationId: null, positionMs: 0, volume: 0.8, error: null, trackTitle: null };
-      }
       if (command === "plugin:android-audio|play") {
         if (++plays === 1) return first.promise;
         return { status: "playing", generation: args.payload.generation, sourceUrl: args.payload.sourceUrl, title: args.payload.title, stationId: null, positionMs: 1000, volume: 0.8, error: null, trackTitle: "New track" };
@@ -1303,9 +1309,6 @@ test("Android rebuilds a restored paused station when the user resumes after pro
     navigator: androidNavigator,
     invoke: (command, args) => {
       if (command === "plugin:android-audio|get_state") return { ...restored };
-      if (command === "plugin:android-audio|stop") {
-        return { ...restored, status: "idle", positionMs: 0, trackTitle: null };
-      }
       if (command === "probe_stream") {
         return { url: "https://radio.test/fresh-upstream", hls: false };
       }

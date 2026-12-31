@@ -9,8 +9,6 @@
 //! Checks that a routed station actually delivers audio bytes through the
 //! loopback listener, and that the listener refuses everything it should.
 
-// Only the relay half of stream.rs is reached from here; the probe half is
-// the app's business.
 #[allow(dead_code)]
 #[path = "../src/stream.rs"]
 mod stream;

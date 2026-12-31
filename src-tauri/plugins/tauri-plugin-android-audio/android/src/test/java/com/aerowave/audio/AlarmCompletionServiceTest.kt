@@ -2,9 +2,7 @@ package com.aerowave.audio
 
 import android.app.AlarmManager
 import android.app.PendingIntent
-import android.content.Context
 import android.content.ContextWrapper
-import android.content.SharedPreferences
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Looper
@@ -84,7 +82,7 @@ class AlarmCompletionServiceTest {
 
     val (manualController, _, manualTone) = start(active().copy(occurrenceId = "manual"))
     try {
-      AlarmPlaybackService.dismissIfMatching(context, "manual")
+      AlarmPlaybackService.stopIfMatching(context, "manual", snooze = false)
       idle()
       assertFalse(manualTone.playing)
       assertNull(AlarmStateStore.snapshot(context).ringing)
@@ -102,7 +100,7 @@ class AlarmCompletionServiceTest {
       assertTrue(first < 0.1f)
       idle(1_000)
       assertTrue(tone.volumes.last() <= first)
-      val focus = field(service, "focusListener") as AudioManager.OnAudioFocusChangeListener
+      val focus = registeredAlarmFocusListener(service)
       focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
       idle()
       val ducked = tone.volumes.last()
@@ -118,7 +116,7 @@ class AlarmCompletionServiceTest {
     val context = RuntimeEnvironment.getApplication()
     val (controller, service, tone) = start()
     try {
-      val focus = field(service, "focusListener") as AudioManager.OnAudioFocusChangeListener
+      val focus = registeredAlarmFocusListener(service)
       focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
       AlarmPlaybackService.autoStopIfMatching(context, "fade-occurrence")
       idle()
@@ -255,30 +253,7 @@ class AlarmCompletionServiceTest {
     ShadowAlarmManager.setCanScheduleExactAlarms(true)
     val (controller, service, tone) = start()
     try {
-      val base = service.baseContext
-      val preferences = base.createDeviceProtectedStorageContext()
-        .getSharedPreferences("aerowave_android_alarms", Context.MODE_PRIVATE)
-      var reject = true
-      val wrapped = object : SharedPreferences by preferences {
-        override fun edit(): SharedPreferences.Editor {
-          val editor = preferences.edit()
-          return object : SharedPreferences.Editor by editor {
-            override fun putString(key: String?, value: String?): SharedPreferences.Editor {
-              editor.putString(key, value)
-              return this
-            }
-            override fun commit(): Boolean {
-              val saved = editor.commit()
-              return if (reject) { reject = false; false } else saved
-            }
-          }
-        }
-      }
-      val replacement = object : ContextWrapper(base) {
-        override fun createDeviceProtectedStorageContext(): Context = this
-        override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
-          if (name == "aerowave_android_alarms") wrapped else super.getSharedPreferences(name, mode)
-      }
+      val replacement = rejectNextAlarmCommitContext(service.baseContext)
       ContextWrapper::class.java.getDeclaredField("mBase").apply { isAccessible = true }.set(service, replacement)
       var failed = false
       AlarmPlaybackService.volumeButtonIfMatching(context, "fade-occurrence") { failed = true }
@@ -290,7 +265,7 @@ class AlarmCompletionServiceTest {
       assertEquals(0.6f, tone.volumes.last(), 0.001f)
       assertTrue(Shadows.shadowOf(context.getSystemService(AlarmManager::class.java)).scheduledAlarms
         .none { it.alarmClockInfo != null })
-      AlarmPlaybackService.dismissIfMatching(context, "fade-occurrence")
+      AlarmPlaybackService.stopIfMatching(context, "fade-occurrence", snooze = false)
       idle()
       assertNull(AlarmStateStore.snapshot(context).ringing)
     } finally { controller.destroy() }
@@ -309,28 +284,45 @@ class AlarmCompletionServiceTest {
       assertEquals("replacement", AlarmStateStore.snapshot(context).ringing?.occurrenceId)
       assertTrue(tone.playing)
       assertEquals(0.6f, tone.volumes.last(), 0.001f)
-      AlarmPlaybackService.dismissIfMatching(context, "fade-occurrence")
+      AlarmPlaybackService.stopIfMatching(context, "fade-occurrence", snooze = false)
       idle()
       assertEquals("replacement", AlarmStateStore.snapshot(context).ringing?.occurrenceId)
     } finally { controller.destroy() }
   }
 
   @Test
-  @Config(shadows = [FlippingAlarmManager::class])
+  @Config(shadows = [ArmPermissionAlarmManager::class])
   fun revokedExactAccessInsideTheArmCallCannotAcceptASilentSnooze() {
     val context = RuntimeEnvironment.getApplication()
     val (controller, _, tone) = start()
     try {
-      FlippingAlarmManager.checks = 0
+      ArmPermissionAlarmManager.rejected = false
+      ArmPermissionAlarmManager.allowArming = false
       var failed = false
       AlarmPlaybackService.volumeButtonIfMatching(context, "fade-occurrence") { failed = true }
       idle()
       assertTrue(failed)
-      assertEquals(3, FlippingAlarmManager.checks)
+      assertTrue(ArmPermissionAlarmManager.rejected)
       assertEquals("fade-occurrence", AlarmStateStore.snapshot(context).ringing?.occurrenceId)
       assertTrue(AlarmStateStore.snapshot(context).snoozes.isEmpty())
+      val clocks = Shadows.shadowOf(context.getSystemService(AlarmManager::class.java))
+      assertTrue(clocks.scheduledAlarms.none { it.alarmClockInfo != null })
       assertTrue(tone.playing)
-    } finally { controller.destroy() }
+      assertEquals(0.6f, tone.volumes.last(), 0.001f)
+
+      ArmPermissionAlarmManager.allowArming = true
+      failed = false
+      AlarmPlaybackService.volumeButtonIfMatching(context, "fade-occurrence") { failed = true }
+      idle()
+      assertFalse(failed)
+      assertNull(AlarmStateStore.snapshot(context).ringing)
+      assertEquals(1, AlarmStateStore.snapshot(context).snoozes.size)
+      assertEquals(1, clocks.scheduledAlarms.count { it.alarmClockInfo != null })
+      assertFalse(tone.playing)
+    } finally {
+      ArmPermissionAlarmManager.allowArming = true
+      controller.destroy()
+    }
   }
 
   @Test fun mediaStationAndFolderUseTheSameSixSecondEnvelopeAsTheTone() {
@@ -395,8 +387,20 @@ class AlarmCompletionServiceTest {
   }
 
   @Implements(AlarmManager::class)
-  class FlippingAlarmManager : ShadowAlarmManager() {
-    @Implementation override fun canScheduleExactAlarms(): Boolean = ++checks < 3
-    companion object { var checks = 0 }
+  class ArmPermissionAlarmManager : ShadowAlarmManager() {
+    @Implementation override fun canScheduleExactAlarms(): Boolean {
+      // Earlier permission checks and the diagnostic writer must still pass.
+      val arming = Thread.currentThread().stackTrace.any {
+        it.className == AndroidAlarmScheduler::class.java.name && it.methodName == "schedule"
+      }
+      if (!arming || allowArming) return true
+      rejected = true
+      return false
+    }
+
+    companion object {
+      var allowArming = true
+      var rejected = false
+    }
   }
 }

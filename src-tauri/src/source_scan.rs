@@ -80,7 +80,6 @@ impl Scanner {
                         scan(path).map_err(|error| format!("Could not scan folder: {error}"))
                     };
                     while let Ok(job) = receiver.recv() {
-                        // Skip queued work after the consumer has gone away.
                         if job.abandoned() {
                             continue;
                         }

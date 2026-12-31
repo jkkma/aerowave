@@ -802,40 +802,52 @@ test("mouse dragging a play row past the movement threshold drops it before anot
   assert.equal(h.evaluate("player.source"), null);
 });
 
-test("Escape cancels a drag and suppresses its delayed mouse click", async () => {
+test("Escape stops edge scrolling and blocks the drag's delayed mouse click", async () => {
   const h = libraryHarness({ stations: [station("one", "One"), station("two", "Two")] });
   const list = h.el("#station-list");
+  const frames = new Map();
+  let frameId = 0;
+  h.context.requestAnimationFrame = (fn) => { frames.set(++frameId, fn); return frameId; };
+  h.context.cancelAnimationFrame = (id) => frames.delete(id);
+  list.scrollTop = 30;
   let captured = null;
   list.setPointerCapture = (id) => { captured = id; };
   list.hasPointerCapture = (id) => captured === id;
   list.releasePointerCapture = () => { captured = null; };
   list.getBoundingClientRect = () => ({ left: 0, right: 200, top: 0, bottom: 80, height: 80 });
-  rows(h).forEach((row, index) => {
-    row.getBoundingClientRect = () => ({ top: index * 40, bottom: (index + 1) * 40, height: 40 });
+  const [first, second] = rows(h);
+  [first, second].forEach((row, index) => {
+    row.getBoundingClientRect = () => ({ top: index * 40 - list.scrollTop, bottom: (index + 1) * 40 - list.scrollTop, height: 40 });
   });
-  const play = rows(h)[1].querySelector(".station-play");
+  const play = second.querySelector(".station-play");
   const pointer = { pointerType: "mouse", button: 0, buttons: 1, pointerId: 8, clientX: 10 };
-  await play.dispatch("pointerdown", { ...pointer, clientY: 60 });
+  await play.dispatch("pointerdown", { ...pointer, clientY: 40 });
   await list.dispatch("pointermove", { ...pointer, clientY: 10 });
   assert.equal(captured, 8);
+  assert.equal(first.classList.contains("station-drop-after"), false);
+  assert.equal(frames.size, 1);
+  const [[id, frame]] = frames;
+  frames.delete(id);
+  frame(16);
+  assert.equal(list.scrollTop, 27);
+  assert.equal(first.classList.contains("station-drop-after"), true);
+  assert.equal(frames.size, 1);
   const escape = await h.document.dispatch("keydown", { key: "Escape" });
   assert.equal(escape.defaultPrevented, true);
   assert.equal(captured, null);
-  // The test DOM does not model capture listeners, so exercise the click guard directly.
+  assert.equal(frames.size, 0);
   for (const [id, timer] of h.timers) if (!timer.interval && timer.ms === 0) await h.fireTimer(id);
   await list.dispatch("pointerup", { ...pointer, clientY: 10 });
-  const clickGuard = list.handlers.get("click")[0];
-  const checkedClick = (detail) => {
-    const result = { prevented: false, stopped: false };
-    clickGuard({ detail, preventDefault() { result.prevented = true; },
-      stopImmediatePropagation() { result.stopped = true; } });
-    return result;
-  };
-  assert.deepEqual(checkedClick(1), { prevented: true, stopped: true });
-  assert.deepEqual(checkedClick(0), { prevented: false, stopped: false });
+  const mouse = await play.dispatch("click", { detail: 1 });
+  assert.equal(mouse.defaultPrevented, true);
+  assert.equal(h.evaluate("player.source"), null);
+  assert.equal(h.calls.some(({ command }) => command === "probe_stream"), false);
   assert.equal(stationWrites(h).length, 0);
-  await play.dispatch("pointerdown", { ...pointer, clientY: 60 });
-  assert.deepEqual(checkedClick(1), { prevented: false, stopped: false });
+  const keyboard = await play.dispatch("click", { detail: 0 });
+  assert.equal(keyboard.defaultPrevented, false);
+  assert.equal(h.evaluate("player.source.url"), "https://radio.test/two");
+  await play.dispatch("pointerdown", { ...pointer, clientY: 40 });
+  assert.equal((await play.dispatch("click", { detail: 1 })).defaultPrevented, false);
 });
 
 test("Alt+Arrow moves a focused play row without starting playback", async () => {

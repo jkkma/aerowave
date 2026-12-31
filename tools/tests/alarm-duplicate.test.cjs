@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { createHarness, deferred, flush, Element } = require("./frontend-harness.cjs");
+const { deferred, flush, editorHarness: makeEditorHarness } = require("./frontend-harness.cjs");
 
 const androidNavigator = { userAgent: "Mozilla/5.0 (Linux; Android 15; Mobile)" };
 
@@ -23,22 +23,8 @@ function alarm(overrides = {}) {
   };
 }
 
-function editorHarness(options = {}) {
-  const h = createHarness(options);
-  const days = Array.from({ length: 7 }, (_, day) => {
-    const button = new Element("button");
-    button.dataset.day = String(day);
-    return button;
-  });
-  const presets = ["once", "weekdays", "weekends", "daily"].map((repeat) => {
-    const button = new Element("button");
-    button.dataset.repeat = repeat;
-    return button;
-  });
-  h.queries.set("#al-days button", days);
-  h.queries.set("#al-repeat-presets .chip", presets);
-  h.evaluate('clockNow={hour:6,minute:0}; state.stations=[{id:"radio",name:"Morning radio"}]; wire()');
-  return h;
+function editorHarness(options) {
+  return makeEditorHarness(options).h;
 }
 
 function row(h, id) {
@@ -183,7 +169,6 @@ test("saving a copy adds one new alarm and preserves zero volume and the origina
   assert.equal(savedAlarmSnapshot(h, "original"), before);
   const saved = JSON.parse(JSON.stringify(h.evaluate(`state.alarms.find((item) => item.id === ${JSON.stringify(copyId)})`)));
   assert.ok(saved);
-  assert.equal(saved.id, copyId);
   assert.equal(saved.label, "Morning (copy)");
   assert.equal(saved.volume, 0);
   assert.equal(saved.skipDate, undefined);

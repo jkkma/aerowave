@@ -10,11 +10,8 @@
 const { invoke, convertFileSrc } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
-const tauriMetadata = window.__TAURI_INTERNALS__?.metadata || {};
-const IS_ANDROID = /Android/i.test(navigator.userAgent || "") ||
-  /android/i.test(String(tauriMetadata.currentPlatform || tauriMetadata.platform || ""));
+const IS_ANDROID = /Android/i.test(navigator.userAgent || "");
 const IS_WINDOWS_DESKTOP = !IS_ANDROID && (
-  /^(?:win32|win64|windows)$/i.test(String(tauriMetadata.currentPlatform || tauriMetadata.platform || "")) ||
   /^win/i.test(navigator.platform || "") || /\bWindows\b/i.test(navigator.userAgent || "")
 );
 const appWindow = IS_ANDROID ? null : window.__TAURI__.window?.getCurrentWindow?.();
@@ -120,6 +117,7 @@ const BACKUP = "\u0000backup";  // marks a track that came from the backup folde
 const shuffleFolder = () => state.settings.shuffleFolder || null;
 
 const alarmReadiness = window.AlarmReadiness.create({
+  cloneData,
   getContext: () => ({
     android: IS_ANDROID, alarms: state.alarms, stations: state.stations, settings: state.settings,
     configError: configLoadError, saving: !!(settingsDirty || pendingSettingsSave || alarmSavePending || androidAlarmPending || setupRestorePending),
@@ -319,8 +317,6 @@ function resetAndroidPositionSample() {
   androidReadyGeneration = null;
 }
 
-const stoppedTrackHint = () => "Browse stations or play music from a folder.";
-
 function folderCommand(command, payload) {
   return IS_ANDROID ? androidCommand(command, payload) : invoke(command, payload);
 }
@@ -402,7 +398,7 @@ function stopPlayback(quiet, { skipNative = false } = {}) {
   if (!quiet) {
     setStatus("Stopped", "");
     $("#np-station").textContent = "Ready to listen";
-    showTrackText(stoppedTrackHint());
+    showTrackText("Browse stations or play music from a folder.");
     $("#np-meta").textContent = "";
   }
   refreshBrowseIndicators();
@@ -955,11 +951,6 @@ function fadeOut(seconds, now = Date.now) {
   }, 120);
 }
 
-/**
- * Will the player actually decode this? The Rust probe only proves the
- * server answers - plenty of stations serve a perfectly good HTTP response
- * that the media element then refuses. This is the check that counts.
- */
 let hlsScriptPromise = null;
 function ensureHls() {
   const existing = typeof Hls !== "undefined" ? Hls : globalThis.Hls;
@@ -2569,7 +2560,6 @@ function failure(detail, opts = {}) {
   if ((opts.fatal && (IS_ANDROID || !player.hasAlternates)) || player.retries > 4) {
     if (IS_ANDROID && !state.settings.backupFolder) {
       stopPlayback(true);
-      setOrbArt(null);
       setStatus("Stream unavailable", "error");
       showTrackText("This station is not playing. Try another one.");
       say(source.title + " is unavailable: " + detail, "bad");
@@ -3222,7 +3212,6 @@ function toggleAndroidPlayback() {
     return play(player.source, { volume: player.target });
   }
   if (androidPlaybackStatus === "paused") return resumePlayback();
-  if (androidPlaybackStatus === "connecting" && player.nativeGeneration === null) return;
   pausePlayback();
 }
 
@@ -3885,7 +3874,6 @@ const filterNow = (selector) =>
     ? { value: browseTag, label: browseTagLabel }
     : { value: browseCountry, label: browseCountryLabel };
 
-/** Rebuild one dropdown from a facet tally, saying so while it is fetched. */
 /**
  * Format and bitrate are fixed lists - five formats the player can open, and
  * nine bands of bitrate - so they are annotated rather
@@ -3961,11 +3949,8 @@ async function narrowFixed(selector, request, pick, what) {
 
 async function narrow(selector, request, pick, unpack, what) {
   const select = $(selector);
-  // A cached tally resolves a microtask later than an uncached one, so two of
-  // these can be in flight on one dropdown and finish out of order. Newest
-  // wins, and the selection is read when the answer lands rather than when it
-  // was asked for - otherwise a slow tally snaps the dropdown back to what was
-  // chosen minutes ago, without firing a change event to say so.
+  // Older requests can finish after newer ones. Read the current selection
+  // when the latest answer lands so a slow tally cannot restore an old choice.
   const mine = (browseNarrows.get(selector) || 0) + 1;
   browseNarrows.set(selector, mine);
   const chosen = filterNow(selector);
@@ -4006,23 +3991,11 @@ function inBrowseOrder(entries) {
 
 function setBrowseFallback(selector, entries, unpack, value, label) {
   const select = $(selector);
-  while (select.options.length > 1) select.remove(1);
-  inBrowseOrder(entries.map(unpack)).forEach(([optionValue, optionLabel]) => {
-    const option = document.createElement("option");
-    option.value = optionValue;
-    option.dataset.label = optionLabel;
-    option.textContent = optionLabel;
-    select.append(option);
-  });
-  const known = Array.prototype.some.call(select.options, (option) => option.value === value);
-  if (value && !known) {
-    const option = document.createElement("option");
-    option.value = value;
-    option.dataset.label = label || value;
-    option.textContent = label || value;
-    select.append(option);
+  const options = inBrowseOrder(entries.map(entry => unpack(entry).slice(0, 2)));
+  if (value && select.options[0]?.value !== value && !options.some(option => option[0] === value)) {
+    options.push([value, label || value]);
   }
-  select.value = value;
+  renderBrowseOptions(select, options, value);
 }
 
 /**
@@ -4044,9 +4017,12 @@ function setBrowseOptions(selector, entries, unpack, value, label, {
     }
   }
   if (value && !choices.has(value)) choices.set(value, [value, label || value, missingCountIsZero ? 0 : undefined]);
+  renderBrowseOptions(select, inBrowseOrder([...choices.values()]), value, sampled);
+}
 
+function renderBrowseOptions(select, options, value, sampled = false) {
   while (select.options.length > 1) select.remove(1);
-  inBrowseOrder([...choices.values()]).forEach(([optionValue, optionLabel, stations]) => {
+  options.forEach(([optionValue, optionLabel, stations]) => {
     const option = document.createElement("option");
     option.value = optionValue;
     option.dataset.label = optionLabel;
@@ -4338,9 +4314,7 @@ function renderBrowse() {
  * somebody else's server, and an app nobody browses should not be calling it.
  */
 function browseFirstLook() {
-  // Reopening the pane retries only whichever initial list is still missing.
-  loadBrowseFilters();
-  if (browseLooked) return;
+  if (browseLooked) return void loadBrowseFilters();
   browseLooked = true;
   browseSearch(false);
 }
@@ -4406,7 +4380,6 @@ async function playBackupTrack(reason, opts = {}) {
       setStatus("Station unavailable", "error");
       showNowPlaying("Unable to connect", reason || "", String(e));
       stopPlayback(true);
-      markPlaying(false);
     }
     return false;
   }
@@ -4419,7 +4392,6 @@ async function goSilent(why) {
   clearInterval(ringWatchdog);
   ringWatchdog = null;
   stopPlayback(true);
-  markPlaying(false);
   ring.emergencyTone = "starting";
   $("#ringcard").classList.add("silent");
   $("#ring-trigger").textContent = "Alarm · emergency tone";
@@ -4530,7 +4502,6 @@ function onAlarmFire(payload) {
   // with each occurrence. A scheduled or test ring starts with zero there.
   $("#ringcard").classList.remove("silent");
 
-  const overlay = $("#ringing");
   $("#ring-trigger").textContent =
     payload.trigger === "snooze" ? "Snooze ended"
       : payload.trigger === "catchup" ? "Missed alarm"
@@ -4561,16 +4532,8 @@ function onAlarmFire(payload) {
       "stream did not start"
     );
   } else if (payload.kind === "folder") {
-    // payload.folder is set when the track came from the alarm's own folder.
-    // Prefer it: a test ring is deliberately unsaved, so looking the alarm up
-    // in stored state would miss and drop the ring to the backup folder.
-    const alarm = state.alarms.find((a) => a.id === payload.alarmId);
-    const own =
-      payload.folder ||
-      (alarm && alarm.source && alarm.source.kind === "folder" ? alarm.source.path : null);
-    // A note means Rust could not use the alarm's own source and reached for
-    // the backup folder; keep pulling from there for the rest of the ring.
-    const folder = payload.note || !own ? BACKUP : own;
+    // Rust includes a folder only for tracks picked from the alarm's source.
+    const folder = payload.folder || BACKUP;
     // The alarm's own file repeats until somebody answers it. The backup
     // folder does not: it is already the sound of something having gone
     // wrong, and one track of it looping is a worse thing to wake up to than
@@ -6647,6 +6610,10 @@ function readEditorTime() {
   return { hour, minute };
 }
 
+function checkedEditorTime() {
+  return IS_ANDROID ? { ok: true, ...readEditorTime() } : validateEditorTime();
+}
+
 /** Everything downstream of those two fields: which of AM and PM is lit,
  *  which quick-set chip matches, and the line saying when it next rings. */
 function syncTimeUi() {
@@ -6749,11 +6716,10 @@ function updateDayHint() {
     hint.textContent = "Enter a valid alarm time.";
     return;
   }
+  const { hour, minute } = readEditorTime();
   if (editorDays.length) {
-    const { hour, minute } = readEditorTime();
     hint.textContent = `${daysLabel(editorDays)} at ${fmtAlarmTime(hour, minute)}`;
   } else {
-    const { hour, minute } = readEditorTime();
     hint.textContent = `Once, at the next ${fmtAlarmTime(hour, minute)} · turns off after ringing`;
   }
 }
@@ -7042,7 +7008,7 @@ function readAlarmEditor() {
   if (editorPendingTime === editorTimeRequest && editorPendingTime !== 0) {
     return { error: "Wait for the alarm time to finish updating.", field: null };
   }
-  const parsed = IS_ANDROID ? { ok: true, ...readEditorTime() } : validateEditorTime();
+  const parsed = checkedEditorTime();
   if (!parsed.ok) return { error: parsed.error, field: parsed.field };
   const { hour, minute } = parsed;
   let source;
@@ -7733,10 +7699,6 @@ function wire() {
     e.preventDefault();
     submitBrowseSearch();
   });
-  const browseFiltersToggle = $("#browse-filters-toggle");
-  const browseFilterFields = $("#browse-filter-fields");
-  browseFilterFields.classList.add("open");
-  browseFiltersToggle.setAttribute("aria-expanded", "true");
   if (IS_ANDROID) {
     browseTag = browseTagLabel = "";
     $("#browse-tag").value = "";
@@ -7808,22 +7770,17 @@ function wire() {
   $$(".stepper").forEach((btn) =>
     btn.addEventListener("click", () => {
       const dir = +btn.dataset.dir;
-      if (!IS_ANDROID) {
-        const check = validateEditorTime();
-        if (!check.ok) {
-          showAlarmTimeError(check);
-          $(check.field).focus();
-          $(check.field).scrollIntoView?.({ block: "nearest" });
-          return;
-        }
-        // The hour steps through all twenty-four even when only twelve are on
-        // show, so 11 AM steps to 12 PM the way a clock does. The minute wraps
-        // inside its own hour rather than carrying, as the spinner always has.
-        if (btn.dataset.step === "hour") setEditorTime((check.hour + dir + 24) % 24, check.minute);
-        else setEditorTime(check.hour, (check.minute + dir + 60) % 60);
+      const check = checkedEditorTime();
+      if (!check.ok) {
+        showAlarmTimeError(check);
+        $(check.field).focus();
+        $(check.field).scrollIntoView?.({ block: "nearest" });
         return;
       }
-      const { hour, minute } = readEditorTime();
+      // The hour steps through all twenty-four even when only twelve are on
+      // show, so 11 AM steps to 12 PM the way a clock does. The minute wraps
+      // inside its own hour rather than carrying, as the spinner always has.
+      const { hour, minute } = check;
       if (btn.dataset.step === "hour") setEditorTime((hour + dir + 24) % 24, minute);
       else setEditorTime(hour, (minute + dir + 60) % 60);
     })
@@ -7852,12 +7809,7 @@ function wire() {
       syncTimeUi();
     });
     field.addEventListener("blur", () => {
-      if (IS_ANDROID) {
-        const { hour, minute } = readEditorTime();
-        setEditorTime(hour, minute);
-        return;
-      }
-      const check = validateEditorTime();
+      const check = checkedEditorTime();
       if (check.ok) {
         setEditorTime(check.hour, check.minute);
       } else {
@@ -7871,18 +7823,13 @@ function wire() {
       ++editorTimeRequest;
       editorQuickMins = 0;
       editorPm = btn.dataset.ampm === "pm";
-      if (!IS_ANDROID) {
-        const check = validateEditorTime();
-        if (!check.ok) {
-          syncTimeUi();
-          showAlarmTimeError(check);
-          return;
-        }
-        setEditorTime((check.hour % 12) + (editorPm ? 12 : 0), check.minute);
+      const check = checkedEditorTime();
+      if (!check.ok) {
+        syncTimeUi();
+        showAlarmTimeError(check);
         return;
       }
-      const { hour, minute } = readEditorTime();
-      setEditorTime((hour % 12) + (editorPm ? 12 : 0), minute);
+      setEditorTime((check.hour % 12) + (editorPm ? 12 : 0), check.minute);
     })
   );
 

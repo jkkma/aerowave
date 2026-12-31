@@ -1,8 +1,8 @@
 //! Persisted application data: stations, alarms and settings.
 //!
-//! Everything lives in one JSON file in the app config dir. Writes go to a
-//! temp file first and are renamed over the original, so a crash mid-write
-//! cannot leave a half-written config behind.
+//! The main JSON file lives in the portable `data` folder or the app config
+//! dir, with one-shot receipts and recovery copies beside it. Writes go to a
+//! temp file and are renamed, so a crash cannot leave a half-written config.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -331,6 +331,15 @@ pub fn prepare_alarm_revisions(current: &[Alarm], proposed: &mut [Alarm]) -> Res
     Ok(())
 }
 
+/// Write and sync a staged file. Its caller decides when to rename it.
+fn write_synced(tmp: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file =
+        fs::File::create(tmp).map_err(|error| format!("open {}: {error}", tmp.display()))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("write {}: {error}", tmp.display()))
+}
+
 impl Store {
     pub fn load(app: &AppHandle) -> Store {
         let dir = portable_data_dir()
@@ -445,10 +454,7 @@ impl Store {
 
     /// A recovery retry must read valid files before it changes any live data.
     /// The caller serializes this with the clock and verifies no active ring.
-    pub fn retry_load_with<C>(&self, commit: C) -> Result<AppData, String>
-    where
-        C: FnOnce(&mut AppData, AppData),
-    {
+    pub fn retry_load(&self) -> Result<AppData, String> {
         let _writing = self.write_lock.lock().unwrap();
         if self.load_error().is_none() {
             return Ok(self.snapshot());
@@ -467,7 +473,7 @@ impl Store {
         live_completions.merge_durable_receipts(completions.receipts());
         let pending = live_completions.has_pending();
         drop(live_completions);
-        commit(&mut current, data);
+        *current = data;
         let mut health = self.health.lock().unwrap();
         health.recovery_error = None;
         health.receipts_required = false;
@@ -541,17 +547,6 @@ impl Store {
         &self.path
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        // One writer at a time, all the way through the rename.
-        let _writing = self.write_lock.lock().unwrap();
-        self.ensure_writable()?;
-        let (data, receipts) = self.snapshot_and_receipts();
-        self.write_snapshot(&data)?;
-        *self.data.lock().unwrap() = data;
-        self.completed_save(&receipts);
-        Ok(())
-    }
-
     fn write_snapshot(&self, data: &AppData) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(data).map_err(|error| error.to_string())?;
         self.write_atomic(&self.path, &bytes)
@@ -560,15 +555,7 @@ impl Store {
     fn stage_snapshot(&self, data: &AppData) -> Result<PathBuf, String> {
         let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
         let tmp = self.path.with_extension("json.tmp");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .map_err(|e| format!("open {}: {e}", tmp.display()))?;
-        file.write_all(json.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        write_synced(&tmp, json.as_bytes())?;
         Ok(tmp)
     }
 
@@ -631,22 +618,7 @@ impl Store {
 
     fn write_atomic(&self, path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
         let tmp = path.with_extension("json.tmp");
-        self.replace_settings_file(&tmp, path, || {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)
-                .map_err(|error| format!("open {}: {error}", tmp.display()))?;
-            file.write_all(bytes)
-                .and_then(|()| file.sync_all())
-                .map_err(|error| format!("write {}: {error}", tmp.display()))
-        })
-    }
-
-    /// A failed Add must not enter memory and hitch a ride on the next save.
-    pub fn replace_stations(&self, stations: Vec<Station>) -> Result<(), String> {
-        self.update(|candidate| candidate.stations = stations)
+        self.replace_settings_file(&tmp, path, || write_synced(&tmp, bytes))
     }
 
     /// Persist a private candidate before making it visible to other readers.
@@ -706,7 +678,7 @@ impl Store {
     /// Restore under the writer lock. Keep the previous full state beside the
     /// config before another system (Android's alarm store) is changed.
     /// Stage and sync the candidate before the callback changes native alarms.
-    /// Only the final rename then remains as a cross-store failure point.
+    /// Only the final rename and directory sync can then split the two stores.
     pub fn restore_with<F, C>(
         &self,
         mut imported: AppData,
@@ -767,9 +739,8 @@ impl Store {
             "Restore could not stage settings ({e}). Settings and alarms are unchanged. Recovery backup: {}",
             recovery_path.display()
         ))?;
-        // The clock may move backward between restores. Record creation order
-        // durably before changing either store, and never rely on file names
-        // to find the latest completed recovery copy.
+        // The clock may move backward, so file name order is only a fallback.
+        // Record this copy durably as the latest before changing either store.
         self.write_latest_recovery_pointer(&recovery_path)
             .map_err(|e| {
                 format!(

@@ -12,10 +12,8 @@ use walkdir::WalkDir;
 
 const MAX_DEPTH: usize = 8;
 const MAX_FILES: usize = 50_000;
-/// Directory entries looked at before giving up, audio or not. `MAX_FILES`
-/// only caps what is collected, so without this a folder pointed at a drive
-/// root or a dead network share walks for as long as it takes - and an alarm
-/// resolving its backup folder waits for it.
+/// Entries walked before giving up, audio or not, since `MAX_FILES` only caps
+/// what is collected. A stalled drive is left to each caller's own time limit.
 const MAX_ENTRIES: usize = 200_000;
 
 pub fn is_audio(path: &Path) -> bool {

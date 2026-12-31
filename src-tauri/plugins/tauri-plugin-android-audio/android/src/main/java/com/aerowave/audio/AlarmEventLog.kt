@@ -1,7 +1,6 @@
 package com.aerowave.audio
 
 import android.app.ActivityManager
-import android.app.AlarmManager
 import android.app.NotificationManager
 import android.content.Context
 import android.media.AudioManager
@@ -137,9 +136,7 @@ internal object AlarmEventLog {
     inspect("batteryOptimizationIgnored") { power.isIgnoringBatteryOptimizations(context.packageName) }
     inspect("charging") { context.getSystemService(BatteryManager::class.java).isCharging }
     inspect("dndActive") { AlarmDnd.active(context) }
-    inspect("exactAllowed") {
-      Build.VERSION.SDK_INT < Build.VERSION_CODES.S || context.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
-    }
+    inspect("exactAllowed") { AndroidAlarmScheduler.canScheduleExact(context) }
     inspect("notificationsEnabled") { NotificationManagerCompat.from(context).areNotificationsEnabled() }
     inspect("alarmChannelImportance") { AlarmPlaybackService.alarmChannelImportance(context) }
     inspect("fullScreenAllowed") {
@@ -390,12 +387,8 @@ internal class AlarmLogStore(
     if (generation == 0L) resetSlot(0, 1)
     else {
       val active = slots[activeIndex]
-      val bytes = readBounded(active, slotBytes + 1)
-      val bounded = bytes.take(slotBytes).toByteArray()
-      val complete = bounded.indexOfLast { it == '\n'.code.toByte() } + 1
-      if (bytes.size > slotBytes || complete != bytes.size) {
-        recovered = true
-        RandomAccessFile(active, "rw").use { it.setLength(complete.toLong()) }
+      completePrefix(active) { length ->
+        RandomAccessFile(active, "rw").use { it.setLength(length.toLong()) }
       }
     }
   }
@@ -409,12 +402,7 @@ internal class AlarmLogStore(
   fun snapshot(): ByteArray {
     val output = ByteArrayOutputStream(slotCount * slotBytes)
     slots.mapNotNull { file -> readGeneration(file)?.let { file to it } }.sortedBy { it.second }.forEach { (file, _) ->
-      val bytes = readBounded(file, slotBytes + 1)
-      if (bytes.size > slotBytes) recovered = true
-      val bounded = bytes.take(slotBytes).toByteArray()
-      val complete = bounded.indexOfLast { it == '\n'.code.toByte() } + 1
-      if (complete != bounded.size) recovered = true
-      bounded.copyOf(complete).toString(Charsets.UTF_8).lineSequence().filter { it.isNotBlank() }.forEach { row ->
+      completePrefix(file).toString(Charsets.UTF_8).lineSequence().filter { it.isNotBlank() }.forEach { row ->
         // A complete but corrupt row is not a trustworthy event. Preserve the
         // live slot, omit that row from export and report incomplete data.
         if (runCatching { JSONObject(row) }.isSuccess) {
@@ -423,6 +411,16 @@ internal class AlarmLogStore(
       }
     }
     return output.toByteArray()
+  }
+
+  private fun completePrefix(file: File, onIncomplete: (Int) -> Unit = {}): ByteArray {
+    val bytes = readBounded(file, slotBytes + 1)
+    var end = minOf(bytes.size, slotBytes)
+    while (end > 0 && bytes[end - 1] != '\n'.code.toByte()) end--
+    if (end == bytes.size) return bytes
+    recovered = true
+    onIncomplete(end)
+    return bytes.copyOf(end)
   }
 
   private fun readGeneration(file: File): Long? {

@@ -75,25 +75,23 @@ pub fn create_backup(
     if let Some(alarms) = alarms {
         data.alarms = alarms;
     } else {
-        data.alarms = native
-            .alarms
-            .iter()
-            .map(android_backup_alarm)
-            .collect::<Result<Vec<_>, _>>()?;
+        data.alarms = android_backup_alarms(&native.alarms)?;
     }
     encode(&data)
 }
 
 #[cfg(mobile)]
-fn android_backup_alarm(
-    native: &tauri_plugin_android_audio::AlarmDefinition,
-) -> Result<Alarm, String> {
-    let mut alarm: Alarm = serde_json::to_value(native)
+fn android_backup_alarms(
+    native: &[tauri_plugin_android_audio::AlarmDefinition],
+) -> Result<Vec<Alarm>, String> {
+    let mut alarms: Vec<Alarm> = serde_json::to_value(native)
         .and_then(serde_json::from_value)
         .map_err(|e| e.to_string())?;
-    alarm.volume = aerowave_core::backup::android_backup_volume(alarm.volume)
-        .ok_or("Saved Android alarm volume is invalid")?;
-    Ok(alarm)
+    for alarm in &mut alarms {
+        alarm.volume = aerowave_core::backup::android_backup_volume(alarm.volume)
+            .ok_or("Saved Android alarm volume is invalid")?;
+    }
+    Ok(alarms)
 }
 
 #[tauri::command]
@@ -157,8 +155,7 @@ pub async fn read_backup_file(app: AppHandle) -> Result<Option<String>, String> 
     }
 }
 
-/// Read the last recorded copy made by Restore. Older versions had no pointer,
-/// so retain a filename scan for those and for an unusable pointer.
+/// Read the last copy Restore recorded, or scan by name without a usable pointer.
 #[tauri::command]
 pub async fn read_recovery_backup(
     app: AppHandle,
@@ -349,13 +346,7 @@ pub fn restore_backup(
     let recovery_alarms = if native_unreadable {
         None
     } else {
-        Some(
-            native
-                .alarms
-                .iter()
-                .map(android_backup_alarm)
-                .collect::<Result<Vec<Alarm>, _>>()?,
-        )
+        Some(android_backup_alarms(&native.alarms)?)
     };
     #[cfg(desktop)]
     let recovery_alarms = None;

@@ -72,15 +72,16 @@ class AlarmScheduleTest {
     val from = ZonedDateTime.of(2026, 10, 31, 12, 0, 0, 0, zone).toInstant().toEpochMilli()
     val actual = AlarmSchedule.nextAt(alarm(1, 30), from, zone)!!
     assertEquals("2026-11-01T01:30-04:00[America/New_York]", Instant.ofEpochMilli(actual).atZone(zone).toString())
-    assertTrue(AlarmSchedule.nextAt(alarm(1, 30), actual, zone)!! > actual + 23 * 60 * 60 * 1000L)
+    val next = AlarmSchedule.nextAt(alarm(1, 30), actual, zone)!!
+    assertEquals("2026-11-02T01:30-05:00[America/New_York]", Instant.ofEpochMilli(next).atZone(zone).toString())
   }
 
   @Test
   fun missedWindowHasAnInclusiveFifteenMinuteBoundary() {
     val at = 1_000_000L
     assertFalse(AlarmSchedule.isDeliverable(at, at - 1))
-    assertTrue(AlarmSchedule.isDeliverable(at, at + AlarmSchedule.MISSED_WINDOW_MS))
-    assertFalse(AlarmSchedule.isDeliverable(at, at + AlarmSchedule.MISSED_WINDOW_MS + 1))
+    assertTrue(AlarmSchedule.isDeliverable(at, at + 900_000L))
+    assertFalse(AlarmSchedule.isDeliverable(at, at + 900_001L))
   }
 
   @Test

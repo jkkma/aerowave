@@ -46,8 +46,7 @@ fn recovery_name_with_prefix<'a>(name: &'a str, prefix: &str) -> Option<(&'a str
         return None;
     }
     chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok()?;
-    let number: u8 = number.parse().ok()?;
-    (number < 100).then_some((stamp, number))
+    Some((stamp, number.parse().ok()?))
 }
 
 /// A pointer contains one canonical basename, never a path or extra text.
@@ -112,7 +111,7 @@ fn source(
     name: &str,
     stations: &HashSet<&str>,
     warnings: &mut Vec<String>,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let object = object(value, name)?;
     match string(field(object, "kind", name)?, &format!("{name}.kind"))? {
         "station" => {
@@ -125,11 +124,11 @@ fn source(
                     "{name} refers to a station missing from this backup"
                 ));
             }
-            Ok(false)
+            Ok(())
         }
         "folder" => {
             string(field(object, "path", name)?, &format!("{name}.path"))?;
-            Ok(true)
+            Ok(())
         }
         _ => Err(format!("{name}.kind is unsupported")),
     }
@@ -140,7 +139,7 @@ fn alarm_options(
     name: &str,
     stations: &HashSet<&str>,
     warnings: &mut Vec<String>,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     if let Some(days) = object.get("days") {
         let mut seen = HashSet::new();
         for day in array(days, &format!("{name}.days"))? {
@@ -176,16 +175,15 @@ fn alarm_options(
             }
         }
     }
-    object
-        .get("source")
-        .map(|v| source(v, &format!("{name}.source"), stations, warnings))
-        .transpose()
-        .map(|v| v.unwrap_or(false))
+    if let Some(value) = object.get("source") {
+        source(value, &format!("{name}.source"), stations, warnings)?;
+    }
+    Ok(())
 }
 
-fn validate_station(station: &Value, name: &str) -> Result<(), String> {
+fn validate_station<'a>(station: &'a Value, name: &str) -> Result<&'a str, String> {
     let station = object(station, name)?;
-    id(field(station, "id", name)?, &format!("{name}.id"))?;
+    let station_id = id(field(station, "id", name)?, &format!("{name}.id"))?;
     if let Some(recent_id) = station.get("recentId").filter(|value| !value.is_null()) {
         id(recent_id, &format!("{name}.recentId"))?;
     }
@@ -226,7 +224,8 @@ fn validate_station(station: &Value, name: &str) -> Result<(), String> {
     }
     string(field(station, "name", name)?, &format!("{name}.name"))?;
     let address = string(field(station, "url", name)?, &format!("{name}.url"))?;
-    validate_station_url(address, &format!("{name}.url"))
+    validate_station_url(address, &format!("{name}.url"))?;
+    Ok(station_id)
 }
 
 fn validate_station_url(address: &str, name: &str) -> Result<(), String> {
@@ -246,11 +245,7 @@ fn validate_data(data: &Value) -> Result<Vec<String>, String> {
     let mut station_ids = HashSet::new();
     for (index, station) in stations.iter().enumerate() {
         let name = format!("data.stations[{index}]");
-        validate_station(station, &name)?;
-        let station_id = id(
-            field(object(station, &name)?, "id", &name)?,
-            &format!("{name}.id"),
-        )?;
+        let station_id = validate_station(station, &name)?;
         if !station_ids.insert(station_id) {
             return Err(format!("duplicate station id: {station_id}"));
         }
@@ -313,9 +308,9 @@ pub fn inspect(content: &str) -> Result<(Value, Vec<String>), String> {
     if content.len() > MAX_BYTES {
         return Err("Backup exceeds the 2 MiB limit".into());
     }
-    let document: Value =
+    let mut document: Value =
         serde_json::from_str(content).map_err(|e| format!("Backup is not valid JSON: {e}"))?;
-    let document = object(&document, "backup")?;
+    let document = document.as_object_mut().ok_or("backup must be an object")?;
     if document.len() != 3 {
         return Err("Backup has unexpected top-level fields".into());
     }
@@ -325,9 +320,9 @@ pub fn inspect(content: &str) -> Result<(Value, Vec<String>), String> {
     if field(document, "version", "backup")?.as_u64() != Some(VERSION) {
         return Err("This backup version is unsupported".into());
     }
-    let data = field(document, "data", "backup")?;
-    let warnings = validate_data(data)?;
-    Ok((data.clone(), warnings))
+    let data = document.remove("data").ok_or("backup.data is missing")?;
+    let warnings = validate_data(&data)?;
+    Ok((data, warnings))
 }
 
 /// Decode and validate a backup without collecting warnings for the caller.

@@ -65,7 +65,10 @@ test("an old next-alarm timezone lookup cannot bring back a removed alarm", asyn
   } });
   const old = h.evaluate("refreshNextAlarm()");
   await flush();
+  assert.deepEqual(h.calls.filter(({ command }) => command === "next_alarm" || command === "local_time")
+    .map(({ command, args }) => [command, args?.atMs]), [["next_alarm", undefined], ["local_time", now.atMs]]);
   await h.evaluate("refreshNextAlarm()");
+  assert.equal(h.el("#status-next").textContent, "");
   local.resolve(now);
   await old;
   assert.equal(h.el("#status-next").textContent, "");

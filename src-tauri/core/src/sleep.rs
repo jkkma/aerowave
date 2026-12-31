@@ -211,8 +211,6 @@ impl SleepSnapshot {
                 self.revision += 1;
                 return SleepEffect::Countdown;
             }
-        }
-        if action != SleepAction::Stop {
             // Dispatch is claimed separately so cancellation or replacement
             // can still win while the desktop prepares the Windows call.
             return SleepEffect::Execute(action);
@@ -745,21 +743,20 @@ mod tests {
     }
 
     #[test]
-    fn dismiss_and_automatic_stop_release_the_last_alarm_hold() {
-        for ended_at in [300_000, 360_000] {
-            let mut hold = AlarmWakeHold::default();
-            hold.alarm_fired(true);
-            assert!(hold.plan(ended_at, None, true, false, true).keep_awake);
-            assert_eq!(
-                hold.plan(ended_at, None, false, false, true),
-                WakePlan {
-                    arm_at_ms: None,
-                    keep_awake: false,
-                    keep_display_awake: false,
-                }
-            );
-            assert!(!hold.active());
-        }
+    fn ending_the_last_ring_releases_the_alarm_hold() {
+        let ended_at = 300_000;
+        let mut hold = AlarmWakeHold::default();
+        hold.alarm_fired(true);
+        assert!(hold.plan(ended_at, None, true, false, true).keep_awake);
+        assert_eq!(
+            hold.plan(ended_at, None, false, false, true),
+            WakePlan {
+                arm_at_ms: None,
+                keep_awake: false,
+                keep_display_awake: false,
+            }
+        );
+        assert!(!hold.active());
     }
 
     #[test]

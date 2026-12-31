@@ -103,18 +103,6 @@ pub struct TrackPick {
     pub total: usize,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct LocalTime {
-    at_ms: i64,
-    year: i32,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-    second: u32,
-}
-
 // ---------------------------------------------------------------- commands
 
 // Android alarm delivery and document access use the Android plugin rather
@@ -137,19 +125,10 @@ fn get_state(state: &AppState) -> AppData {
 /// Use the scheduler's OS timezone rules even when the webview's bundled
 /// timezone database is older. Convert each instant, including future DST.
 #[tauri::command]
-fn local_time(at_ms: Option<i64>) -> Result<LocalTime, String> {
+fn local_time(at_ms: Option<i64>) -> Result<aerowave_core::clock::WallTime, String> {
     let at_ms = at_ms.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
-    let time = aerowave_core::clock::local_time(&chrono::Local, at_ms)
-        .ok_or_else(|| "that time is outside the supported date range".to_string())?;
-    Ok(LocalTime {
-        at_ms: time.at_ms,
-        year: time.year,
-        month: time.month,
-        day: time.day,
-        hour: time.hour,
-        minute: time.minute,
-        second: time.second,
-    })
+    aerowave_core::clock::local_time(&chrono::Local, at_ms)
+        .ok_or_else(|| "that time is outside the supported date range".to_string())
 }
 
 #[tauri::command]
@@ -158,7 +137,7 @@ fn save_stations(
     state: &AppState,
     stations: Vec<Station>,
 ) -> Result<(), String> {
-    let result = state.store.replace_stations(stations);
+    let result = state.store.update(|data| data.stations = stations);
     let _ = app.emit("storage-status-updated", state.store.storage_status());
     result
 }
@@ -374,15 +353,14 @@ mod logon {
     /// instead, and if none does it only works by falling through. Quoting
     /// removes the ambiguity, and this is a feature whose failure mode is an
     /// alarm clock that never starts.
-    pub fn enable_for_this_exe() -> Result<String, String> {
+    pub fn enable_for_this_exe() -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| format!("cannot find this exe: {e}"))?;
         let value = format!("\"{}\" --minimized", exe.display());
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
             .create_subkey(RUN)
             .map_err(|e| format!("cannot open the Run key: {e}"))?;
         key.set_value(VALUE, &value)
-            .map_err(|e| format!("cannot write the Run entry: {e}"))?;
-        Ok(value)
+            .map_err(|e| format!("cannot write the Run entry: {e}"))
     }
 
     /// Remove it. Already gone counts as success.
@@ -441,7 +419,7 @@ fn sync_autostart(
         logon::entry_is_this_exe(),
         logon::switched_off_by_user(),
     ) {
-        AutostartAction::Enable => logon::enable_for_this_exe().and_then(|_| {
+        AutostartAction::Enable => logon::enable_for_this_exe().and_then(|()| {
             if explicit == Some(true) {
                 logon::clear_override()
             } else {
@@ -569,6 +547,20 @@ async fn folder_info(state: State<'_, AppState>, path: String) -> Result<FolderI
     Ok(folder_info_from_files(path, &files))
 }
 
+/// Add a track that will really play to the shuffle history.
+fn remember_pick(state: &AppState, picked: &source_scan::Pick) -> TrackPick {
+    state.recent.remember(&picked.path, picked.total);
+    TrackPick {
+        name: picked
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        path: picked.path.to_string_lossy().to_string(),
+        total: picked.total,
+    }
+}
+
 /// Pick one random file out of a folder and open it to the asset protocol.
 #[tauri::command]
 async fn random_track(
@@ -578,17 +570,7 @@ async fn random_track(
 ) -> Result<TrackPick, String> {
     require_desktop_feature()?;
     let picked = pick_track(&app, &state, &path, false).await?;
-    let track = picked.path;
-    let total = picked.total;
-    state.recent.remember(&track, total);
-    Ok(TrackPick {
-        name: track
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default(),
-        path: track.to_string_lossy().to_string(),
-        total,
-    })
+    Ok(remember_pick(&state, &picked))
 }
 
 /// A readiness check must not consume the shuffle history used by real listening.
@@ -628,16 +610,7 @@ async fn backup_track(app: AppHandle, state: State<'_, AppState>) -> Result<Trac
     let picked = pick_track(&app, &state, &folder, true)
         .await
         .map_err(|e| format!("Could not pick a track from the backup folder ({folder}): {e}"))?;
-    let track = picked.path;
-    state.recent.remember(&track, picked.total);
-    Ok(TrackPick {
-        name: track
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default(),
-        path: track.to_string_lossy().to_string(),
-        total: picked.total,
-    })
+    Ok(remember_pick(&state, &picked))
 }
 
 /// Open an HLS session for `url` and hand back the base the webview's loader
@@ -721,11 +694,7 @@ async fn hls_response(
     });
 
     match hls.fetch(&session, &url, range).await {
-        Ok(got) => {
-            let content_type = got.content_type.clone();
-            let final_url = got.final_url.clone();
-            reply(got.status, got.body, &content_type, &final_url)
-        }
+        Ok(got) => reply(got.status, got.body, &got.content_type, &got.final_url),
         Err(e) => {
             eprintln!("aerowave hls: {e}");
             reply(502, e.into_bytes(), "text/plain", "")
@@ -905,11 +874,6 @@ async fn browse_tags() -> Result<Vec<browse::Tag>, String> {
 }
 
 /// A station's own artwork, as a data URL the orb can wear.
-///
-/// Fetched here rather than by the webview because the content security
-/// policy allows it no remote images, and because a texture uploaded to WebGL
-/// has to be same-origin or CORS-cleared, which a broadcaster's logo host
-/// will not be.
 #[tauri::command]
 async fn station_logo(
     url: String,
@@ -1095,12 +1059,9 @@ async fn start_emergency_tone(
         return Err(error);
     }
     let state = app.state::<AppState>();
-    let mut sched = state.sched.lock().unwrap();
+    let sched = state.sched.lock().unwrap();
     if sched.ringing.as_deref() != Some(alarm_id.as_str()) || sched.ring_generation != occurrence {
         return Err("That alarm is no longer ringing".into());
-    }
-    if let Some(payload) = &mut sched.payload {
-        payload.kind = "tone".into();
     }
     Ok(())
 }
@@ -1363,9 +1324,7 @@ fn retry_settings_storage(
     let _power_update = state.power_updates.lock().unwrap();
     let result = if state.store.storage_status().writes_blocked {
         state.sched.lock().unwrap().ensure_restore_idle()?;
-        state
-            .store
-            .retry_load_with(|current, candidate| *current = candidate)
+        state.store.retry_load()
     } else {
         state
             .store
@@ -1553,7 +1512,6 @@ fn setup_app(
 #[cfg(desktop)]
 fn setup_desktop(app: &tauri::App) -> tauri::Result<()> {
     let handle = app.handle();
-    #[cfg(desktop)]
     build_tray(handle)?;
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -1579,24 +1537,20 @@ fn setup_desktop(app: &tauri::App) -> tauri::Result<()> {
         }
     }
 
-    #[cfg(desktop)]
-    {
-        // hwnd() waits for the UI thread when called elsewhere. Capture
-        // it here, on that thread, so a busy window cannot delay a
-        // committed power action past an alarm. Hiding or minimizing
-        // the main window keeps this handle until the app exits.
-        #[cfg(windows)]
-        let power_window = app
-            .get_webview_window("main")
-            .and_then(|window| window.hwnd().ok())
-            .map(|window| window.0 as isize);
-        #[cfg(not(windows))]
-        let power_window = None;
-        scheduler::spawn(handle.clone(), power_window);
-    }
+    // hwnd() waits for the UI thread when called elsewhere. Capture
+    // it here, on that thread, so a busy window cannot delay a
+    // committed power action past an alarm. Hiding or minimizing
+    // the main window keeps this handle until the app exits.
+    #[cfg(windows)]
+    let power_window = app
+        .get_webview_window("main")
+        .and_then(|window| window.hwnd().ok())
+        .map(|window| window.0 as isize);
+    #[cfg(not(windows))]
+    let power_window = None;
+    scheduler::spawn(handle.clone(), power_window);
 
     // Launched by the autostart entry: go straight to the tray.
-    #[cfg(desktop)]
     if std::env::args().any(|a| a == "--minimized") {
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.hide();
@@ -1711,11 +1665,12 @@ fn platform_builder() -> tauri::Builder<tauri::Wry> {
         }))
         .on_window_event(handle_window_event)
         .on_page_load(handle_page_load)
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec!["--minimized"]),
-        ));
+        .plugin(tauri_plugin_dialog::init());
+    #[cfg(all(desktop, not(windows)))]
+    let builder = builder.plugin(tauri_plugin_autostart::init(
+        tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+        Some(vec!["--minimized"]),
+    ));
     #[cfg(all(desktop, debug_assertions))]
     let builder = builder.plugin(
         tauri_plugin_mcp_bridge::Builder::new()

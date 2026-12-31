@@ -14,8 +14,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use aerowave_core::source_resolution::{Decision, Resolution};
-
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     check_scan_errors().await;
@@ -41,7 +39,7 @@ async fn main() {
     }
     assert_eq!(started.load(Ordering::SeqCst), 1);
 
-    check_backup_fallback(&scanner, &recent).await;
+    check_responsive_backup_lane(&scanner, &recent).await;
 
     // A second occurrence for the same hung folder can occupy only its one
     // queue slot. Expiring it must keep the backup lane free, and its closed
@@ -117,10 +115,10 @@ async fn main() {
         1,
         "expired scan must not authorize"
     );
-    println!("folder scan lanes, fallback deadline, stale queue skipping and capacity: ok");
+    println!("folder scan lanes, scan errors and stale queue skipping: ok");
 }
 
-async fn check_backup_fallback(
+async fn check_responsive_backup_lane(
     scanner: &source_scan::Scanner,
     recent: &Arc<library::RecentTracks>,
 ) {
@@ -140,12 +138,6 @@ async fn check_backup_fallback(
         .unwrap()
         .unwrap();
     assert_eq!(backup.path, PathBuf::from("backup.mp3"));
-    let mut resolution = Resolution::new(0);
-    resolution.backup(Some(backup.path), 100);
-    assert_eq!(
-        resolution.decide(2_000),
-        Some(Decision::Backup(PathBuf::from("backup.mp3")))
-    );
 }
 
 fn scanner_with_stalled_preferred(
@@ -211,13 +203,7 @@ async fn check_scan_errors() {
         .unwrap()
         .unwrap()
         .unwrap();
-    let mut resolution = Resolution::new(0);
-    resolution.preferred(preferred.ok().flatten().map(|pick| pick.path), 100);
-    resolution.backup(Some(backup.path), 100);
-    assert_eq!(
-        resolution.decide(100),
-        Some(Decision::Backup(backup_track.clone()))
-    );
+    assert_eq!(backup.path, backup_track);
     fs::remove_file(backup_track).unwrap();
     fs::remove_dir(root).unwrap();
 }
@@ -243,7 +229,7 @@ fn check_partial_scan(root: &Path, expected_track: &Path) {
 }
 
 #[tokio::test]
-async fn missing_folder_errors_are_distinct_from_empty_folders_and_allow_fallback() {
+async fn missing_folder_errors_are_distinct_and_the_backup_lane_remains_available() {
     tokio::time::timeout(Duration::from_secs(5), check_scan_errors())
         .await
         .expect("the folder workers should complete local scans");

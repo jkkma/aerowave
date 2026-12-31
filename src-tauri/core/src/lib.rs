@@ -27,3 +27,6 @@ pub mod source_resolution;
 pub mod stream_tags;
 pub mod track_art;
 pub mod window_action;
+
+#[cfg(test)]
+mod media_test_support;

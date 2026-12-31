@@ -298,18 +298,10 @@ mod tests {
     }
 
     #[test]
-    fn a_scheduled_ring_draws_its_own() {
-        assert_eq!(holds().held_for("a1", "scheduled", F), None);
-    }
-
-    #[test]
-    fn a_caught_up_ring_draws_its_own() {
-        assert_eq!(holds().held_for("a1", "catchup", F), None);
-    }
-
-    #[test]
-    fn a_test_ring_draws_its_own() {
-        assert_eq!(holds().held_for("a1", "test", F), None);
+    fn a_fresh_ring_draws_its_own_track() {
+        for trigger in ["scheduled", "catchup", "test"] {
+            assert_eq!(holds().held_for("a1", trigger, F), None, "{trigger}");
+        }
     }
 
     #[test]

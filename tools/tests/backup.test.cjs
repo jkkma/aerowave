@@ -146,6 +146,8 @@ test("a valid backup preview shows its summary and warnings without changing cur
   const before = stateSnapshot(h);
 
   await h.el("#backup-import").dispatch("click");
+  assert.deepEqual(h.calls.filter(({ command }) => command === "inspect_backup")
+    .map(({ args }) => args.content), [content]);
   assert.equal(h.el("#backup-preview").open, true);
   assert.match(h.el("#backup-summary").textContent, /2 stations · 3 alarms/);
   assert.match(h.el("#backup-summary").textContent, /current setup has 2 stations and 2 alarms/);
@@ -398,6 +400,8 @@ test("Previous setup previews the recovery copy and cancel leaves the live setup
   await h.el("#backup-previous").dispatch("click");
   assert.equal(h.calls.filter((call) => call.command === "read_recovery_backup").length, 1);
   assert.equal(h.calls.some((call) => call.command === "read_backup_file"), false);
+  assert.deepEqual(h.calls.filter(({ command }) => command === "inspect_backup")
+    .map(({ args }) => args.content), ["previous setup content"]);
   assert.equal(h.el("#backup-preview").open, true);
   assert.equal(h.evaluate("backupRestoreContent"), "previous setup content");
   assert.match(h.el("#backup-summary").textContent, /4 stations · 2 alarms/);

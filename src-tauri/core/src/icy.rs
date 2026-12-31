@@ -825,7 +825,6 @@ fn radio_info_title(xml: &str) -> Option<String> {
     let mut info = RadioInfo::default();
     let mut field = None;
     let mut field_text = String::new();
-    let mut saw_root = false;
     let mut closed_root = false;
 
     loop {
@@ -836,10 +835,9 @@ fn radio_info_title(xml: &str) -> Option<String> {
                 }
                 let name = start.name().as_ref().to_vec();
                 if stack.is_empty() {
-                    if saw_root || name.as_slice() != b"RadioInfo" {
+                    if name.as_slice() != b"RadioInfo" {
                         return None;
                     }
-                    saw_root = true;
                 } else if stack.len() == 2
                     && stack[0].as_slice() == b"RadioInfo"
                     && stack[1].as_slice() == b"Table"
@@ -917,7 +915,7 @@ fn radio_info_title(xml: &str) -> Option<String> {
         }
     }
 
-    (saw_root && closed_root && stack.is_empty()).then(|| info.display())
+    closed_root.then(|| info.display())
 }
 
 #[cfg(test)]
@@ -1029,7 +1027,7 @@ mod tests {
     #[test]
     fn an_unquoted_title_padded_with_nuls_keeps_no_semicolon() {
         assert_eq!(
-            stream_title("StreamTitle=Artist - Track;\0\0"),
+            stream_title("StreamTitle=Artist - Track\0\0"),
             Some("Artist - Track".to_string())
         );
     }
@@ -1071,6 +1069,9 @@ mod tests {
     fn invalid_or_unknown_structured_titles_clear_instead_of_leaking_markup() {
         for xml in [
             "<RadioInfo><Table><DB_SONG_NAME>Broken</Table></RadioInfo>",
+            "<RadioInfo><Table><DB_SONG_NAME>Unfinished</DB_SONG_NAME></Table>",
+            "<RadioInfo><Table><DB_SONG_NAME>Song</DB_SONG_NAME></Table></RadioInfo><RadioInfo/>",
+            "<RadioInfo><Table><DB_SONG_NAME>Song</DB_SONG_NAME></Table></RadioInfo>extra",
             "<?xml version=\"1.0\"?><SomethingElse><TITLE>Wrong</TITLE></SomethingElse>",
             "<RadioInfo><Table><DB_SONG_NAME>&unknown;</DB_SONG_NAME></Table></RadioInfo>",
         ] {
@@ -1226,8 +1227,6 @@ mod tests {
 
     #[test]
     fn a_repeated_title_is_reported_every_time_it_is_sent() {
-        // The relay reports what arrived; deciding that a title is the same
-        // one as last time is the front end's business, not this one's.
         let (wire, _) = interleaved(16, &["StreamTitle='Same';", "StreamTitle='Same';"]);
         let mut strip = MetaStrip::new(16);
         let mut audio = Vec::new();

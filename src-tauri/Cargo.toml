@@ -80,12 +80,14 @@ futures-util.workspace = true
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
-tauri-plugin-autostart = "2"
 # Later 0.13 releases require Rust 1.90 and Tauri 2.12.
 tauri-plugin-mcp-bridge = "=0.13.0"
 tauri-plugin-single-instance = "2"
 # Synthesized emergency alarms need only native output, never a media decoder.
 rodio = { version = "=0.20.1", default-features = false }
+
+[target.'cfg(not(any(windows, target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-autostart = "2"
 
 [target.'cfg(target_os = "android")'.dependencies]
 tauri-plugin-android-audio = { path = "plugins/tauri-plugin-android-audio" }

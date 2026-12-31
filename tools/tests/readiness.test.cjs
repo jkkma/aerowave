@@ -1,5 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const { createHarness, deferred, flush } = require("./frontend-harness.cjs");
 
 const occurrence = { alarmId: "wake", atMs: Date.UTC(2026, 8, 13, 10), inSecs: 3661, label: "Morning radio" };
@@ -14,7 +16,10 @@ test("the next alarm appears in the footer with its OS local time and countdown"
   await h.evaluate("refreshNextAlarm()");
   assert.equal(h.el("#status-next").textContent, "Next Morning radio · 07:30 · in 1h 01m");
   assert.equal(h.calls.find(call => call.command === "local_time").args.atMs, occurrence.atMs);
-  assert.equal(h.elements.has("#next-alarm"), false);
+  const markup = fs.readFileSync(path.join(__dirname, "../../src/index.html"), "utf8");
+  assert.match(markup, /<footer\b[^>]*>[\s\S]*?\bid="status-next"[\s\S]*?<\/footer>/);
+  assert.equal([...markup.matchAll(/\bid="status-next"/g)].length, 1);
+  assert.doesNotMatch(markup, /\bid="next-alarm"/);
 });
 
 test("the footer clears when no occurrence remains and reports schedule lookup failures", async () => {
@@ -27,6 +32,7 @@ test("the footer clears when no occurrence remains and reports schedule lookup f
     if (command === "local_time") return wallTime;
   } });
   await h.evaluate("refreshNextAlarm()");
+  assert.match(h.el("#status-next").textContent, /^Next Morning radio/);
   next = null;
   await h.evaluate("refreshNextAlarm()");
   assert.equal(h.el("#status-next").textContent, "");

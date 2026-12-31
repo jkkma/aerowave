@@ -106,4 +106,8 @@ test("spin and kick travel the same distance with even or uneven frames", async 
   assert.ok(Math.abs(first.spin - second.spin) < 1e-12);
   assert.ok(Math.abs(first.kick - second.kick) < 1e-12);
   assert.ok(Math.abs(wholeTurn - splitTurn) < 1e-12);
+  assert.ok(Math.abs(advanceOrbMotion({ spin: 0.25, kick: 0 }, 0.25, 0.2, 1.5, 8) - 0.05) < 1e-12);
+  const kick = { spin: 0, kick: -2 };
+  assert.ok(Math.abs(advanceOrbMotion(kick, 0, 1, 1.5, Math.LN2) + 1 / Math.LN2) < 1e-12);
+  assert.ok(Math.abs(kick.kick + 1) < 1e-12);
 });

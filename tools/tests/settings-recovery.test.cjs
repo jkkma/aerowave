@@ -41,7 +41,13 @@ test("storage failure remains visible and offers an explicit read retry", () => 
 test("retry discards only temporary defaults and renders the successfully recovered file", async () => {
   const h = recoveryHarness();
   h.evaluate('state.settings.volume = 0.1; saveSettings(); configLoadError = "Locked"');
+  const pendingSave = h.evaluate("settingsSaveTimer");
+  assert.ok(h.timers.has(pendingSave));
   await h.evaluate("retrySettingsStorage()");
+  if (h.timers.has(pendingSave)) {
+    await h.fireTimer(pendingSave);
+    await h.evaluate("settingsSaveTail");
+  }
   assert.equal(h.calls.some(({ command }) => command === "save_settings"), false);
   assert.equal(h.evaluate("state.stations[0].name"), "Saved radio");
   assert.equal(h.evaluate("state.settings.volume"), 0.45);

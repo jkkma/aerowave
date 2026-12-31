@@ -208,9 +208,7 @@ class AlarmToneLegacyRecoveryTest {
       assertTrue(terminal?.note?.contains("system alarm sound could not play") == true)
       assertFalse(output.playing)
       assertNull(output.item)
-      val listener = AlarmPlaybackService::class.java.getDeclaredField("focusListener")
-        .apply { isAccessible = true }.get(service) as AudioManager.OnAudioFocusChangeListener
-      listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+      registeredAlarmFocusListener(service).onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
       idleFor(20)
       error(service)
       assertEquals(listOf(alarmUri, notificationUri), output.requested)

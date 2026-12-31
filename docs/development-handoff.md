@@ -6,8 +6,7 @@ project agent configuration. The published migration is based on that newer
 code. The original local checkout and its app edits were kept intact in a
 separate worktree; the feature work below is not part of this migration commit.
 
-Reconcile those edits with the latest code before resuming. See
-[windows-testing.md](windows-testing.md) for native testing notes.
+See the [Windows testing guide](windows-testing.md) for native testing and the status of `Aw-Press`.
 
 ## Preserved work from the older checkout
 
@@ -18,8 +17,8 @@ non-disruptive native checks do not establish actual suspend/wake reliability;
 that still needs the coordinated test window described in
 [windows-testing.md](windows-testing.md).
 
-The pending request is to let the sleep timer suspend or shut down the PC, and
-to wake a sleeping PC for alarms. The older local working tree contains:
+The original request was to let the sleep timer suspend or shut down the PC, and
+to wake a sleeping PC for alarms. The older local working tree contained:
 
 - `src-tauri/src/power.rs`, an untracked module for Windows suspend/shutdown,
   power-policy inspection, wake timers and keeping the machine awake.
@@ -30,13 +29,12 @@ to wake a sleeping PC for alarms. The older local working tree contains:
 - Earlier accessibility fixes for setting names and the ringing dialog's focus
   trap, plus `Aw-Press` in `tools/drive.ps1` for real key events.
 
-These edits were present before the migration. They have not been ported onto
-0.9.1, committed, released or validated by the migration.
+The migration preserved these edits in the old worktree without porting or validating them.
 
-## Resume here
+## Original migration checklist
 
 1. In the older checkout, review the temporary sleep-timer chip in `src/index.html`: the normal
-   15-minute button currently reads `TEST1` with `data-mins="1"`. The previous
+   15-minute button read `TEST1` with `data-mins="1"`. The previous
    session introduced it for an end-to-end test and stopped during that test.
    Restore the normal control when continuing feature work and before release.
 2. Port the intended feature onto the current code, resolving differences in

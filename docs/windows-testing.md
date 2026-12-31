@@ -163,7 +163,7 @@ will resume the PC.
 
 The probe also holds a substitute power call open on the production worker while
 the caller prepares an alarm, verifies its native system/display requests and
-checks the alarm deadline. It checks delivery of successful and failed results.
+confirms the worker stays pending. It checks successful and failed results.
 It verifies that final dismissal and automatic stopping release alarm requests,
 and that completing an earlier power action cannot clear a newer ring's request.
 Snooze retains the system request and a future wake timer, but releases the

@@ -1,6 +1,7 @@
 package com.aerowave.audio
 
-import android.content.Intent
+import android.app.NotificationManager
+import android.content.Context
 import android.media.AudioManager
 import android.os.Looper
 import android.os.SystemClock
@@ -15,6 +16,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+
+internal fun registeredAlarmFocusListener(context: Context): AudioManager.OnAudioFocusChangeListener =
+  Shadows.shadowOf(context.getSystemService(AudioManager::class.java)).lastAudioFocusRequest.listener
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
@@ -51,9 +55,7 @@ class AlarmFocusRecoveryTest {
 
   private fun idle(ms: Long = 0) = Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
   private fun focus(service: AlarmPlaybackService, change: Int) {
-    (AlarmPlaybackService::class.java.getDeclaredField("focusListener")
-      .apply { isAccessible = true }.get(service) as AudioManager.OnAudioFocusChangeListener)
-      .onAudioFocusChange(change)
+    registeredAlarmFocusListener(service).onAudioFocusChange(change)
   }
 
   @Test fun permanentLossRecoversAfterALongCallEndsWithoutWaitingForAGainCallback() {
@@ -81,20 +83,32 @@ class AlarmFocusRecoveryTest {
     val context = RuntimeEnvironment.getApplication()
     val (controller, service, tone) = start()
     try {
-      focus(service, AudioManager.AUDIOFOCUS_LOSS)
+      val first = registeredAlarmFocusListener(service)
+      first.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
       idle(1_000L)
       assertEquals(2, tone.playCalls)
-      focus(service, AudioManager.AUDIOFOCUS_LOSS)
+      val retried = registeredAlarmFocusListener(service)
+      assertNotSame(first, retried)
+      first.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+      idle()
+      assertTrue(tone.playing)
+      assertFalse(AlarmPlaybackService.canResumeSound("focus:one"))
+      retried.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
       idle(60_000L)
       assertFalse(tone.playing)
       assertEquals(2, tone.playCalls)
       assertTrue(AlarmPlaybackService.canResumeSound("focus:one"))
-      val actions = Shadows.shadowOf(service).lastForegroundNotification.actions.orEmpty()
-      val posted = context.getSystemService(android.app.NotificationManager::class.java)
-      val notification = Shadows.shadowOf(posted).getNotification(AlarmPlaybackService.NOTIFICATION_ID)
-      assertTrue((notification?.actions ?: actions).any { it.title.toString() == "Resume sound" })
-      AlarmActionReceiver().onReceive(context, Intent().setAction(AlarmPlaybackService.ACTION_RESUME_SOUND)
-        .putExtra("occurrenceId", "focus:one"))
+      val posted = context.getSystemService(NotificationManager::class.java)
+      val notification = Shadows.shadowOf(posted).getNotification(AlarmPlaybackService.NOTIFICATION_ID)!!
+      val resume = notification.actions.single { it.title.toString() == "Resume sound" }
+      val pending = Shadows.shadowOf(resume.actionIntent)
+      assertTrue(pending.isBroadcast)
+      val action = pending.savedIntent
+      assertEquals(AlarmActionReceiver::class.java.name, action.component?.className)
+      assertEquals(AlarmPlaybackService.ACTION_RESUME_SOUND, action.action)
+      assertEquals("focus:one", action.getStringExtra("occurrenceId"))
+      assertEquals(listOf("focus:one", "RESUME_ALARM_SOUND"), action.data?.pathSegments)
+      AlarmActionReceiver().onReceive(context, action)
       idle()
       assertTrue(tone.playing)
       assertEquals(3, tone.playCalls)
@@ -133,16 +147,25 @@ class AlarmFocusRecoveryTest {
     val context = RuntimeEnvironment.getApplication()
     val (controller, service, tone) = start()
     try {
-      focus(service, AudioManager.AUDIOFOCUS_LOSS)
+      val retired = registeredAlarmFocusListener(service)
+      retired.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
       val replacement = active("focus:replacement")
       AlarmStateStore.update(context) { it.copy(ringing = replacement) }
       service.onStartCommand(AlarmPlaybackService.intentFor(context, AlarmPlaybackService.ACTION_RING, replacement.occurrenceId), 0, 2)
       idle(2_000L)
       assertTrue(tone.playing)
       assertFalse(AlarmPlaybackService.canResumeSound(replacement.occurrenceId))
-      focus(service, AudioManager.AUDIOFOCUS_LOSS)
+      val current = registeredAlarmFocusListener(service)
+      assertNotSame(retired, current)
+      retired.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
       idle()
-      AlarmPlaybackService.dismissIfMatching(context, replacement.occurrenceId)
+      assertTrue(tone.playing)
+      assertFalse(AlarmPlaybackService.canResumeSound(replacement.occurrenceId))
+      current.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+      idle()
+      assertFalse(tone.playing)
+      assertTrue(AlarmPlaybackService.canResumeSound(replacement.occurrenceId))
+      AlarmPlaybackService.stopIfMatching(context, replacement.occurrenceId, snooze = false)
       idle(5_000L)
       assertNull(AlarmStateStore.snapshot(context).ringing)
       assertFalse(tone.playing)

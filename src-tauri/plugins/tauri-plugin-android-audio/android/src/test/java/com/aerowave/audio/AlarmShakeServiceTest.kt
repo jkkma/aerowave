@@ -44,31 +44,38 @@ class AlarmShakeServiceTest {
     sourceUri = "content://missing/audio",
   )
 
-  @Test fun realRingRegistersSensorAndDestroyUnregistersIt() {
+  @Test fun dismissalAndActiveServiceDestructionUnregisterTheShakeSensor() {
     val context = RuntimeEnvironment.getApplication()
-    val active = ring("scheduled")
-    AlarmStateStore.update(context) { PersistedAlarmState(ringing = active) }
     val sensorManager = context.getSystemService(SensorManager::class.java)
     val shadowSensors = Shadows.shadowOf(sensorManager)
     shadowSensors.addSensor(ShadowSensor.newInstance(Sensor.TYPE_ACCELEROMETER))
 
-    val controller = Robolectric.buildService(AlarmPlaybackService::class.java).create()
-    val service = controller.get()
-    service.onStartCommand(
-      AlarmPlaybackService.intentFor(context, AlarmPlaybackService.ACTION_RING, active.occurrenceId),
-      0, 1,
-    )
-    assertTrue(shadowSensors.hasListener(service))
-    assertTrue(AlarmPlaybackService.canShakeToDismiss(active.occurrenceId))
-
-    AlarmPlaybackService.dismissIfMatching(context, active.occurrenceId)
-    Shadows.shadowOf(Looper.getMainLooper()).idle()
-    assertFalse(shadowSensors.hasListener(service))
-    assertFalse(AlarmPlaybackService.canShakeToDismiss(active.occurrenceId))
-
-    controller.destroy()
-    assertFalse(shadowSensors.hasListener(service))
-    assertFalse(AlarmPlaybackService.canShakeToDismiss(active.occurrenceId))
+    for (dismissFirst in listOf(true, false)) {
+      val active = ring("scheduled")
+      AlarmStateStore.update(context) { PersistedAlarmState(ringing = active) }
+      val controller = Robolectric.buildService(AlarmPlaybackService::class.java).create()
+      val service = controller.get()
+      val beforeDestroy = try {
+        service.onStartCommand(
+          AlarmPlaybackService.intentFor(context, AlarmPlaybackService.ACTION_RING, active.occurrenceId),
+          0, 1,
+        )
+        assertTrue(shadowSensors.hasListener(service))
+        assertTrue(AlarmPlaybackService.canShakeToDismiss(active.occurrenceId))
+        if (dismissFirst) {
+          AlarmPlaybackService.stopIfMatching(context, active.occurrenceId, snooze = false)
+          Shadows.shadowOf(Looper.getMainLooper()).idle()
+          assertFalse(shadowSensors.hasListener(service))
+          assertFalse(AlarmPlaybackService.canShakeToDismiss(active.occurrenceId))
+        }
+        AlarmStateStore.snapshot(context).ringing.also {
+          assertEquals(if (dismissFirst) null else active.occurrenceId, it?.occurrenceId)
+        }
+      } finally { controller.destroy() }
+      assertFalse(shadowSensors.hasListener(service))
+      assertFalse(AlarmPlaybackService.canShakeToDismiss(active.occurrenceId))
+      assertEquals(beforeDestroy, AlarmStateStore.snapshot(context).ringing)
+    }
   }
 
   @Test fun shakingATestRingDismissesWithoutCreatingASnooze() {

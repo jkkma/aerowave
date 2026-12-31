@@ -167,10 +167,13 @@ pub fn day_matches(days: &[u32], weekday_from_monday: u32) -> bool {
 /// elapsed 24-hour period. Reject noncanonical persisted values harmlessly.
 #[must_use]
 pub fn skip_matches_date(skip_date: Option<&str>, date: NaiveDate) -> bool {
-    skip_date.is_some_and(|value| {
-        NaiveDate::parse_from_str(value, "%Y-%m-%d")
-            .is_ok_and(|parsed| parsed == date && parsed.format("%Y-%m-%d").to_string() == value)
-    })
+    skip_date.and_then(canonical_skip_date) == Some(date)
+}
+
+fn canonical_skip_date(value: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .ok()
+        .filter(|date| date.format("%Y-%m-%d").to_string() == value)
 }
 
 /// Ordinary alarm saves carry editor data, but skip state belongs to the
@@ -324,11 +327,8 @@ pub fn future_skipped_occurrence<Tz: TimeZone>(
     if days.is_empty() {
         return None;
     }
-    let value = skip_date?;
-    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
-    if !skip_matches_date(Some(value), date)
-        || !day_matches(days, date.weekday().num_days_from_monday())
-    {
+    let date = canonical_skip_date(skip_date?)?;
+    if !day_matches(days, date.weekday().num_days_from_monday()) {
         return None;
     }
     let at = scheduled_at(&from.timezone(), date, hour, minute)?;
@@ -396,10 +396,8 @@ pub fn missed_while_asleep_except<Tz: TimeZone>(
     if last_tick <= 0 || now_secs <= last_tick {
         return false;
     }
-    match last_occurrence_before_except(hour, minute, days, skip_date, now) {
-        Some(t) => t > last_tick && t <= now_secs && now_secs - t <= CATCHUP_GRACE_SECS,
-        None => false,
-    }
+    last_occurrence_before_except(hour, minute, days, skip_date, now)
+        .is_some_and(|t| t > last_tick && now_secs - t <= CATCHUP_GRACE_SECS)
 }
 
 /// Recheck alarm priority immediately before a PC power action commits. The
@@ -554,11 +552,6 @@ mod tests {
                 .as_deref(),
             Some("first")
         );
-    }
-
-    /// The local calendar date an instant falls on, in a given zone.
-    fn next_local_date<Tz: TimeZone>(tz: &Tz, unix: i64) -> chrono::NaiveDate {
-        tz.timestamp_opt(unix, 0).unwrap().date_naive()
     }
 
     /// 2026-09-07 is a Monday.
@@ -1006,18 +999,11 @@ mod tests {
     fn a_transition_day_is_not_skipped() {
         use chrono_tz::Europe::Paris;
         // Saturday 2026-03-28 23:30, the evening before the spring forward.
-        let saturday = Paris
-            .from_local_datetime(
-                &NaiveDate::from_ymd_opt(2026, 3, 28)
-                    .unwrap()
-                    .and_hms_opt(23, 30, 0)
-                    .unwrap(),
-            )
-            .unwrap();
+        let saturday = Paris.with_ymd_and_hms(2026, 3, 28, 23, 30, 0).unwrap();
         // A 07:00 alarm must land on Sunday the 29th, the transition day.
-        let next = next_occurrence(7, 0, &[], &saturday).expect("daily alarm recurs");
-        let landed = next_local_date(&Paris, next);
-        assert_eq!(landed, NaiveDate::from_ymd_opt(2026, 3, 29).unwrap());
+        let expected = Paris.with_ymd_and_hms(2026, 3, 29, 7, 0, 0).unwrap();
+        let next = next_occurrence(7, 0, &[], &saturday);
+        assert_eq!(next, Some(expected.timestamp()));
     }
 
     /// An alarm inside the vanished hour has no instant to ring at, so the
@@ -1025,20 +1011,11 @@ mod tests {
     #[test]
     fn an_alarm_in_the_vanished_hour_still_resolves() {
         use chrono_tz::Europe::Paris;
-        let saturday = Paris
-            .from_local_datetime(
-                &NaiveDate::from_ymd_opt(2026, 3, 28)
-                    .unwrap()
-                    .and_hms_opt(23, 30, 0)
-                    .unwrap(),
-            )
-            .unwrap();
+        let saturday = Paris.with_ymd_and_hms(2026, 3, 28, 23, 30, 0).unwrap();
         // 02:30 does not exist on the 29th in Paris.
-        let next = next_occurrence(2, 30, &[], &saturday).expect("must still find one");
-        assert_eq!(
-            next_local_date(&Paris, next),
-            NaiveDate::from_ymd_opt(2026, 3, 30).unwrap()
-        );
+        let expected = Paris.with_ymd_and_hms(2026, 3, 30, 2, 30, 0).unwrap();
+        let next = next_occurrence(2, 30, &[], &saturday);
+        assert_eq!(next, Some(expected.timestamp()));
     }
 
     #[test]

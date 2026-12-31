@@ -33,7 +33,9 @@ test("Windows Browse keeps distinct schemes, slashes, case and queries playable 
   const fourth = row("Lower", "https://radio.test/mount", { uuid: uuid(4) });
   const fifth = row("Query", "https://radio.test/Mount?channel=ONE", { uuid: uuid(5) });
   const sixth = row("Other query", "https://radio.test/Mount?channel=one", { uuid: uuid(6) });
-  const h = browseTest(() => page([first, second, third, fourth, fifth, sixth]));
+  const stations = [first, second, third, fourth, fifth, sixth];
+  const disk = { stations: [], alarms: [], settings: {} };
+  const h = browseTest(() => page(stations), { disk });
   await h.evaluate("browseSearch(false)");
   const elements = rows(h);
   assert.equal(elements.length, 6);
@@ -41,6 +43,8 @@ test("Windows Browse keeps distinct schemes, slashes, case and queries playable 
   for (const station of [first, second]) {
     assert.equal(listed(station)._browseStation.favicon, station.favicon);
     assert.deepEqual(clone(listed(station)._browseStation.artworkUrls), []);
+  }
+  for (const station of stations) {
     await listed(station).querySelector(".browse-listen").dispatch("click");
     assert.equal(h.evaluate("player.source.url"), station.url);
   }
@@ -48,6 +52,9 @@ test("Windows Browse keeps distinct schemes, slashes, case and queries playable 
   assert.equal(save(listed(first)).textContent, "Saved");
   assert.equal(save(listed(second)).textContent, "+ Save");
   assert.equal(save(listed(third)).textContent, "+ Save");
+  await save(listed(second)).dispatch("click");
+  await save(listed(sixth)).dispatch("click");
+  assert.deepEqual(disk.stations.map(({ url }) => url), [first.url, second.url, sixth.url]);
   assert.equal(h.evaluate('sameStream("HTTPS://Radio.Test?x=X", "https://radio.test/?x=X")'), true);
 });
 

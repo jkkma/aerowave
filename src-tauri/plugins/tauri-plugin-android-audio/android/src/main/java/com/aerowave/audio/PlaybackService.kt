@@ -159,8 +159,6 @@ class PlaybackService : MediaSessionService(), Player.Listener {
       }
       ACTION_PAUSE -> pausePlayback()
       ACTION_RESUME -> resumePlayback()
-      ACTION_STOP -> stopPlayback()
-      ACTION_SET_VOLUME -> setVolume(intent.getFloatExtra(EXTRA_VOLUME, 1f))
     }
     super.onStartCommand(intent, flags, startId)
     return START_NOT_STICKY
@@ -183,11 +181,7 @@ class PlaybackService : MediaSessionService(), Player.Listener {
       }
       return
     }
-    cancelReconnect()
-    cancelReconnectProgress()
-    cancelMetadataUpdates()
-    folderResolutionToken++
-    resolvingFolder = false
+    cancelPendingPlayback()
     if (resetFolderFailures) folderPickFailures = 0
     if (resetReconnects) reconnectAttempts = 0
     val stored = AudioStateStore.snapshot(this)
@@ -207,27 +201,7 @@ class PlaybackService : MediaSessionService(), Player.Listener {
     player.prepare()
     player.play()
     trace("play")
-    AudioStateStore.update(this) {
-      it.copy(
-        status = STATUS_BUFFERING,
-        generation = request.generation,
-        sourceUrl = request.sourceUrl,
-        stationUrl = request.stationUrl,
-        title = request.title,
-        stationId = request.stationId,
-        positionMs = 0,
-        volume = desiredVolume,
-        error = null,
-        trackTitle = restoredKnownTitle.takeIf { request.showMetadata },
-        hiddenTrackTitle = restoredKnownTitle,
-        playableUrl = request.url,
-        isHls = request.isHls,
-        showMetadata = request.showMetadata,
-        artworkDataUrl = request.artworkDataUrl,
-        sourceFolder = request.sourceFolder,
-        backupFolder = request.backupFolder,
-      )
-    }
+    AudioStateStore.update(this) { it.buffering(request, desiredVolume, restoredKnownTitle) }
   }
 
   private fun pausePlayback() {
@@ -262,6 +236,14 @@ class PlaybackService : MediaSessionService(), Player.Listener {
     playRequest(request.copy(volume = desiredVolume), resetReconnects = false)
   }
 
+  private fun cancelPendingPlayback() {
+    cancelReconnect()
+    cancelReconnectProgress()
+    cancelMetadataUpdates()
+    folderResolutionToken++
+    resolvingFolder = false
+  }
+
   private fun stopPlayback(cancelSleepTimer: Boolean = true) {
     alarmInterruption = null
     if (cancelSleepTimer && sleepTimer.hasActiveTimer()) {
@@ -269,11 +251,7 @@ class PlaybackService : MediaSessionService(), Player.Listener {
       publishSleepTimer()
       cancelSleepTimerTick()
     }
-    cancelReconnect()
-    cancelReconnectProgress()
-    cancelMetadataUpdates()
-    folderResolutionToken++
-    resolvingFolder = false
+    cancelPendingPlayback()
     releaseRecoveryWakeLock()
     reconnectAttempts = 0
     currentRequest = null
@@ -617,7 +595,7 @@ class PlaybackService : MediaSessionService(), Player.Listener {
     if (!wantsPlayback) return
     cancelReconnect()
     cancelReconnectProgress()
-    if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+    if (reconnectAttempts >= RECONNECT_DELAYS_MS.size) {
       if (request.sourceFolder != null) {
         advanceFolder(request.sourceFolder, request.url, reason, true)
         return
@@ -836,11 +814,7 @@ class PlaybackService : MediaSessionService(), Player.Listener {
       publishSleepTimer()
       cancelSleepTimerTick()
     }
-    cancelReconnect()
-    cancelReconnectProgress()
-    cancelMetadataUpdates()
-    folderResolutionToken++
-    resolvingFolder = false
+    cancelPendingPlayback()
     releaseRecoveryWakeLock()
     wantsPlayback = false
     if (player.currentMediaItem != null) player.pause()
@@ -897,27 +871,7 @@ class PlaybackService : MediaSessionService(), Player.Listener {
     }
     player.prepare()
     player.play()
-    AudioStateStore.update(this) {
-      it.copy(
-        status = STATUS_BUFFERING,
-        generation = restoredRequest.generation,
-        sourceUrl = restoredRequest.sourceUrl,
-        stationUrl = restoredRequest.stationUrl,
-        title = restoredRequest.title,
-        stationId = restoredRequest.stationId,
-        positionMs = interruption.positionMs,
-        volume = desiredVolume,
-        error = null,
-        trackTitle = knownTitle.takeIf { restoredRequest.showMetadata },
-        hiddenTrackTitle = knownTitle,
-        playableUrl = restoredRequest.url,
-        isHls = restoredRequest.isHls,
-        showMetadata = restoredRequest.showMetadata,
-        artworkDataUrl = restoredRequest.artworkDataUrl,
-        sourceFolder = restoredRequest.sourceFolder,
-        backupFolder = restoredRequest.backupFolder,
-      )
-    }
+    AudioStateStore.update(this) { it.buffering(restoredRequest, desiredVolume, knownTitle, interruption.positionMs) }
   }
 
   private fun actualSnapshot(checkExpiry: Boolean = true): PlaybackSnapshot {
@@ -968,8 +922,6 @@ class PlaybackService : MediaSessionService(), Player.Listener {
     const val ACTION_PLAY = "com.aerowave.audio.action.PLAY"
     const val ACTION_PAUSE = "com.aerowave.audio.action.PAUSE"
     const val ACTION_RESUME = "com.aerowave.audio.action.RESUME"
-    const val ACTION_STOP = "com.aerowave.audio.action.STOP"
-    const val ACTION_SET_VOLUME = "com.aerowave.audio.action.SET_VOLUME"
 
     const val EXTRA_VOLUME = "volume"
     private const val EXTRA_URL = "url"
@@ -982,11 +934,9 @@ class PlaybackService : MediaSessionService(), Player.Listener {
     private const val EXTRA_SHOW_METADATA = "showMetadata"
     private const val EXTRA_SLEEP_REVISION = "sleepRevision"
     private const val EXTRA_HAS_SLEEP_REVISION = "hasSleepRevision"
-    private const val EXTRA_HAS_STATION_ID = "hasStationId"
     private const val EXTRA_SOURCE_FOLDER = "sourceFolder"
     private const val EXTRA_BACKUP_FOLDER = "backupFolder"
     private const val EXTRA_COLD_PLAY_ID = "coldPlayId"
-    private const val MAX_RECONNECT_ATTEMPTS = 4
     private const val MAX_FOLDER_FAILURES = 3
     private const val TIMER_GUARD_TICK_MS = 1_000L
     private const val FADE_TICK_MS = 250L
@@ -1193,7 +1143,6 @@ class PlaybackService : MediaSessionService(), Player.Listener {
     }
 
     internal fun setSleepTimer(
-      context: Context,
       minutes: Int,
       onSuccess: (PlaybackSnapshot) -> Unit,
       onError: (String) -> Unit,
@@ -1231,7 +1180,6 @@ class PlaybackService : MediaSessionService(), Player.Listener {
         putExtra(EXTRA_SOURCE_URL, request.sourceUrl)
         putExtra(EXTRA_STATION_URL, request.stationUrl)
         putExtra(EXTRA_TITLE, request.title)
-        putExtra(EXTRA_HAS_STATION_ID, request.stationId != null)
         putExtra(EXTRA_STATION_ID, request.stationId)
         putExtra(EXTRA_VOLUME, request.volume)
         putExtra(EXTRA_GENERATION, request.generation)
@@ -1258,11 +1206,7 @@ class PlaybackService : MediaSessionService(), Player.Listener {
         sourceUrl = sourceUrl,
         stationUrl = intent.getStringExtra(EXTRA_STATION_URL),
         title = title,
-        stationId = if (intent.getBooleanExtra(EXTRA_HAS_STATION_ID, false)) {
-          intent.getStringExtra(EXTRA_STATION_ID)
-        } else {
-          null
-        },
+        stationId = intent.getStringExtra(EXTRA_STATION_ID),
         volume = intent.getFloatExtra(EXTRA_VOLUME, 1f).coerceIn(0f, 1f),
         generation = generation,
         isHls = intent.getBooleanExtra(EXTRA_IS_HLS, false),

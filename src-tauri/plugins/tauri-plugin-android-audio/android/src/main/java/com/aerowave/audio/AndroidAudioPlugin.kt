@@ -14,7 +14,6 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.webkit.WebView
 import android.view.View
-import android.view.WindowManager
 import androidx.activity.result.ActivityResult
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -381,7 +380,6 @@ class AndroidAudioPlugin(private val activity: Activity) : Plugin(activity) {
     if (rejectWhileAlarmRings(invoke)) return
     val minutes = invoke.parseArgs(SleepTimerArgs::class.java).minutes
     PlaybackService.setSleepTimer(
-      activity,
       minutes,
       onSuccess = { state -> invoke.resolve(state.sleepTimer.toJsObject()) },
       onError = invoke::reject,
@@ -497,7 +495,6 @@ class AndroidAudioPlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun getAlarmState(invoke: Invoke) {
     val state = AlarmStateStore.snapshot(activity)
-    clearAlarmWindowIfIdle(state)
     invoke.resolve(state.toAlarmJsObject(activity))
   }
 
@@ -524,7 +521,6 @@ class AndroidAudioPlugin(private val activity: Activity) : Plugin(activity) {
       val args = invoke.parseArgs(AlarmIdArgs::class.java)
       val ring = requireMatchingRing(args)
       AlarmPlaybackService.stopIfMatching(activity, ring.occurrenceId, true) { state ->
-        clearAlarmWindowIfIdle(state)
         invoke.resolve(state.toAlarmJsObject(activity))
       }
     } catch (error: Exception) {
@@ -539,7 +535,6 @@ class AndroidAudioPlugin(private val activity: Activity) : Plugin(activity) {
       val args = invoke.parseArgs(AlarmIdArgs::class.java)
       val ring = requireMatchingRing(args)
       AlarmPlaybackService.stopIfMatching(activity, ring.occurrenceId, false) { state ->
-        clearAlarmWindowIfIdle(state)
         invoke.resolve(state.toAlarmJsObject(activity))
       }
     } catch (error: Exception) {
@@ -724,22 +719,6 @@ class AndroidAudioPlugin(private val activity: Activity) : Plugin(activity) {
     }
     return ring
   }
-
-  private fun clearAlarmWindowIfIdle(state: PersistedAlarmState) {
-    if (state.ringing != null) return
-    activity.runOnUiThread {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-        activity.setShowWhenLocked(false)
-        activity.setTurnScreenOn(false)
-      } else {
-        @Suppress("DEPRECATION")
-        activity.window.clearFlags(
-          WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
-        )
-      }
-    }
-  }
 }
 
 private fun PlaybackSnapshot.toJsObject(): JSObject = JSObject().apply {
@@ -764,7 +743,6 @@ private fun SleepTimerSnapshot.toJsObject(): JSObject = JSObject().apply {
   put("revision", revision)
   put("timer", timer?.toJsObject())
   put("outcome", outcome)
-  put("error", error)
 }
 
 private fun SleepTimerInfo.toJsObject(): JSObject = JSObject().apply {
@@ -834,7 +812,6 @@ private fun alarmPermissions(context: Context): JSObject = JSObject().apply {
   })
   val channelImportance = AlarmPlaybackService.alarmChannelImportance(context)
   put("alarmChannel", when {
-    Build.VERSION.SDK_INT < Build.VERSION_CODES.O -> "notRequired"
     channelImportance == null -> "notCreated"
     channelImportance == NotificationManager.IMPORTANCE_NONE -> "blocked"
     channelImportance < NotificationManager.IMPORTANCE_HIGH -> "quiet"

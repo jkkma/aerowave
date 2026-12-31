@@ -418,10 +418,7 @@ fn take_le32(bytes: &mut &[u8]) -> Option<usize> {
 }
 
 fn take<'a>(bytes: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
-    if length > bytes.len() {
-        return None;
-    }
-    let (head, tail) = bytes.split_at(length);
+    let (head, tail) = bytes.split_at_checked(length)?;
     *bytes = tail;
     Some(head)
 }
@@ -445,45 +442,22 @@ fn keep_tail(bytes: &mut Vec<u8>, count: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media_test_support::{ogg_page as encode_ogg_page, vorbis_comments};
 
     fn comments(fields: &[&str]) -> Vec<u8> {
-        let vendor = b"Aerowave fixture";
-        let mut out = Vec::new();
-        out.extend_from_slice(
-            &u32::try_from(vendor.len())
-                .expect("comment fixture length fits u32")
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(vendor);
-        out.extend_from_slice(
-            &u32::try_from(fields.len())
-                .expect("comment fixture length fits u32")
-                .to_le_bytes(),
-        );
-        for field in fields {
-            out.extend_from_slice(
-                &u32::try_from(field.len())
-                    .expect("comment fixture length fits u32")
-                    .to_le_bytes(),
-            );
-            out.extend_from_slice(field.as_bytes());
-        }
-        out
+        vorbis_comments(b"Aerowave fixture", fields)
     }
 
     fn ogg_page(serial: u32, sequence: u32, packet: &[u8]) -> Vec<u8> {
         let mut laces = vec![255; packet.len() / 255];
         laces.push(u8::try_from(packet.len() % 255).expect("Ogg lace remainder fits u8"));
-        let mut out = vec![0; 27];
-        out[..4].copy_from_slice(b"OggS");
-        out[4] = 0;
-        out[5] = if sequence == 0 { 2 } else { 0 };
-        out[14..18].copy_from_slice(&serial.to_le_bytes());
-        out[18..22].copy_from_slice(&sequence.to_le_bytes());
-        out[26] = u8::try_from(laces.len()).expect("fixture has at most 255 laces");
-        out.extend_from_slice(&laces);
-        out.extend_from_slice(packet);
-        out
+        encode_ogg_page(
+            if sequence == 0 { 2 } else { 0 },
+            serial,
+            sequence,
+            &laces,
+            packet,
+        )
     }
 
     fn ogg_packet_page_vecs(serial: u32, packet: &[u8]) -> Vec<Vec<u8>> {
@@ -500,15 +474,13 @@ mod tests {
                 laces.push(u8::try_from(remainder).expect("Ogg lace remainder fits u8"));
             }
             let body_len: usize = laces.iter().map(|&lace| lace as usize).sum();
-            let mut page = vec![0; 27];
-            page[..4].copy_from_slice(b"OggS");
-            page[5] = if sequence == 0 { 2 } else { 1 };
-            page[14..18].copy_from_slice(&serial.to_le_bytes());
-            page[18..22].copy_from_slice(&sequence.to_le_bytes());
-            page[26] = u8::try_from(laces.len()).expect("fixture has at most 255 laces");
-            page.extend(laces);
-            page.extend_from_slice(&packet[at..at + body_len]);
-            out.push(page);
+            out.push(encode_ogg_page(
+                if sequence == 0 { 2 } else { 1 },
+                serial,
+                sequence,
+                &laces,
+                &packet[at..at + body_len],
+            ));
             at += body_len;
             sequence += 1;
             if ends_here {
@@ -520,6 +492,14 @@ mod tests {
 
     fn ogg_packet_pages(serial: u32, packet: &[u8]) -> Vec<u8> {
         ogg_packet_page_vecs(serial, packet).concat()
+    }
+
+    fn long_opus_tag_pages() -> Vec<Vec<u8>> {
+        let mut packet = b"OpusTags".to_vec();
+        packet.extend(vorbis_comments(&vec![b'x'; 70_000], &["TITLE=A"]));
+        let pages = ogg_packet_page_vecs(1, &packet);
+        assert!(pages.len() > 1);
+        pages
     }
 
     fn opus_tags(serial: u32, sequence: u32, fields: &[&str]) -> Vec<u8> {
@@ -685,19 +665,7 @@ mod tests {
 
     #[test]
     fn interleaved_serial_does_not_discard_a_partial_comment_packet() {
-        let mut packet = b"OpusTags".to_vec();
-        let vendor = vec![b'x'; 70_000];
-        packet.extend_from_slice(
-            &u32::try_from(vendor.len())
-                .expect("comment fixture length fits u32")
-                .to_le_bytes(),
-        );
-        packet.extend_from_slice(&vendor);
-        packet.extend_from_slice(&1u32.to_le_bytes());
-        packet.extend_from_slice(&7u32.to_le_bytes());
-        packet.extend_from_slice(b"TITLE=A");
-        let pages = ogg_packet_page_vecs(1, &packet);
-        assert!(pages.len() > 1);
+        let pages = long_opus_tag_pages();
 
         let mut wire = pages[0].clone();
         wire.extend(opus_tags(2, 0, &["TITLE=B"]));
@@ -717,19 +685,7 @@ mod tests {
 
     #[test]
     fn a_missing_ogg_page_discards_its_partial_packet_and_recovers() {
-        let mut packet = b"OpusTags".to_vec();
-        let vendor = vec![b'x'; 70_000];
-        packet.extend_from_slice(
-            &u32::try_from(vendor.len())
-                .expect("comment fixture length fits u32")
-                .to_le_bytes(),
-        );
-        packet.extend_from_slice(&vendor);
-        packet.extend_from_slice(&1u32.to_le_bytes());
-        packet.extend_from_slice(&7u32.to_le_bytes());
-        packet.extend_from_slice(b"TITLE=A");
-        let mut pages = ogg_packet_page_vecs(1, &packet);
-        assert!(pages.len() > 1);
+        let mut pages = long_opus_tag_pages();
         pages[1][18..22].copy_from_slice(&2u32.to_le_bytes());
 
         let mut wire = pages.concat();

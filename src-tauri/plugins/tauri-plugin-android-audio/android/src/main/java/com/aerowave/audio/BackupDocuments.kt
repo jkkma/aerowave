@@ -200,7 +200,6 @@ internal object BackupDocuments {
     while (count < buffer.size) {
       val read = input.read(buffer, count, buffer.size - count)
       if (read < 0) break
-      if (read == 0) continue
       count += read
     }
     require(count <= MAX_BYTES) { "Backup exceeds the 2 MiB limit" }

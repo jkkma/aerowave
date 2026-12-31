@@ -36,9 +36,6 @@ function Confirm-ApkTargetAbi {
         x86_64 = 'x86_64'
     }
     $expectedAbi = $targetAbis[$Target]
-    if (-not $expectedAbi) {
-        throw "No Android ABI mapping is defined for Tauri target $Target."
-    }
 
     $archive = [IO.Compression.ZipFile]::OpenRead($ApkPath)
     try {

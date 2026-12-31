@@ -67,8 +67,6 @@ class ChainedOpusExtractorsFactoryTest {
       listOf(-80_000L, -60_000L, -40_000L, -20_000L, 0L).map { boundaryUs + it },
       delegate.samples.drop(1).map { it.timeUs },
     )
-    assertTrue(delegate.samples.drop(1).zipWithNext().all { (a, b) -> b.timeUs >= a.timeUs })
-    assertEquals(boundaryUs, delegate.samples.last().timeUs)
     assertEquals(2, delegate.formats.size)
     assertNotEquals(delegate.formats[0].id, delegate.formats[1].id)
     assertTrue(delegate.formats[0].initializationDataEquals(delegate.formats[1]))
@@ -131,14 +129,11 @@ class ChainedOpusExtractorsFactoryTest {
     expectedAudio.forEachIndexed { index, packet ->
       assertArrayEquals(packet, filtered.track.samples[index].bytes)
     }
-    assertTrue(filtered.track.samples.none { it.bytes.contentEquals(OPUS_HEAD) })
-    assertTrue(filtered.track.samples.none { it.bytes.contentEquals(OPUS_TAGS) })
     assertEquals(2, filtered.track.formats.size)
     assertNotEquals(filtered.track.formats[0].id, filtered.track.formats[1].id)
     assertTrue(filtered.track.formats[0].initializationDataEquals(filtered.track.formats[1]))
     val secondLinkTimes = filtered.track.samples.drop(1).map { it.timeUs }
     assertEquals(listOf(-60_000L, -40_000L, -20_000L, 0L, 20_000L), secondLinkTimes)
-    assertTrue(secondLinkTimes.zipWithNext().all { (a, b) -> b >= a })
   }
 
   @Test

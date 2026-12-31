@@ -31,6 +31,32 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowAlarmManager
 
+internal fun rejectNextAlarmCommitContext(context: Context): Context {
+  val preferences = context.createDeviceProtectedStorageContext()
+    .getSharedPreferences("aerowave_android_alarms", Context.MODE_PRIVATE)
+  var reject = true
+  val wrapped = object : SharedPreferences by preferences {
+    override fun edit(): SharedPreferences.Editor {
+      val editor = preferences.edit()
+      return object : SharedPreferences.Editor by editor {
+        override fun putString(key: String?, value: String?): SharedPreferences.Editor {
+          editor.putString(key, value)
+          return this
+        }
+        override fun commit(): Boolean {
+          val saved = editor.commit()
+          return if (reject) { reject = false; false } else saved
+        }
+      }
+    }
+  }
+  return object : ContextWrapper(context) {
+    override fun createDeviceProtectedStorageContext(): Context = this
+    override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+      if (name == "aerowave_android_alarms") wrapped else super.getSharedPreferences(name, mode)
+  }
+}
+
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
 class AlarmLifecycleRecoveryTest {
@@ -105,32 +131,6 @@ class AlarmLifecycleRecoveryTest {
     fun assertFailure() { assertEquals(response, 3L, callback) }
   }
 
-  private fun rejectNextCommitContext(): Context {
-    val preferences = context.createDeviceProtectedStorageContext()
-      .getSharedPreferences("aerowave_android_alarms", Context.MODE_PRIVATE)
-    var reject = true
-    val wrapped = object : SharedPreferences by preferences {
-      override fun edit(): SharedPreferences.Editor {
-        val editor = preferences.edit()
-        return object : SharedPreferences.Editor by editor {
-          override fun putString(key: String?, value: String?): SharedPreferences.Editor {
-            editor.putString(key, value)
-            return this
-          }
-          override fun commit(): Boolean {
-            val saved = editor.commit()
-            return if (reject) { reject = false; false } else saved
-          }
-        }
-      }
-    }
-    return object : ContextWrapper(context) {
-      override fun createDeviceProtectedStorageContext(): Context = this
-      override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
-        if (name == "aerowave_android_alarms") wrapped else super.getSharedPreferences(name, mode)
-    }
-  }
-
   @Test fun pluginLoadRestoresForceStoppedClocksFromNativeAuthority() {
     val enabled = futureAlarm()
     val disabled = alarm("consumed", false)
@@ -197,7 +197,7 @@ class AlarmLifecycleRecoveryTest {
   @Test fun failedFirstDefinitionsCommitDoesNotMakeTheFreshStoreLookUnreadable() {
     val alarm = futureAlarm()
     try {
-      AndroidAlarmScheduler.rebuild(rejectNextCommitContext(), "sync") { it.copy(
+      AndroidAlarmScheduler.rebuild(rejectNextAlarmCommitContext(context), "sync") { it.copy(
         initialized = true, alarms = listOf(alarm)) }
       fail("The first definitions commit must fail")
     } catch (_: IllegalStateException) { }
@@ -292,7 +292,7 @@ class AlarmLifecycleRecoveryTest {
       initialized = true, alarms = listOf(oldAlarm)) }
     val previousClocks = clockTimes()
     try {
-      AndroidAlarmScheduler.rebuild(rejectNextCommitContext(), "sync") {
+      AndroidAlarmScheduler.rebuild(rejectNextAlarmCommitContext(context), "sync") {
         it.copy(alarms = listOf(oldAlarm.copy(enabled = false)))
       }
       fail("The preference commit must reject the edit")
@@ -313,7 +313,7 @@ class AlarmLifecycleRecoveryTest {
     AlarmStateStore.update(context) { old }
     assertTrue(clocks().isEmpty()) // The OS has already consumed the FIRE clock.
     try {
-      AndroidAlarmScheduler.claim(rejectNextCommitContext(), alarm.id,
+      AndroidAlarmScheduler.claim(rejectNextAlarmCommitContext(context), alarm.id,
         occurrence.occurrenceId, occurrence.atMs, false)
       fail("The failed durable claim cannot be accepted")
     } catch (_: IllegalStateException) { }

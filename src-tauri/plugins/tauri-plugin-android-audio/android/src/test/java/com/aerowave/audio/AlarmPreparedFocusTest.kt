@@ -46,12 +46,17 @@ class AlarmPreparedFocusTest {
   class NotificationRecorder : ShadowNotificationManager() {
     @Implementation
     override fun notify(tag: String?, id: Int, notification: Notification) {
-      if (id == AlarmPlaybackService.NOTIFICATION_ID) ringing += notification
+      if (id == AlarmPlaybackService.NOTIFICATION_ID) {
+        if (ringing.isEmpty()) firstRing = AlarmStateStore.snapshot(RuntimeEnvironment.getApplication()).ringing
+        ringing += notification
+      }
       super.notify(tag, id, notification)
     }
 
     companion object {
       val ringing = mutableListOf<Notification>()
+      internal var firstRing: RingingRecord? = null
+        private set
     }
   }
 
@@ -132,6 +137,8 @@ class AlarmPreparedFocusTest {
       assertEquals(1, decoder.prepared)
       val initial = NotificationRecorder.ringing.first()
       assertEquals(station.name, initial.extras.getCharSequence(Notification.EXTRA_TEXT))
+      assertEquals(uri, NotificationRecorder.firstRing?.sourceUri)
+      assertEquals(station.name, NotificationRecorder.firstRing?.title)
       assertNotNull(initial.fullScreenIntent)
       assertFalse(initial.actions.any { it.title.toString() == "Resume sound" })
       check(decoder, manager)

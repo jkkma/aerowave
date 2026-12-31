@@ -50,9 +50,12 @@ class AlarmInputTest {
     gate.bind("first")
     assertTrue(gate.beginAction("first"))
     gate.bind("second")
-    gate.actionFailed("first")
     assertTrue(gate.beginAction("second"))
     assertFalse(gate.beginAction("first"))
+    gate.actionFailed("first")
+    assertFalse(gate.beginAction("second"))
+    gate.actionFailed("second")
+    assertTrue(gate.beginAction("second"))
   }
 
   @Test fun lineageCalibrationUsesSixSamplesAndChecksOnTheSeventh() {

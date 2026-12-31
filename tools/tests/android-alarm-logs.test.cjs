@@ -41,29 +41,44 @@ test("cancelling log export permits a later save", async () => {
   assert.equal(count, 2);
 });
 
-test("a failed save reports the error and retry clears the failure state", async () => {
-  let count = 0;
-  const h = android(() => {
-    if (++count === 1) throw new Error("Document provider refused the write");
-    return saved();
+for (const [scenario, failures] of [
+  ["save refusal", ["Document provider refused the write"]],
+  ["timeout then unfinished provider", [
+    "Alarm log export timed out. Android may still be finishing the selected file.",
+    "An earlier alarm log export is still finishing. Try again later.",
+  ]],
+]) {
+  test(`alarm log export clears failure after ${scenario} and a successful retry`, async () => {
+    let count = 0;
+    const h = android(() => {
+      if (count < failures.length) throw new Error(failures[count++]);
+      return saved();
+    });
+    const button = h.el("#android-alarm-log-export");
+    const status = h.el("#android-alarm-log-status");
+    for (const failure of failures) {
+      await h.evaluate("exportAndroidAlarmLogs()");
+      assert.equal(button.disabled, false);
+      assert.equal(button.textContent, "Export alarm logs");
+      assert.equal(status.classList.contains("bad"), true);
+      assert.ok(status.textContent.includes(failure));
+      assert.match(status.textContent, /Try again\.$/);
+    }
+    await h.evaluate("exportAndroidAlarmLogs()");
+    assert.equal(status.textContent, "Saved alarm logs.");
+    assert.equal(status.classList.contains("bad"), false);
   });
-  await h.evaluate("exportAndroidAlarmLogs()");
-  assert.match(h.el("#android-alarm-log-status").textContent, /refused the write.*Try again/);
-  assert.equal(h.el("#android-alarm-log-status").classList.contains("bad"), true);
-  assert.equal(h.el("#android-alarm-log-export").disabled, false);
-  await h.evaluate("exportAndroidAlarmLogs()");
-  assert.equal(h.el("#android-alarm-log-status").classList.contains("bad"), false);
-  assert.match(h.el("#android-alarm-log-status").textContent, /Saved/);
-});
+}
 
 test("saved logs report dropped, unwritten and recovered incomplete entries", async () => {
-  for (const extra of [
-    { partial: true }, { droppedRecords: 4 }, { writeFailures: 2 }, { recoveredIncompleteData: true },
+  for (const [extra, details] of [
+    [{ partial: true }, ""], [{ droppedRecords: 4 }, " (4 dropped)"],
+    [{ writeFailures: 2 }, " (2 write failures)"], [{ recoveredIncompleteData: true }, " (incomplete entries recovered)"],
   ]) {
     const h = android(() => saved(extra));
     await h.evaluate("exportAndroidAlarmLogs()");
     const message = h.el("#android-alarm-log-status");
-    assert.match(message.textContent, /Some log entries were unavailable/);
+    assert.equal(message.textContent, `Saved alarm logs. Some log entries were unavailable${details}.`);
     assert.equal(message.classList.contains("warn"), true);
   }
 });
@@ -75,28 +90,6 @@ test("normal bounded-history rotation is shown as a neutral note", async () => {
   assert.match(message.textContent, /Older entries were rotated out/);
   assert.doesNotMatch(message.textContent, /unavailable|failures/);
   assert.equal(message.classList.contains("warn"), false);
-});
-
-test("export timeout and an unfinished provider both release the UI for a later retry", async () => {
-  const failures = [
-    "Alarm log export timed out. Android may still be finishing the selected file.",
-    "An earlier alarm log export is still finishing. Try again later.",
-  ];
-  let count = 0;
-  const h = android(() => {
-    if (count < failures.length) throw new Error(failures[count++]);
-    return saved();
-  });
-  for (const failure of failures) {
-    await h.evaluate("exportAndroidAlarmLogs()");
-    assert.equal(h.el("#android-alarm-log-export").disabled, false);
-    assert.equal(h.el("#android-alarm-log-export").textContent, "Export alarm logs");
-    assert.equal(h.el("#android-alarm-log-status").classList.contains("bad"), true);
-    assert.equal(h.el("#android-alarm-log-status").textContent.includes(failure), true);
-  }
-  await h.evaluate("exportAndroidAlarmLogs()");
-  assert.equal(h.el("#android-alarm-log-status").textContent, "Saved alarm logs.");
-  assert.equal(h.el("#android-alarm-log-status").classList.contains("bad"), false);
 });
 
 test("Android export wiring uses its plugin command and desktop has no export action", async () => {
@@ -111,13 +104,28 @@ test("Android export wiring uses its plugin command and desktop has no export ac
   assert.equal(desktop.el("#android-alarm-log-export").handlers.has("click"), false);
 });
 
-test("alarm log export is registered and allowed across the Rust and Android bridge", () => {
-  const root = path.resolve(__dirname, "../..");
-  const plugin = path.join(root, "src-tauri/plugins/tauri-plugin-android-audio");
-  const read = (relative) => fs.readFileSync(path.join(plugin, relative), "utf8");
-  assert.match(read("src/lib.rs"), /generate_handler!\[[\s\S]*?\bexport_alarm_logs\b/);
-  assert.match(read("build.rs"), /"export_alarm_logs"/);
-  assert.match(read("permissions/default.toml"), /"allow-export-alarm-logs"/);
-  assert.match(read("src/mobile.rs"), /run_mobile_plugin\("exportAlarmLogs", \(\)\)/);
-  assert.match(read("android/src/main/java/com/aerowave/audio/AndroidAudioPlugin.kt"), /@Command\s+fun exportAlarmLogs\(/);
+test("alarm log export declarations connect the Android capability, command and document callback", () => {
+  const tauri = path.resolve(__dirname, "../../src-tauri");
+  const plugin = path.join(tauri, "plugins/tauri-plugin-android-audio");
+  const read = (relative) => fs.readFileSync(path.join(plugin, relative), "utf8")
+    .replace(/\/\*[\s\S]*?\*\/|^[\t ]*\/\/.*$/gm, "");
+  const capability = JSON.parse(fs.readFileSync(path.join(tauri, "capabilities/android.json"), "utf8"));
+  assert.ok(capability.permissions.includes("android-audio:default"));
+  const handler = read("src/lib.rs").match(/generate_handler!\[([^\]]*)\]/)?.[1];
+  assert.match(handler ?? "", /^\s*commands::export_alarm_logs\s*,/m);
+  const commands = read("build.rs").match(/COMMANDS:[^=]*=\s*&\[([^\]]*)\]/)?.[1];
+  assert.match(commands ?? "", /^\s*"export_alarm_logs"\s*,/m);
+  const defaults = read("permissions/default.toml").match(/^\[default\]\s*[^\[]*?\bpermissions\s*=\s*\[([^\]]*)\]/m)?.[1];
+  assert.match(defaults ?? "", /^\s*"allow-export-alarm-logs"\s*,?\s*$/m);
+  const grant = read("permissions/autogenerated/commands/export_alarm_logs.toml").split(/^\[\[permission\]\]/m)
+    .find(entry => /^identifier\s*=\s*"allow-export-alarm-logs"\s*$/m.test(entry));
+  assert.match(grant ?? "", /^commands\.allow\s*=\s*\[\s*"export_alarm_logs"\s*\]/m);
+  const bridge = read("src/mobile.rs").match(/^pub\(super\) fn export_alarm_logs\b[\s\S]*?^}/m)?.[0];
+  assert.match(bridge ?? "", /\.run_mobile_plugin\("exportAlarmLogs", \(\)\)/);
+  const kotlin = read("android/src/main/java/com/aerowave/audio/AndroidAudioPlugin.kt");
+  const execute = kotlin.match(/@Command\s+fun exportAlarmLogs\([\s\S]*?^  }/m)?.[0];
+  const callback = execute?.match(/startActivityForResult\(invoke, intent, "(\w+)"\)/)?.[1];
+  assert.ok(callback);
+  const method = kotlin.match(new RegExp(`@ActivityCallback\\s+fun ${callback}\\([\\s\\S]*?^  }`, "m"))?.[0];
+  assert.match(method ?? "", /AlarmLogDocuments\.writeResult\(activity, result, alarmLogExportName, request\)/);
 });

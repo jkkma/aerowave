@@ -12,7 +12,6 @@ import android.provider.Settings
 import java.time.Duration
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -296,7 +295,6 @@ class AlarmServiceStarterTest {
       AlarmReceiver().onReceive(context, guard)
       assertEquals(newer, AlarmStateStore.snapshot(context).ringing)
       assertEquals(newer.occurrenceId, AlarmPlaybackService.activeOccurrenceId())
-      assertNotNull(AlarmStateStore.snapshot(context).ringing)
     } finally {
       context.starts.forEach(AlarmServiceStarter::complete)
       AlarmPlaybackService.clearPending()

@@ -213,7 +213,9 @@ class AlarmEventLogTest {
     store.append("{\"event\":\"test.after\"}\n".toByteArray())
     val text = store.snapshot().toString(Charsets.UTF_8)
     assertFalse(text.contains("broken"))
-    text.lineSequence().filter { it.isNotBlank() }.forEach { JSONObject(it) }
+    val events = text.lineSequence().filter { it.isNotBlank() }.map(::JSONObject)
+      .filter { it.has("event") }.map { it.getString("event") }.toList()
+    assertEquals(listOf("test.before", "test.after"), events)
     assertTrue(store.partial)
     assertTrue(store.recoveredIncompleteData)
   }

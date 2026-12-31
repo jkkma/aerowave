@@ -103,14 +103,11 @@ internal object NetworkGuard {
         (first == 203 && second == 0 && bytes[2] == 113)
     return !address.isSiteLocalAddress &&
       !address.isLinkLocalAddress &&
-      !address.isMulticastAddress &&
-      !address.isAnyLocalAddress &&
       !documentation &&
       first != 0 &&
       first < 224 &&
       !(first == 100 && (second and 0xc0) == 64) &&
-      !(first == 198 && (second and 0xfe) == 18) &&
-      !(first == 255 && second == 255 && bytes[2] == 255 && bytes[3] == 255)
+      !(first == 198 && (second and 0xfe) == 18)
   }
 
   private class PublicDns(private val allowLoopback: Boolean) : Dns {

@@ -153,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn load_failures_block_writes_without_moving_or_replacing_the_original() {
+    fn load_failures_block_writes() {
         for failure in [
             std::io::ErrorKind::PermissionDenied,
             std::io::ErrorKind::InvalidData,
@@ -162,10 +162,8 @@ mod tests {
             let error = result.unwrap_err();
             assert!(require_writable(Some(&error)).is_err());
         }
-        let original = b"{ damaged settings".to_vec();
-        let error = load_json::<Vec<String>>(Ok(original.clone()), true).unwrap_err();
+        let error = load_json::<Vec<String>>(Ok(b"{ damaged settings".to_vec()), true).unwrap_err();
         assert!(require_writable(Some(&error)).is_err());
-        assert_eq!(original, b"{ damaged settings");
         assert_eq!(
             load_json::<Vec<String>>(Err(std::io::ErrorKind::NotFound.into()), true).unwrap(),
             Vec::<String>::new()

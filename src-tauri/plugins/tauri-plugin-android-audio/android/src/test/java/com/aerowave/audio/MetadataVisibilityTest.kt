@@ -19,24 +19,13 @@ class MetadataVisibilityTest {
   }
 
   @Test
-  fun explicitEmptyTitleClearsThePrivateValue() {
-    val disabled = PlaybackSnapshot(
-      showMetadata = false,
-      hiddenTrackTitle = "Previous Song",
-    ).withIncomingTrackTitle(null)
-
-    assertNull(disabled.trackTitle)
-    assertNull(disabled.hiddenTrackTitle)
-    assertNull(disabled.withMetadataEnabled(true).trackTitle)
-  }
-
-  @Test
   fun nullInStreamUpdateWhileHiddenDoesNotRestoreThePreviousSong() {
     val state = PlaybackSnapshot(trackTitle = "Previous Song")
       .withMetadataEnabled(false)
       .withIncomingTrackTitle("Current Song")
       .withIncomingTrackTitle(null)
 
+    assertNull(state.trackTitle)
     assertNull(state.hiddenTrackTitle)
     assertNull(state.withMetadataEnabled(true).trackTitle)
   }

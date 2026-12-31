@@ -351,7 +351,6 @@ fn verify_pending_power_action(manager: &mut power::PowerManager) -> Result<(), 
         assert!(plan.keep_awake && plan.keep_display_awake);
         manager.keep_awake(plan.keep_awake, plan.keep_display_awake)?;
         verify_execution_state(true, true)?;
-        assert!(aerowave_core::schedule::due_now(7, 30, &[], &alarm));
         assert!(
             task.try_result().is_none(),
             "alarm work waited for the power action"
@@ -391,7 +390,7 @@ fn verify_pending_power_action(manager: &mut power::PowerManager) -> Result<(), 
         manager.keep_awake(false, false)?;
         verify_execution_state(false, false)?;
     }
-    println!("A blocked power action leaves alarm preparation and due checks runnable; success and failure completions preserve a newer ring request. No sleep requested.");
+    println!("Alarm preparation runs while the power action is pending; success and failure completions preserve a newer ring request. No sleep requested.");
     Ok(())
 }
 

@@ -16,6 +16,10 @@ class NetworkGuardTest {
   @Test
   fun hlsRejectsLocalAndSpecialUseAddresses() {
     for (host in listOf(
+      "0.0.0.0",
+      "224.0.0.1",
+      "239.255.255.255",
+      "255.255.255.255",
       "127.0.0.1",
       "10.0.0.1",
       "172.16.0.1",
@@ -37,6 +41,7 @@ class NetworkGuardTest {
   fun ordinaryStreamsAdmitOnlyLoopbackInAdditionToPublicAddresses() {
     assertTrue(NetworkGuard.addressAllowed(InetAddress.getByName("127.0.0.1"), true))
     assertTrue(NetworkGuard.addressAllowed(InetAddress.getByName("8.8.8.8"), false))
+    assertTrue(NetworkGuard.addressAllowed(InetAddress.getByName("223.255.255.254"), false))
     assertFalse(NetworkGuard.addressAllowed(InetAddress.getByName("192.168.0.1"), true))
   }
 

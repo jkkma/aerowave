@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { createHarness, deferred, flush } = require("./frontend-harness.cjs");
+const { createHarness, deferred, flush, seedTabs } = require("./frontend-harness.cjs");
 
 const source = { kind: "station", stationId: "radio", title: "Radio Paradise",
   url: "https://radio.test/live", hls: true };
@@ -11,19 +11,7 @@ const native = (status, positionMs = 0) => ({
 
 function playerHarness(invoke) {
   const h = createHarness({ navigator: { userAgent: "Android 13" }, invoke });
-  const names = ["player", "radio", "browse", "alarms", "settings"];
-  h.queries.set(".tab", names.map((name, index) => {
-    const tab = h.el(`#tab-${name}`);
-    tab.dataset.pane = name;
-    tab.classList.toggle("on", index === 0);
-    return tab;
-  }));
-  h.queries.set(".pane", names.map((name, index) => {
-    const pane = h.el(`#pane-${name}`);
-    pane.id = `pane-${name}`;
-    pane.classList.toggle("on", index === 0);
-    return pane;
-  }));
+  seedTabs(h, ["player", "radio", "browse", "alarms", "settings"]);
   h.el("#station-editor").classList.add("hidden");
   h.el("#alarm-editor").classList.add("hidden");
   h.el("#mini-player").hidden = true;
@@ -127,14 +115,20 @@ test("Android full Player and Space resume, while its separate Stop ends playbac
 
 test("initial native play cannot be paused until service progress, but Stop cancels it", async () => {
   const pending = deferred();
-  const h = playerHarness((command) => {
-    if (command === "plugin:android-audio|play") return pending.promise;
+  let plays = 0;
+  const h = playerHarness((command, args) => {
+    if (command === "plugin:android-audio|play") {
+      if (++plays === 1) return pending.promise;
+      const { generation, sourceUrl, title, stationId } = args.payload;
+      return { ...native("buffering"), generation, sourceUrl, title, stationId };
+    }
     if (command === "plugin:android-audio|pause") return native("paused");
   });
   await h.el("#tab-browse").dispatch("click");
   const start = h.evaluate(`play(${JSON.stringify(source)})`);
   await flush();
-  assert.equal(h.calls.some(({ command }) => command === "plugin:android-audio|play"), true);
+  const first = h.calls.find(({ command }) => command === "plugin:android-audio|play");
+  assert.ok(first);
   assert.equal(h.el("#mini-player").hidden, false);
   assert.equal(h.el("#mini-toggle").disabled, true);
   assert.equal(h.el("#btn-play").disabled, true);
@@ -146,9 +140,12 @@ test("initial native play cannot be paused until service progress, but Stop canc
 
   await h.el("#btn-stop-android").dispatch("click");
   assert.equal(h.evaluate("player.source"), null);
-  pending.resolve(native("buffering"));
-  await start;
   assert.equal(h.el("#mini-player").hidden, true);
+  await h.evaluate(`play({ ...${JSON.stringify(source)}, url: "https://radio.test/next", title: "Next station" })`);
+  pending.resolve({ ...native("idle"), generation: first.args.payload.generation });
+  await start;
+  assert.equal(h.evaluate("player.source.url"), "https://radio.test/next");
+  assert.equal(h.el("#mini-player").hidden, false);
   assert.equal(h.calls.filter(({ command }) => command === "plugin:android-audio|stop").length, 1);
 });
 
@@ -324,12 +321,16 @@ test("rejected Android starts retry and eventually clear their mini player", asy
 });
 
 test("Your music retains the folder pick and shuffle controls after moving into Player", async () => {
-  const h = playerHarness((command) => {
+  const h = playerHarness((command, args) => {
     if (command === "plugin:android-audio|pick_folder") {
       return { path: "content://music/tree", name: "Music", count: 3 };
     }
     if (command === "plugin:android-audio|random_track") {
       return { path: "content://music/song.mp3", name: "Song.mp3", total: 3 };
+    }
+    if (command === "plugin:android-audio|play") {
+      const { generation, sourceUrl, title } = args.payload;
+      return { ...native("buffering"), generation, sourceUrl, title, stationId: null };
     }
   });
   assert.equal(h.el("#station-music").parentElement, h.el("#pane-player"));
@@ -340,6 +341,8 @@ test("Your music retains the folder pick and shuffle controls after moving into 
   await flush();
   assert.equal(h.calls.filter(({ command }) => command === "plugin:android-audio|pick_folder").length, 1);
   assert.equal(h.calls.filter(({ command }) => command === "plugin:android-audio|random_track").length, 1);
+  assert.deepEqual(h.calls.filter(({ command }) => command === "plugin:android-audio|play")
+    .map(({ args: { payload } }) => [payload.url, payload.sourceFolder]), [["content://music/song.mp3", "content://music/tree"]]);
   assert.equal(h.evaluate("player.source.kind"), "folder");
 });
 
@@ -397,12 +400,14 @@ test("Jump back in refreshes a focused card when saved playback metadata changes
 });
 
 test("Jump back in uses decoded artwork, refreshes a warmed logo, and falls back to letters", async () => {
-  const png = "data:image/png;base64,aW1hZ2U=";
+  const first = "data:image/png;base64,Zmlyc3Q=";
+  const second = "data:image/png;base64,c2Vjb25k";
+  const decoded = new Map([[first, "data:image/png;base64,ZGVjb2RlZDE="], [second, "data:image/png;base64,ZGVjb2RlZDI="]]);
   const urls = [];
   const h = playerHarness((command, args) => {
     if (command === "station_logo") {
       urls.push(args.url);
-      return png;
+      return args.url.endsWith("first.png") ? first : second;
     }
   });
   h.context.Image = class {
@@ -411,15 +416,17 @@ test("Jump back in uses decoded artwork, refreshes a warmed logo, and falls back
     async decode() {}
   };
   const create = h.document.createElement;
-  h.document.createElement = tag => tag === "canvas" ? {
-    getContext: () => ({ drawImage() {} }), toDataURL: () => png,
-  } : create(tag);
+  h.document.createElement = tag => {
+    if (tag !== "canvas") return create(tag);
+    let drawn;
+    return { getContext: () => ({ drawImage(image) { drawn = image.src; } }), toDataURL: () => decoded.get(drawn) };
+  };
   h.evaluate(`state.stations = [{ id: "radio", name: "Radio Paradise", url: "https://radio.test/live",
     logo: "https://art.test/first.png", favorite: true }];
     state.settings.recentStations = [{ ...state.stations[0] }]; renderStations()`);
   await flush();
   const firstMark = h.el("#android-quick-list").children[0].children[0];
-  assert.equal(firstMark.children[1].src, png);
+  assert.equal(firstMark.children[1].src, decoded.get(first));
   await firstMark.children[1].dispatch("load");
   assert.equal(firstMark.children[1].hidden, false);
   assert.equal(firstMark.children[0].hidden, true);
@@ -427,13 +434,13 @@ test("Jump back in uses decoded artwork, refreshes a warmed logo, and falls back
   h.evaluate('state.stations[0].tag = "Changed"; renderStations()');
   const warmedMark = h.el("#android-quick-list").children[0].children[0];
   assert.notEqual(warmedMark, firstMark);
-  assert.equal(warmedMark.children[1].src, png);
+  assert.equal(warmedMark.children[1].src, decoded.get(first));
   assert.deepEqual(urls, ["https://art.test/first.png"]);
 
   h.evaluate('state.stations[0].logo = "https://art.test/second.png"; renderStations()');
   await flush();
   const failedMark = h.el("#android-quick-list").children[0].children[0];
-  assert.equal(failedMark.children[1].src, png);
+  assert.equal(failedMark.children[1].src, decoded.get(second));
   await failedMark.children[1].dispatch("error");
   assert.equal(failedMark.children[1].hidden, true);
   assert.equal(failedMark.children[0].hidden, false);

@@ -186,11 +186,7 @@ impl DirectoryClient {
 
     async fn discover(&self, deadline: tokio::time::Instant) -> Vec<String> {
         let discovery_cap = tokio::time::Instant::now() + DISCOVERY_TIMEOUT;
-        let discovery_deadline = if discovery_cap < deadline {
-            discovery_cap
-        } else {
-            deadline
-        };
+        let discovery_deadline = discovery_cap.min(deadline);
         let response = match tokio::time::timeout_at(
             discovery_deadline,
             self.http.get(&self.discovery_url).send(),
@@ -769,13 +765,6 @@ pub async fn tags() -> Result<Vec<Tag>, String> {
     Ok(out)
 }
 
-/// What the directory holds underneath one filter: the genres found in a
-/// chosen country, and the countries that carry a chosen genre.
-///
-/// There is no endpoint for this - radio-browser publishes global tag and
-/// country counts and nothing crossed - so the stations themselves are read
-/// and tallied. That is a megabyte or two, which is why the webview asks only
-/// when a filter actually changes, and remembers the answer.
 /// The format and bitrate filters as the directory wants them. Both are left
 /// out when unset: `codec=` empty asks for stations whose format is the empty
 /// string, which is not what "any format" means.
@@ -794,6 +783,10 @@ fn quality_params(query: &Query, params: &mut Vec<(&'static str, String)>) {
     }
 }
 
+/// The genres found in a chosen country, and the countries that carry a chosen
+/// genre. Radio-browser publishes no crossed counts, so the stations are read
+/// and tallied. That is a megabyte or two, so the webview asks only when a
+/// filter changes and remembers the answer.
 pub async fn facets(query: Query) -> Result<Facets, String> {
     facets_with(directory_client()?, query).await
 }
@@ -915,7 +908,7 @@ impl LogoFailure {
 /// broadcaster's logo host does not send the CORS headers WebGL wants before
 /// it will accept a cross-origin picture as a texture. Reading it here and
 /// passing the bytes along inline sidesteps both.
-async fn fetch_logo(url: &str) -> Result<String, LogoFailure> {
+pub async fn logo(url: &str) -> Result<String, LogoFailure> {
     let url = reqwest::Url::parse(url.trim())
         .map_err(|_| LogoFailure::permanent("that is not an http address"))?;
     if !public_http_destination_allowed(url.scheme(), url.host_str().unwrap_or("")) {
@@ -975,10 +968,6 @@ pub(crate) async fn logo_response(response: reqwest::Response) -> Result<String,
     let kind = station_image_kind(&bytes)
         .ok_or_else(|| LogoFailure::permanent("that address is not a picture"))?;
     Ok(format!("data:{kind};base64,{}", BASE64.encode(&bytes)))
-}
-
-pub async fn logo(url: &str) -> Result<String, LogoFailure> {
-    fetch_logo(url).await
 }
 
 /// Artwork submitted for one exact stream URL, still carrying both URL forms
@@ -1129,7 +1118,7 @@ pub async fn art(
                 break;
             }
             tried.insert(favicon.clone());
-            match fetch_logo(&favicon).await {
+            match logo(&favicon).await {
                 Ok(picture) => {
                     return Ok(Some(Art {
                         url: favicon,

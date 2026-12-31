@@ -556,6 +556,10 @@ internal object AndroidAlarmScheduler {
     null -> "unspecified"
     "sync" -> "alarm_edit"
     "startup" -> "app_startup"
+    else -> systemActionName(reason)
+  }
+
+  fun systemActionName(action: String?): String = when (action) {
     Intent.ACTION_BOOT_COMPLETED -> "boot_completed"
     Intent.ACTION_LOCKED_BOOT_COMPLETED -> "locked_boot_completed"
     Intent.ACTION_MY_PACKAGE_REPLACED -> "package_replaced"

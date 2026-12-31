@@ -7,21 +7,27 @@ mod android_audio_models;
 use android_audio_models::AlarmState;
 use serde_json::{json, Value};
 
-fn native_state(permissions: &Value) -> Value {
+fn native_state() -> Value {
     json!({
         "initialized": true,
         "revision": 7,
         "alarms": [],
         "next": null,
         "ringing": null,
-        "permissions": permissions,
+        "permissions": {
+            "exact": "granted",
+            "notifications": "granted",
+            "fullScreen": "notRequired",
+            "batteryOptimized": false
+        },
         "error": null
     })
 }
 
 #[test]
 fn permission_snapshot_survives_the_production_bridge_model() {
-    let native = native_state(&json!({
+    let mut native = native_state();
+    native["permissions"] = json!({
         "exact": "granted",
         "notifications": "granted",
         "alarmChannel": "high",
@@ -38,7 +44,7 @@ fn permission_snapshot_survives_the_production_bridge_model() {
             "alarmsAllowed": true,
             "mediaAllowed": true
         }
-    }));
+    });
 
     let bridged: AlarmState = serde_json::from_value(native.clone()).unwrap();
     let webview = serde_json::to_value(bridged).unwrap();
@@ -47,12 +53,7 @@ fn permission_snapshot_survives_the_production_bridge_model() {
 
 #[test]
 fn alarm_storage_read_health_preserves_legacy_and_explicit_results() {
-    let mut native = native_state(&json!({
-        "exact": "granted",
-        "notifications": "granted",
-        "fullScreen": "notRequired",
-        "batteryOptimized": false
-    }));
+    let mut native = native_state();
     native["error"] = json!("Timer warning");
     let bridged: AlarmState = serde_json::from_value(native.clone()).unwrap();
     assert!(!bridged.saved_alarms_unreadable());
@@ -75,12 +76,8 @@ fn alarm_storage_read_health_preserves_legacy_and_explicit_results() {
 
 #[test]
 fn older_permission_snapshot_keeps_unavailable_checks_unknown() {
-    let older = native_state(&json!({
-        "exact": "granted",
-        "notifications": "granted",
-        "fullScreen": "notRequired",
-        "batteryOptimized": true
-    }));
+    let mut older = native_state();
+    older["permissions"]["batteryOptimized"] = json!(true);
 
     let bridged: AlarmState = serde_json::from_value(older).unwrap();
     let webview = serde_json::to_value(bridged).unwrap();
@@ -105,12 +102,7 @@ fn older_permission_snapshot_keeps_unavailable_checks_unknown() {
 
 #[test]
 fn media_readiness_snapshot_survives_the_production_bridge_model() {
-    let mut native = native_state(&json!({
-        "exact": "granted",
-        "notifications": "granted",
-        "fullScreen": "notRequired",
-        "batteryOptimized": false
-    }));
+    let mut native = native_state();
     native["audio"] = json!({
         "mediaVolume": 0,
         "mediaVolumeMax": 15,
@@ -123,16 +115,12 @@ fn media_readiness_snapshot_survives_the_production_bridge_model() {
     let bridged: AlarmState = serde_json::from_value(native.clone()).unwrap();
     let webview = serde_json::to_value(bridged).unwrap();
     assert_eq!(webview["audio"], native["audio"]);
-    assert!(webview["audio"].get("activeRoute").is_none());
 }
 
 #[test]
 fn older_and_null_audio_snapshots_remain_unknown_in_the_webview() {
     for audio in [None, Some(Value::Null)] {
-        let mut native = native_state(&json!({
-            "exact": "granted", "notifications": "granted",
-            "fullScreen": "notRequired", "batteryOptimized": false
-        }));
+        let mut native = native_state();
         if let Some(audio) = audio {
             native["audio"] = audio;
         }
@@ -150,10 +138,7 @@ fn missing_and_null_audio_checks_do_not_become_zero_or_unmuted() {
             "mediaVolume": null, "mediaVolumeMax": null, "mediaMuted": null, "outputs": null
         }),
     ] {
-        let mut native = native_state(&json!({
-            "exact": "granted", "notifications": "granted",
-            "fullScreen": "notRequired", "batteryOptimized": false
-        }));
+        let mut native = native_state();
         native["audio"] = audio;
         let bridged: AlarmState = serde_json::from_value(native).unwrap();
         let webview = serde_json::to_value(bridged).unwrap();
@@ -165,10 +150,7 @@ fn missing_and_null_audio_checks_do_not_become_zero_or_unmuted() {
 
 #[test]
 fn empty_device_inventory_stays_distinct_from_an_unavailable_inventory() {
-    let mut native = native_state(&json!({
-        "exact": "granted", "notifications": "granted",
-        "fullScreen": "notRequired", "batteryOptimized": false
-    }));
+    let mut native = native_state();
     native["audio"] = json!({
         "mediaVolume": 7, "mediaVolumeMax": 15, "mediaMuted": false, "outputs": []
     });

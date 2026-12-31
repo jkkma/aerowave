@@ -1,13 +1,36 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const test = require("node:test");
 const { createHarness, flush } = require("./frontend-harness.cjs");
 
 const desktopNames = ["radio", "browse", "alarms", "settings"];
 const androidNames = ["player", "radio", "browse", "alarms", "settings"];
-const paneNames = ["player", "radio", "browse", "alarms", "settings"];
+const paneNames = androidNames;
+const markup = fs.readFileSync(path.join(__dirname, "../../src/index.html"), "utf8");
+
+function seedDom({ document, el }) {
+  const nodes = Array.from(markup.matchAll(/<(?:button|div)\b[^>]*\bid="((?:tab|pane)-[\w-]+)"[^>]*>/g), ([tag, id]) => {
+    const attribute = (name) => tag.match(new RegExp(`\\s${name}="([^"]*)"`))?.[1];
+    const node = el(`#${id}`);
+    node.id = id;
+    node.className = attribute("class") || "";
+    if (id.startsWith("tab-")) {
+      node.dataset.pane = attribute("data-pane");
+      node.setAttribute("aria-selected", attribute("aria-selected"));
+      node.tabIndex = Number(attribute("tabindex") ?? 0);
+    } else {
+      node.hidden = /\shidden(?=\s|>)/.test(tag);
+    }
+    return node;
+  });
+  const queryAll = document.querySelectorAll;
+  document.querySelectorAll = (selector) => selector === ".tab" || selector === ".pane"
+    ? nodes.filter((node) => node.matches(selector)) : queryAll(selector);
+}
 
 function tabHarness(android = false) {
-  const h = createHarness({ navigator: { userAgent: android ? "Android 13" : "Windows NT 10.0" }, invoke: (command) => {
+  const h = createHarness({ seedDom, navigator: { userAgent: android ? "Android 13" : "Windows NT 10.0" }, invoke: (command) => {
     if (command === "get_state") return { stations: [], alarms: [], settings: {} };
     if (command === "next_alarm") return null;
     if (command === "power_status") return {
@@ -19,23 +42,6 @@ function tabHarness(android = false) {
     if (command === "browse_stations") return { stations: [], offered: 0, hasMore: false };
   } });
   h.android = android;
-  const names = android ? androidNames : desktopNames;
-  h.queries.set(".tab", names.map((name, index) => {
-    const tab = h.el(`#tab-${name}`);
-    tab.dataset.pane = name;
-    tab.classList.toggle("on", index === 0);
-    tab.tabIndex = index === 0 ? 0 : -1;
-    tab.setAttribute("aria-selected", String(index === 0));
-    return tab;
-  }));
-  h.queries.set(".pane", paneNames.map((name) => {
-    const pane = h.el(`#pane-${name}`);
-    pane.id = `pane-${name}`;
-    const active = name === (android ? "player" : "radio");
-    pane.classList.toggle("on", active);
-    pane.hidden = !active;
-    return pane;
-  }));
   const categories = Array.from({ length: 4 }, () => {
     const category = h.document.createElement("details");
     category.open = true;
@@ -114,7 +120,7 @@ test("Home and End select the first and last tab; modified or vertical arrows do
 
 test("Android starts in Player and exposes Stations and Browse directly", async () => {
   const h = tabHarness(true);
-  assert.deepEqual(h.queries.get(".tab").map((tab) => tab.dataset.pane), androidNames);
+  assert.deepEqual(h.document.querySelectorAll(".tab").map((tab) => tab.dataset.pane), androidNames);
   assert.equal(h.el("#player-stage").parentElement, h.el("#pane-player"));
   assert.equal(h.el("#station-music").parentElement, h.el("#pane-player"));
   assert.equal(h.el("#android-quick-access").parentElement, h.el("#pane-player"));
@@ -153,7 +159,7 @@ test("Android bottom arrows traverse all five destinations", async () => {
 
 test("desktop skips Android-only tabs and leaves Settings categories expanded", async () => {
   const h = tabHarness();
-  assert.deepEqual(h.queries.get(".tab").map((tab) => tab.dataset.pane), desktopNames);
+  assert.deepEqual(h.document.querySelectorAll(".tab").map((tab) => tab.dataset.pane), desktopNames);
   assert.equal(h.el("#tab-player").classList.contains("tab"), false);
   assert.notEqual(h.el("#player-stage").parentElement, h.el("#pane-player"));
   assert.notEqual(h.el("#station-music").parentElement, h.el("#pane-player"));

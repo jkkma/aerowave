@@ -15,7 +15,7 @@ const pngSignature = "data:image/png;base64,iVBORw0KGgo=";
 const truncatedPng = "data:image/png;base64,iVBORw0KGgoAAAA=";
 const validCover = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQI12P4z8DwHwAFAAH/cpxSZwAAAABJRU5ErkJggg==";
 
-function artworkHarness(invoke, { width = 32, height = 32, platform = "Win32" } = {}) {
+function artworkHarness(invoke, { width = 32, height = 32, platform = "Win32", canvasDataUrl = () => picture } = {}) {
   const h = createHarness({ invoke, navigator: { platform, mediaSession: {} } });
   h.context.window.MediaMetadata = class { constructor(metadata) { Object.assign(this, metadata); } };
   h.context.station = station;
@@ -41,10 +41,10 @@ function artworkHarness(invoke, { width = 32, height = 32, platform = "Win32" } 
     const canvas = {
       draw: null,
       getContext: () => ({
-        drawImage: (_image, ...positions) => { canvas.draw = positions; },
+        drawImage: (image, ...positions) => { canvas.source = image.src; canvas.draw = positions; },
         fillRect() {},
       }),
-      toDataURL: () => picture,
+      toDataURL: () => canvasDataUrl(canvas.source),
     };
     h.canvases.push(canvas);
     return canvas;
@@ -260,19 +260,23 @@ test("Windows retries a transient orb miss on a later visit after its retry budg
 
 test("Windows cancels old station artwork and keeps the newer result through A→B→A", async () => {
   const first = deferred();
+  const oldImage = "data:image/png;base64,b2xk";
+  const newImage = "data:image/png;base64,bmV3";
+  const decoded = new Map([[oldImage, "data:image/png;base64,b2xkLWRlY29kZWQ="], [newImage, picture]]);
   let attempts = 0;
   const h = artworkHarness((command, args) => {
     if (command !== "station_logo" || args.url !== station.logo) return null;
-    return ++attempts === 1 ? first.promise : picture;
-  });
+    return ++attempts === 1 ? first.promise : newImage;
+  }, { canvasDataUrl: (source) => decoded.get(source) });
   const waiting = h.evaluate("player.source = { ...station, kind: 'station' }; setOrbArt(player.source)");
   const request = h.calls.find(call => call.command === "station_logo");
   assert.match(request.args.thumbnailId, /^playback/);
   await h.evaluate("player.source = { kind: 'station', url: 'https://radio.test/another' }; setOrbArt(player.source)");
   assert.equal(h.calls.find(call => call.command === "cancel_station_thumbnail").args.thumbnailId, request.args.thumbnailId);
   await h.evaluate("player.source = { ...station, kind: 'station' }; setOrbArt(player.source)");
+  assert.equal(h.evaluate("player.artwork"), picture);
   const decodedBeforeFirstReturned = h.canvases.length;
-  first.resolve(picture);
+  first.resolve(oldImage);
   await waiting;
   assert.equal(h.evaluate("player.artwork"), picture);
   assert.equal(h.evaluate("stationLogoArt.size"), 1);

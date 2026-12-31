@@ -505,6 +505,10 @@ mod tests {
             "ASSETS": vec![serde_json::json!({"URI": "ad.m3u8"}); MAX_ASSET_LIST_ENTRIES + 1]
         });
         assert!(asset_list_urls(too_many.to_string().as_bytes(), &base).is_none());
-        assert!(asset_list_urls(&vec![b' '; MAX_ASSET_LIST_BYTES + 1], &base).is_none());
+        let mut padded = br#"{"ASSETS":[]}"#.to_vec();
+        padded.resize(MAX_ASSET_LIST_BYTES, b' ');
+        assert_eq!(asset_list_urls(&padded, &base), Some(Vec::new()));
+        padded.push(b' ');
+        assert!(asset_list_urls(&padded, &base).is_none());
     }
 }

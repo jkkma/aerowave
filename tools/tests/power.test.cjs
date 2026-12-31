@@ -1,6 +1,8 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const test = require("node:test");
-const { createHarness, deferred, flush, Element } = require("./frontend-harness.cjs");
+const { createHarness, deferred, flush, Element, option } = require("./frontend-harness.cjs");
 
 const capabilities = {
   sleepSupported: true, shutdownSupported: true, wakeSupported: true,
@@ -419,12 +421,27 @@ test("boot subscribes before restoring a pending power countdown", async () => {
 test("unsupported capabilities disable PC actions while preserving stop audio", async () => {
   const h = powerHarness({ invoke: command => command === "power_status"
     ? { ...capabilities, sleepSupported: false, shutdownSupported: false, wakeSupported: false, wakeAllowed: false, message: "PC power actions are only supported on Windows." } : undefined });
+  const markup = fs.readFileSync(path.join(__dirname, "../../src/index.html"), "utf8");
+  const select = markup.match(/<select\b[^>]*\bid="sleep-action"[^>]*>([\s\S]*?)<\/select>/)?.[1];
+  assert.ok(select);
+  const choices = Array.from(select.matchAll(/<option value="([^"]+)">([^<]*)<\/option>/g),
+    ([, value, label]) => option(value, label));
+  h.el("#sleep-action").append(...choices);
+  const querySelector = h.document.querySelector;
+  h.document.querySelector = (selector) => {
+    const choice = selector.match(/^#sleep-action option\[value='([^']+)'\]$/);
+    return choice ? choices.find(({ value }) => value === choice[1]) ?? null : querySelector(selector);
+  };
+  h.evaluate("wire()");
   await h.evaluate("refreshPowerStatus()");
-  assert.equal(h.el("#sleep-action option[value='sleep']").disabled, true);
-  assert.equal(h.el("#sleep-action option[value='shutdown']").disabled, true);
+  assert.deepEqual(choices.map(({ value, disabled }) => [value, disabled]), [
+    ["stop", false], ["sleep", true], ["shutdown", true],
+  ]);
   assert.equal(h.el("#wake-switch").disabled, true);
   assert.match(h.el("#power-status").textContent, /only supported on Windows/);
-  await h.evaluate("setSleep(15)");
+  await h.queries.get("#sleep-chips .chip")[1].dispatch("click");
+  assert.deepEqual(h.calls.filter(({ command }) => command === "set_sleep_timer")
+    .map(({ args }) => ({ ...args })), [{ minutes: 15, action: "stop" }]);
   assert.equal(h.evaluate("sleepSnapshot.timer.action"), "stop");
 });
 
@@ -616,10 +633,12 @@ test("a delayed wake-time lookup cannot resurrect an alarm that is no longer arm
   } });
   const old = h.evaluate("refreshPowerStatus()");
   await flush();
+  assert.deepEqual(h.calls.filter(({ command }) => command === "local_time").map(({ args }) => args.atMs), [1789019005000]);
   await h.evaluate("refreshPowerStatus()");
+  assert.equal(h.el("#power-status").textContent, capabilities.message);
   local.resolve(wallTime);
   await old;
-  assert.doesNotMatch(h.el("#power-status").textContent, /armed for/);
+  assert.equal(h.el("#power-status").textContent, capabilities.message);
   assert.equal(h.evaluate("powerStatus.armedAtMs"), null);
 });
 

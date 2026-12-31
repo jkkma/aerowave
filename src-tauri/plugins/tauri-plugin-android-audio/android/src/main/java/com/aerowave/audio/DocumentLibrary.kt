@@ -153,14 +153,7 @@ object DocumentLibrary {
   }
 
   private fun requireGrantedTree(context: Context, path: String): Uri {
-    val uri = try {
-      Uri.parse(path)
-    } catch (error: Exception) {
-      throw LibraryAccessException(
-        "That music folder address is invalid. Choose the folder again in Setup.",
-        error,
-      )
-    }
+    val uri = Uri.parse(path)
     requireContentUri(uri, "folder")
     if (!DocumentsContract.isTreeUri(uri)) {
       throw LibraryAccessException(
@@ -201,13 +194,7 @@ private class AndroidDocumentTree(
 
   override fun forEachChild(parentId: String, accept: (LibraryDocument) -> Unit) {
     val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
-    val projection = arrayOf(
-      DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-      DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-      DocumentsContract.Document.COLUMN_MIME_TYPE,
-      DocumentsContract.Document.COLUMN_FLAGS,
-    )
-    reader.query(childrenUri, projection) { cursor ->
+    reader.query(childrenUri, documentProjection()) { cursor ->
       while (cursor.moveToNext()) accept(documentFromCursor(cursor))
     } ?: throw LibraryAccessException("Android did not return the contents of that music folder.")
   }
@@ -277,15 +264,16 @@ private fun canOpenForRead(reader: DeadlineContentReader, uri: Uri): Boolean = t
   false
 }
 
+private fun documentProjection() = arrayOf(
+  DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+  DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+  DocumentsContract.Document.COLUMN_MIME_TYPE,
+  DocumentsContract.Document.COLUMN_FLAGS,
+)
+
 private fun queryDocument(reader: DeadlineContentReader, uri: Uri): LibraryDocument? {
-  val projection = arrayOf(
-    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-    DocumentsContract.Document.COLUMN_MIME_TYPE,
-    DocumentsContract.Document.COLUMN_FLAGS,
-  )
   return try {
-    reader.query(uri, projection, read@ { cursor ->
+    reader.query(uri, documentProjection(), read@ { cursor ->
       if (!cursor.moveToFirst()) return@read null
       documentFromCursor(cursor)
     })

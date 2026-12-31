@@ -2,14 +2,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
-const { createHarness, deferred, flush, Element } = require("./frontend-harness.cjs");
-
-function option(value, label) {
-  const el = new Element("option");
-  el.value = value;
-  el.textContent = label;
-  return el;
-}
+const { createHarness, deferred, flush, Element, option, seedTabs } = require("./frontend-harness.cjs");
 
 test("only Linux webviews receive the reduced-compositing class", () => {
   const linux = createHarness({ navigator: {
@@ -196,11 +189,14 @@ for (const [action, command, verb] of [["snoozeRing", "snooze_alarm", "snooze"],
 test("repeated ring controls do not send competing actions while one is pending", async () => {
   const request = deferred();
   const h = createHarness({ invoke: (cmd) => cmd === "snooze_alarm" ? request.promise : undefined });
+  h.evaluate("wire()");
   ringFixture(h);
-  const first = h.evaluate("snoozeRing()");
-  await h.evaluate("snoozeRing()");
-  await h.evaluate("dismissRing()");
-  assert.equal(h.calls.filter(({ command }) => command === "snooze_alarm").length, 1);
+  const snooze = h.el("#ring-snooze");
+  const first = snooze.dispatch("click");
+  await snooze.dispatch("click");
+  await h.el("#ring-dismiss").dispatch("click");
+  assert.deepEqual(h.calls.filter(({ command }) => command === "snooze_alarm")
+    .map(({ args }) => ({ ...args })), [{ alarmId: "saved", automatic: false, minutes: 10 }]);
   assert.equal(h.calls.some(({ command }) => command === "dismiss_alarm"), false);
   request.resolve(null);
   await first;
@@ -737,30 +733,46 @@ test("syncSlider computes --fill percentage from actual min and max", () => {
   assert.equal(h.el("#al-volval").textContent, "55%");
 });
 
-test("IME composition prevents Enter from submitting search or alarm name", async () => {
+test("plain Enter submits Browse search while IME Enter leaves it untouched", async () => {
   const h = createHarness({
-    navigator: { userAgent: "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36" },
+    invoke(command) {
+      if (command === "browse_countries" || command === "browse_tags") return [];
+      if (command === "browse_stations") return { stations: [], offered: 0, hasMore: false };
+    },
   });
-  let searches = 0;
-  h.evaluate("wire(); browseSearch = () => { globalThis.__browseSearches = (globalThis.__browseSearches || 0) + 1; };");
-  h.el("#browse-query").focus();
+  h.evaluate("wire()");
+  const query = h.el("#browse-query");
+  query.focus();
+  query.value = "  late jazz  ";
+  const searches = () => h.calls.filter(({ command }) => command === "browse_stations");
   for (const ime of [{ key: "Enter", isComposing: true }, { key: "Enter", keyCode: 229 }]) {
-    const e = await h.el("#browse-query").dispatch("keydown", ime);
-    assert.equal(e.defaultPrevented, false);
+    assert.equal((await query.dispatch("keydown", ime)).defaultPrevented, false);
   }
-  searches = h.evaluate("globalThis.__browseSearches || 0");
-  assert.equal(searches, 0);
+  assert.equal(searches().length, 0);
+  const enter = await query.dispatch("keydown", { key: "Enter" });
+  assert.equal(enter.defaultPrevented, true);
+  assert.deepEqual(searches().map(({ args }) => args.query.name), ["late jazz"]);
+});
 
-  h.el("#station-filter").focus();
-  const filterEvent = await h.el("#station-filter").dispatch("keydown", { key: "Enter", isComposing: true });
+test("Android keeps station filter focus and alarm name editing during IME Enter", async () => {
+  const h = createHarness({ navigator: { userAgent: "Android 13" } });
+  h.evaluate("wire()");
+  const filter = h.el("#station-filter");
+  filter.tagName = "INPUT";
+  filter.focus();
+  const filterEvent = await filter.dispatch("keydown", { key: "Enter", isComposing: true });
   assert.equal(filterEvent.defaultPrevented, false);
-  assert.equal(h.document.activeElement, h.el("#station-filter"));
+  assert.equal(h.document.activeElement, filter);
+  assert.equal((await filter.dispatch("keydown", { key: "Enter" })).defaultPrevented, true);
+  assert.equal(h.document.activeElement, h.document.body);
 
   h.el("#al-name-dialog").open = true;
   h.el("#al-name-input").focus();
   const nameEvent = await h.el("#al-name-input").dispatch("keydown", { key: "Enter", keyCode: 229 });
   assert.equal(nameEvent.defaultPrevented, false);
   assert.equal(h.el("#al-name-dialog").open, true);
+  assert.equal((await h.el("#al-name-input").dispatch("keydown", { key: "Enter" })).defaultPrevented, true);
+  assert.equal(h.el("#al-name-dialog").open, false);
 });
 
 test("ensureHls lazily loads vendor/hls.min.js only when Hls is absent", async () => {
@@ -777,7 +789,7 @@ test("ensureHls lazily loads vendor/hls.min.js only when Hls is absent", async (
   assert.equal(resolved, originalHls);
 });
 
-test("Space on a ringing Snooze button uses native activation while background Space dismisses", async () => {
+test("Space stays with the focused Snooze button and dismisses when the background has focus", async () => {
   const h = createHarness();
   h.evaluate("wire()");
   ringFixture(h);
@@ -797,11 +809,12 @@ test("Space on a ringing Snooze button uses native activation while background S
 
 test("global Escape ignores IME/prevented events and only closes editors in the active pane", async () => {
   const h = createHarness();
-  const radio = h.el("#pane-radio");
-  const browse = h.el("#pane-browse");
-  radio.id = "pane-radio";
-  browse.id = "pane-browse";
-  radio.classList.add("on");
+  seedTabs(h, ["radio", "browse"]);
+  const [radio, browse] = h.queries.get(".pane");
+  const querySelector = h.document.querySelector;
+  h.document.querySelector = (selector) => selector === ".pane.on"
+    ? [radio, browse].find((pane) => pane.classList.contains("on")) : querySelector(selector);
+  h.el("#alarm-editor").classList.add("hidden");
   h.evaluate("wire()");
   h.evaluate("openStationEditor(null)");
   assert.equal(h.el("#station-editor").classList.contains("hidden"), false);
@@ -812,11 +825,14 @@ test("global Escape ignores IME/prevented events and only closes editors in the 
 
   radio.classList.remove("on");
   browse.classList.add("on");
-  await h.document.dispatch("keydown", { key: "Escape" });
+  const inactiveEscape = await h.document.dispatch("keydown", { key: "Escape" });
+  assert.equal(inactiveEscape.defaultPrevented, false);
   assert.equal(h.el("#station-editor").classList.contains("hidden"), false);
 
   browse.classList.remove("on");
   radio.classList.add("on");
+  await h.document.dispatch("keydown", { key: "Escape", defaultPrevented: true });
+  assert.equal(h.el("#station-editor").classList.contains("hidden"), false);
   const closeEscape = await h.document.dispatch("keydown", { key: "Escape" });
   assert.equal(closeEscape.defaultPrevented, true);
   assert.equal(h.el("#station-editor").classList.contains("hidden"), true);

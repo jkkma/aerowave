@@ -70,7 +70,6 @@ struct Session {
     interstitial_assets: HashSet<reqwest::Url>,
     last_seen: Instant,
     bytes: u64,
-    requests: u32,
 }
 
 struct CredentialClaim {
@@ -109,8 +108,8 @@ fn session_id() -> String {
     format!("{id:032x}")
 }
 
-/// `https://host:443/a/b` -> `https://host:443`. Compared as a whole, so a
-/// scheme or port change counts as a different origin.
+/// `https://host:8443/a/b` -> `https://host:8443`. Compared as a whole, so a
+/// change of scheme, host or nondefault port counts as a different origin.
 fn origin_of(url: &reqwest::Url) -> Option<String> {
     let host = url.host_str()?;
     Some(match url.port() {
@@ -219,7 +218,6 @@ impl Hls {
                 interstitial_assets: HashSet::new(),
                 last_seen: now,
                 bytes: 0,
-                requests: 0,
             },
         );
         Some(id)
@@ -260,7 +258,6 @@ impl Hls {
         if s.bytes >= MAX_SESSION_BYTES {
             return Err("this session has used its whole budget".into());
         }
-        s.requests += 1;
         s.last_seen = Instant::now();
         let mut target = url.clone();
         let playlist = playlist_identity(url);
@@ -566,18 +563,28 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
 
     async fn request_head(socket: &mut TcpStream) -> String {
-        let mut head = Vec::new();
-        while aerowave_core::icy::head_end(&head).is_none() {
-            let mut chunk = [0; 1024];
-            let read = socket.read(&mut chunk).await.unwrap();
-            assert!(read > 0 && head.len() < 8192);
-            head.extend_from_slice(&chunk[..read]);
+        String::from_utf8(crate::stream::fixture_request_head(socket).await).unwrap()
+    }
+
+    /// The Basic token in a request. Compare it exactly: a token that differs
+    /// only in case is another credential.
+    fn basic_token(head: &str) -> Result<Option<&str>, &'static str> {
+        let mut values = head.lines().filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("authorization").then_some(value)
+        });
+        match (values.next(), values.next()) {
+            (None, _) => Ok(None),
+            (Some(value), None) => match value.trim().split_once(' ') {
+                Some((scheme, token)) if scheme.eq_ignore_ascii_case("basic") => Ok(Some(token)),
+                _ => Err("not a Basic credential"),
+            },
+            _ => Err("more than one Authorization header"),
         }
-        String::from_utf8(head).unwrap()
     }
 
     #[tokio::test]
@@ -588,9 +595,9 @@ mod tests {
         let server = tokio::spawn(async move {
             for index in 0..3 {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let head = request_head(&mut socket).await.to_ascii_lowercase();
-                assert_eq!(head.contains("authorization: basic dtpw"), index != 2);
-                assert!(head.contains("range: bytes=0-3"));
+                let head = request_head(&mut socket).await;
+                assert_eq!(basic_token(&head), Ok((index != 2).then_some("dTpw")));
+                assert!(head.to_ascii_lowercase().contains("range: bytes=0-3"));
                 let answer = match index {
                     0 | 2 => "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nConnection: close\r\n\r\nsong".to_string(),
                     _ => format!("HTTP/1.1 302 Found\r\nLocation: {redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
@@ -656,11 +663,7 @@ mod tests {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let head = request_head(&mut socket).await;
                 assert_eq!(head.split_whitespace().nth(1), Some(path));
-                assert_eq!(
-                    head.to_ascii_lowercase()
-                        .contains("authorization: basic dtpw"),
-                    auth
-                );
+                assert_eq!(basic_token(&head), Ok(auth.then_some("dTpw")));
                 let response = format!(
                     "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -730,12 +733,7 @@ mod tests {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let head = request_head(&mut socket).await;
                 assert_eq!(head.split_whitespace().nth(1), Some(path));
-                let authorized = head.lines().any(|line| {
-                    line.split_once(':').is_some_and(|(name, value)| {
-                        name.eq_ignore_ascii_case("authorization") && value.trim() == "Basic dTpjaGlsZA=="
-                    })
-                });
-                if !authorized {
+                if basic_token(&head) != Ok(Some("dTpjaGlsZA==")) {
                     socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
                     return;
                 }
@@ -792,21 +790,18 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             for (path, credentials, status, body, redirect) in [
-                ("/first.m3u8", Some("Basic YTpi"), "302 Found", "", "Location: /first/live.m3u8\r\n"),
-                ("/first/live.m3u8", Some("Basic YTpi"), "200 OK", "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXTINF:6,\npiece.aac\n", ""),
-                ("/second.m3u8", Some("Basic Yzpk"), "200 OK", "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nsecond.aac\n", ""),
-                ("/first/piece.aac", Some("Basic YTpi"), "200 OK", "audio one", ""),
-                ("/first/key", Some("Basic YTpi"), "200 OK", "key", ""),
-                ("/second.aac", Some("Basic Yzpk"), "200 OK", "audio two", ""),
+                ("/first.m3u8", Some("YTpi"), "302 Found", "", "Location: /first/live.m3u8\r\n"),
+                ("/first/live.m3u8", Some("YTpi"), "200 OK", "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXTINF:6,\npiece.aac\n", ""),
+                ("/second.m3u8", Some("Yzpk"), "200 OK", "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nsecond.aac\n", ""),
+                ("/first/piece.aac", Some("YTpi"), "200 OK", "audio one", ""),
+                ("/first/key", Some("YTpi"), "200 OK", "key", ""),
+                ("/second.aac", Some("Yzpk"), "200 OK", "audio two", ""),
                 ("/other", None, "200 OK", "", ""),
             ] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let head = request_head(&mut socket).await;
                 assert_eq!(head.split_whitespace().nth(1), Some(path));
-                assert_eq!(head.lines().find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("authorization").then_some(value.trim())
-                }), credentials, "{path}");
+                assert_eq!(basic_token(&head), Ok(credentials), "{path}");
                 socket.write_all(format!("HTTP/1.1 {status}\r\n{redirect}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
         });

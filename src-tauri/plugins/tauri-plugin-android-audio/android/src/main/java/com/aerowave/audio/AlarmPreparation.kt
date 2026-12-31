@@ -120,8 +120,8 @@ internal object AlarmPreparation {
     if (!occurrence.snoozed && AlarmStateTransitions.isSkipped(alarm, occurrence.atMs)) return null
     val source = alarm.source as? NativeAlarmSource.Station ?: return null
     // A snooze retains the chosen backup or system tone instead of retrying its original station.
-    if (occurrence.snoozed && occurrence.heldKind != null && occurrence.heldKind != "station") return null
-    if (occurrence.snoozed && occurrence.heldUri != null && occurrence.heldKind != "station") return null
+    if (occurrence.snoozed && occurrence.heldKind != "station" &&
+      (occurrence.heldKind != null || occurrence.heldUri != null)) return null
     val station = state.stations.find { it.id == source.stationId && it.url.isNotBlank() }
       ?: return null
     return Candidate(

@@ -1,13 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { createHarness, deferred, flush, Element } = require("./frontend-harness.cjs");
-
-function option(value, label) {
-  const el = new Element("option");
-  el.value = value;
-  el.textContent = label;
-  return el;
-}
+const { createHarness, deferred, flush, option } = require("./frontend-harness.cjs");
 
 function seedSelects(h) {
   h.el("#browse-country").append(option("", "Any country"));
@@ -33,23 +26,13 @@ function browseHarness(stationReply) {
 }
 
 test("Browse renders rows before logos resolve and keeps letter fallbacks on missing or failed art", async () => {
-  const png = "data:image/png;base64,aW1hZ2U=";
   const pending = deferred();
   const logoUrls = [];
-  const h = createHarness({ invoke(command, args) {
+  const { h, png } = thumbnailHarness((command, args) => {
     if (command !== "station_logo") return undefined;
     logoUrls.push(args.url);
     return args.url.endsWith("good.png") ? pending.promise : Promise.reject(new Error("missing logo"));
-  } });
-  h.context.Image = class {
-    naturalWidth = 128;
-    naturalHeight = 128;
-    async decode() {}
-  };
-  const create = h.document.createElement;
-  h.document.createElement = tag => tag === "canvas" ? {
-    getContext: () => ({ drawImage() {} }), toDataURL: () => png,
-  } : create(tag);
+  });
   h.evaluate(`browseResults = [
     { name: "Good", url: "https://radio.test/good", favicon: "https://art.test/good.png" },
     { name: "Failed", url: "https://radio.test/failed", favicon: "https://art.test/fail.png" },
@@ -119,20 +102,21 @@ for (const favicon of ["", "https://art.test/dead.png"]) {
   test(`Browse recovers ${favicon ? "failed" : "missing"} artwork before playback, only when its row is visible`, async () => {
     const artwork = deferred();
     let observer;
+    const observed = new Set();
     const { h, png } = thumbnailHarness((command) => {
       if (command === "station_logo") throw new Error("HTTP 404");
       if (command === "station_art") return artwork.promise;
     });
     h.context.IntersectionObserver = class {
       constructor(callback) { this.callback = callback; observer = this; }
-      observe() {}
-      unobserve() {}
+      observe(target) { observed.add(target); }
+      unobserve(target) { observed.delete(target); }
     };
     h.context.favicon = favicon;
     h.evaluate(`browseResults = [{ name: "Radio", url: "https://radio.test/live", favicon }]; renderBrowse()`);
     const mark = h.el("#browse-list").children[0].children[0];
     assert.equal(h.calls.some(({ command }) => command === "station_art" || command === "station_logo"), false);
-    assert.ok(observer, "rows without a favicon still register for lazy artwork loading");
+    assert.ok(observed.has(mark), "the row registers its actual mark for lazy artwork loading");
     observer.callback([{ target: mark, isIntersecting: true }]);
     await flush();
     const lookup = h.calls.find(({ command }) => command === "station_art");
@@ -190,15 +174,20 @@ test("Browse bounds corrupt fallback attempts and caches failed recoveries", asy
 test("late recovered artwork cannot repaint a row replaced by a new Browse query", async () => {
   const old = deferred();
   const { h, png } = thumbnailHarness((command, args) => {
-    if (command === "station_art") return args.url.endsWith("old") ? old.promise : null;
+    if (command === "station_art") return args.url.endsWith("old")
+      ? old.promise : { url: "https://art.test/new.png", picture: png };
   });
   h.evaluate(`browseResults = [{ name: "Old", url: "https://radio.test/old", favicon: "" }]; renderBrowse()`);
   const oldMark = h.el("#browse-list").children[0].children[0];
+  const lookup = h.calls.find(({ command }) => command === "station_art");
+  assert.equal(lookup?.args.url, "https://radio.test/old");
   h.evaluate(`browseResults = [{ name: "New", url: "https://radio.test/new", favicon: "" }]; renderBrowse()`);
+  assert.deepEqual(h.calls.filter(({ command }) => command === "cancel_station_thumbnail")
+    .map(({ args }) => args.thumbnailId), [lookup.args.thumbnailId]);
   old.resolve({ url: "https://art.test/old.png", picture: png });
   await flush();
   assert.equal(oldMark.children[1].src, undefined);
-  assert.equal(h.el("#browse-list").children[0].children[0].children[1].src, undefined);
+  assert.equal(h.el("#browse-list").children[0].children[0].children[1].src, png);
 });
 
 test("a disposed incomplete artwork lookup cannot cache a miss for a later query", async () => {
@@ -997,7 +986,6 @@ test("a filter change commits the edited name before it refreshes counts", async
 
   assert.equal(facetQueries.length > 0, true);
   assert.equal(facetQueries.every((query) => query.name === "techno"), true);
-  assert.equal(facetQueries.some((query) => query.name === "old"), false);
 });
 
 test("a name-only search narrows every filter from one shared facet tally", async () => {

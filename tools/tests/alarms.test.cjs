@@ -9,7 +9,6 @@ function harness(options = {}) {
       // A replacement resource cannot retain the previous file's playhead.
       audio.currentTime = 0;
       audio.readyState = 0;
-      options.onLoad?.(audio);
     },
   });
 }

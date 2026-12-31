@@ -241,7 +241,7 @@ class AlarmActivityTest {
     assertFalse(activity.isFinishing)
     assertTrue(activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
 
-    AlarmPlaybackService.dismissIfMatching(context, ring.occurrenceId)
+    AlarmPlaybackService.stopIfMatching(context, ring.occurrenceId, snooze = false)
     Shadows.shadowOf(Looper.getMainLooper()).idleFor(600, TimeUnit.MILLISECONDS)
     assertTrue(activity.isFinishing)
     assertEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

@@ -330,8 +330,7 @@ fn first_http_url(candidates: [&str; 2]) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Is this an ISO 3166-1 alpha-2 country code? Anything else is refused
-/// rather than passed to the directory as a filter it would have to guess at.
+/// Check whether a country code consists of two ASCII letters.
 #[must_use]
 pub fn is_country_code(code: &str) -> bool {
     code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic())
@@ -353,16 +352,7 @@ pub fn sort_key(name: &str) -> String {
     lower.strip_prefix("the ").unwrap_or(&lower).to_string()
 }
 
-/// What kind of image these bytes are, by what they start with, or `None` if
-/// they are not an image at all.
-///
-/// The Content-Type a logo arrives under is not worth trusting: station art
-/// is hosted on whatever the broadcaster had lying around, and comes back
-/// labelled `text/html`, `application/octet-stream` and worse. The bytes
-/// themselves are not so easily wrong - and something that is not an image
-/// must not be handed to the webview as one.
-#[must_use]
-pub fn image_kind(bytes: &[u8]) -> Option<&'static str> {
+fn raster_image_kind(bytes: &[u8]) -> Option<&'static str> {
     const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     const JPEG: [u8; 3] = [0xff, 0xd8, 0xff];
     // An icon directory: two zero bytes, then type 1 (icon) or 2 (cursor).
@@ -389,6 +379,22 @@ pub fn image_kind(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&ICO) || bytes.starts_with(&CUR) {
         return Some("image/x-icon");
     }
+    None
+}
+
+/// What kind of image these bytes are, by what they start with, or `None` if
+/// they are not an image at all.
+///
+/// The Content-Type a logo arrives under is not worth trusting: station art
+/// is hosted on whatever the broadcaster had lying around, and comes back
+/// labelled `text/html`, `application/octet-stream` and worse. The bytes
+/// themselves are not so easily wrong - and something that is not an image
+/// must not be handed to the webview as one.
+#[must_use]
+pub fn image_kind(bytes: &[u8]) -> Option<&'static str> {
+    if let Some(kind) = raster_image_kind(bytes) {
+        return Some(kind);
+    }
 
     // SVG has no magic number, so this is the best that can be done: what the
     // document opens with, and whether the root element is in there at all.
@@ -408,7 +414,7 @@ pub fn image_kind(bytes: &[u8]) -> Option<&'static str> {
 /// Formats sent to `WebView2`. Inspect the payload because favicon hosts
 /// frequently serve generic, missing or inaccurate Content-Type headers.
 pub fn windows_station_image_kind(bytes: &[u8]) -> Option<&'static str> {
-    if let Some(kind) = image_kind(bytes).filter(|kind| *kind != "image/svg+xml") {
+    if let Some(kind) = raster_image_kind(bytes) {
         return Some(kind);
     }
     if is_avif(bytes) {
@@ -1871,9 +1877,6 @@ mod tests {
 
     #[test]
     fn mirror_candidates_stay_inside_the_directory_domain() {
-        // A plain hostname is not enough: `127.0.0.1` and `localhost` are
-        // both perfectly good hostnames, and a mirror list naming them would
-        // otherwise point the directory client at this machine.
         assert_eq!(
             directory_host_candidates(
                 [

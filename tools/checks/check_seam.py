@@ -1,9 +1,8 @@
-"""Check frontend IPC commands and events against the Rust implementation.
+"""Check literal IPC calls in src/app.js against Rust.
 
-A command the front end calls has to appear in the `generate_handler!` list in
-`lib.rs`, and an event the front end listens for has to be emitted from Rust.
-Neither is a compile error: the button simply does nothing, and the failure
-shows up in a running app rather than in a build.
+An unregistered desktop command can fail silently at runtime without a build error.
+The command check rejects names missing from generate_handler!.
+Listeners without a matching static Rust emitter produce an advisory.
 """
 
 import argparse
@@ -176,15 +175,12 @@ def main(argv=None):
 
     heard = listened()
     sent = emitted()
-    notes = []
     unheard = sorted(heard - sent)
     if unheard:
-        notes.append(
-            "listened for in app.js but never emitted from Rust: " + ", ".join(unheard)
+        print(
+            "IPC seam: listened for in app.js but never emitted from Rust: " + ", ".join(unheard),
+            file=sys.stderr,
         )
-    if notes:
-        message = "IPC seam: " + "; ".join(notes)
-        print(message, file=sys.stderr)
     return 0
 
 

@@ -1,6 +1,6 @@
 /* Read-only, on-demand checks. A successful inspection is never a wake test. */
 window.AlarmReadiness = {
-  create({ getContext, readNext, readPower, readAndroid, readConfig, readStorage, readFolder, localTime, formatWhen, formatAlarmTime }) {
+  create({ cloneData, getContext, readNext, readPower, readAndroid, readConfig, readStorage, readFolder, localTime, formatWhen, formatAlarmTime }) {
     const $ = id => document.querySelector("#readiness-" + id);
     const folderRequests = new Map();
     let generation = 0;
@@ -128,13 +128,7 @@ window.AlarmReadiness = {
         return request === generation;
       };
       try {
-        const rawContext = getContext();
-        let context;
-        if (typeof structuredClone === "function") context = structuredClone(rawContext);
-        else {
-          const serialized = JSON.stringify(rawContext);
-          context = serialized === undefined ? undefined : JSON.parse(serialized);
-        }
+        const context = cloneData(getContext());
         const [schedule, platform, config, storage] = await Promise.all([
           bounded(context.android ? readAndroid : readNext),
           context.android ? Promise.resolve({}) : bounded(readPower),

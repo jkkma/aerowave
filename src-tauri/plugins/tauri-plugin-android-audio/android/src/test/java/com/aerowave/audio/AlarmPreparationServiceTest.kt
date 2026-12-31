@@ -90,19 +90,32 @@ class AlarmPreparationServiceTest {
     }
   }
 
-  @Test fun emptyRingAndDismissStartsRemoveTheirBootstrap() {
+  @Test fun staleRingAndEmptyRestartRemoveTheirBootstrap() {
     val context = RuntimeEnvironment.getApplication()
     AlarmStateStore.update(context) { PersistedAlarmState() }
-    for (action in listOf(AlarmPlaybackService.ACTION_RING, AlarmPlaybackService.ACTION_DISMISS)) {
+    val stale = AlarmPlaybackService.intentFor(context, AlarmPlaybackService.ACTION_RING, "gone")
+    for (intent in listOf(stale, null)) {
       val controller = Robolectric.buildService(AlarmPlaybackService::class.java).create()
       val service = controller.get()
-      service.onStartCommand(AlarmPlaybackService.intentFor(context, action, "gone"), 0, 1)
+      service.onStartCommand(intent, 0, 1)
 
       assertTrue(Shadows.shadowOf(service).isStoppedBySelf)
       assertNull(Shadows.shadowOf(context.getSystemService(NotificationManager::class.java))
         .getNotification(71_002))
       controller.destroy()
     }
+  }
+
+  @Test fun aStaleNotificationDismissLeavesAnIndependentDurableRing() {
+    val context = RuntimeEnvironment.getApplication()
+    val active = ring()
+    val saved = AlarmStateStore.update(context) { PersistedAlarmState(ringing = active) }
+    val dismiss = AlarmActionReceiver.pendingIntent(context, AlarmPlaybackService.ACTION_DISMISS,
+      active.copy(occurrenceId = "gone"))
+    AlarmActionReceiver().onReceive(context, Shadows.shadowOf(dismiss).savedIntent)
+    Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+    assertEquals(saved, AlarmStateStore.snapshot(context))
   }
 
   @Test fun staleStartsDoNotStopOrReplaceAnActiveSilentPreparation() {
@@ -283,7 +296,9 @@ class AlarmPreparationServiceTest {
     restarted.destroy()
   }
 
-  @Test fun adoptedStationIsDurableBeforeItsSingleInitialFullScreenNotification() {
+  @Test
+  @Config(shadows = [AlarmPreparedFocusTest.NotificationRecorder::class])
+  fun adoptedStationIsDurableBeforeItsSingleInitialFullScreenNotification() {
     val context = RuntimeEnvironment.getApplication()
     val active = ring()
     AlarmStateStore.update(context) { PersistedAlarmState(ringing = active) }
@@ -291,18 +306,27 @@ class AlarmPreparationServiceTest {
     val service = controller.get()
     val stationUri = "https://example.org/caprice.aac"
 
-    service.postInitialRingingNotification(active, stationUri, "Radio Caprice", false)
+    val publications = AlarmPreparedFocusTest.NotificationRecorder.ringing
+    publications.clear()
+    try {
+      service.postInitialRingingNotification(active, stationUri, "Radio Caprice", false)
 
-    val persisted = AlarmStateStore.snapshot(context).ringing!!
-    assertEquals("station", persisted.sourceKind)
-    assertEquals(stationUri, persisted.sourceUri)
-    assertEquals("Radio Caprice", persisted.title)
-    val foreground = Shadows.shadowOf(service).lastForegroundNotification
-    assertEquals(AlarmPlaybackService.NOTIFICATION_ID,
-      Shadows.shadowOf(service).lastForegroundNotificationId)
-    assertEquals("Radio Caprice", foreground.extras.getCharSequence(Notification.EXTRA_TEXT))
-    assertSame(foreground, Shadows.shadowOf(context.getSystemService(NotificationManager::class.java))
-      .getNotification(AlarmPlaybackService.NOTIFICATION_ID))
-    controller.destroy()
+      val persisted = AlarmPreparedFocusTest.NotificationRecorder.firstRing!!
+      assertEquals("station", persisted.sourceKind)
+      assertEquals(stationUri, persisted.sourceUri)
+      assertEquals("Radio Caprice", persisted.title)
+      assertEquals(persisted, AlarmStateStore.snapshot(context).ringing)
+      val foreground = Shadows.shadowOf(service).lastForegroundNotification
+      assertEquals(AlarmPlaybackService.NOTIFICATION_ID,
+        Shadows.shadowOf(service).lastForegroundNotificationId)
+      assertEquals("Radio Caprice", foreground.extras.getCharSequence(Notification.EXTRA_TEXT))
+      assertSame(foreground, Shadows.shadowOf(context.getSystemService(NotificationManager::class.java))
+        .getNotification(AlarmPlaybackService.NOTIFICATION_ID))
+      assertEquals(listOf(foreground), publications)
+      assertTrue(foreground.fullScreenIntent != null)
+    } finally {
+      publications.clear()
+      controller.destroy()
+    }
   }
 }

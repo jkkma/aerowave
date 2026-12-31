@@ -13,12 +13,14 @@ import okhttp3.Credentials
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.asResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.buffer
 import okio.source
 
 class AlarmStreamResolverTest {
-  private data class Reply(val body: String, val code: Int = 200, val mime: String = "audio/mpeg", val location: String? = null, val brokenRead: Boolean = false)
+  private data class Reply(val body: String, val code: Int = 200, val mime: String = "audio/mpeg",
+    val location: String? = null, val brokenRead: Boolean = false, val unknownLength: Boolean = false)
 
   private fun fixture(replies: Map<String, Reply>, visited: MutableList<String>, before: () -> Unit = {}): OkHttpClient =
     OkHttpClient.Builder().addInterceptor { chain ->
@@ -36,7 +38,8 @@ class AlarmStreamResolverTest {
           override fun source() = object : InputStream() {
             override fun read(): Int = throw IOException("Fixture body disconnected")
           }.source().buffer()
-        } else reply.body.toResponseBody()).build()
+        } else if (reply.unknownLength) reply.body.byteInputStream().source().buffer().asResponseBody()
+        else reply.body.toResponseBody()).build()
     }.build()
 
   @Test fun exhaustedNestedPlaylistStillTriesItsWorkingSibling() {
@@ -93,6 +96,21 @@ class AlarmStreamResolverTest {
     assertEquals("https://radio.test/working.mp3",
       AlarmStreamResolver.resolveWithClient("https://radio.test/root.m3u", client).url)
     assertEquals(listOf("/root.m3u", "/broken.m3u", "/working.mp3"), visited)
+  }
+
+  @Test fun streamedPlaylistsHonorTheInclusiveByteLimitWithoutAContentLength() {
+    val limit = 256 * 1024
+    for (size in listOf(limit - 1, limit, limit + 1)) {
+      val playlist = "working.mp3\n#".padEnd(size, 'x')
+      val client = fixture(mapOf(
+        "/root.m3u" to Reply("stream.m3u\nfallback.mp3", mime = "audio/x-mpegurl"),
+        "/stream.m3u" to Reply(playlist, mime = "audio/x-mpegurl", unknownLength = true),
+        "/working.mp3" to Reply("audio"), "/fallback.mp3" to Reply("audio"),
+      ), mutableListOf())
+      val expected = if (size <= limit) "working.mp3" else "fallback.mp3"
+      assertEquals("https://radio.test/$expected",
+        AlarmStreamResolver.resolveWithClient("https://radio.test/root.m3u", client).url)
+    }
   }
 
   @Test fun nestedCandidateRecoveryDoesNotResetTheGlobalRequestBudget() {
@@ -187,13 +205,15 @@ class AlarmStreamResolverTest {
     val body = """
       [playlist]
       NumberOfEntries=2
-      File1=https://one.test/live
+      File1=https://one.test/live?x=1
       Title1=One
-      File2=relative/two.mp3
+      File2=
+      File3
+      File4=relative/two.mp3
     """.trimIndent()
 
     assertEquals(
-      listOf("https://one.test/live", "relative/two.mp3"),
+      listOf("https://one.test/live?x=1", "relative/two.mp3"),
       AlarmPlaylistParser.entries(AlarmPlaylistKind.PLS, body),
     )
   }

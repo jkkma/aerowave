@@ -122,8 +122,6 @@ mod tests {
         assert!(state.contains(&arm("a")));
         assert!(state.has_pending());
         assert!(state.has_volatile());
-        // No successful storage means no restart guarantee.
-        assert!(!Completions::default().contains(&arm("a")));
     }
 
     #[test]

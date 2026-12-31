@@ -86,10 +86,7 @@ class AlarmToneFallbackTest {
   }
 
   private fun focus(service: AlarmPlaybackService, change: Int) {
-    val field = AlarmPlaybackService::class.java.getDeclaredField("focusListener")
-    field.isAccessible = true
-    val listener = field.get(service) as AudioManager.OnAudioFocusChangeListener
-    listener.onAudioFocusChange(change)
+    registeredAlarmFocusListener(service).onAudioFocusChange(change)
     Shadows.shadowOf(Looper.getMainLooper()).idle()
   }
 
@@ -123,7 +120,7 @@ class AlarmToneFallbackTest {
     // A fresh claim has default sourceKind=tone but must still resolve its station.
     assertTrue(ringing?.note?.contains("selected station is no longer saved") == true)
 
-    AlarmPlaybackService.dismissIfMatching(context, active.occurrenceId)
+    AlarmPlaybackService.stopIfMatching(context, active.occurrenceId, snooze = false)
     Shadows.shadowOf(Looper.getMainLooper()).idle()
     assertNull(AlarmStateStore.snapshot(context).ringing)
     assertFalse(tone.playing)
@@ -367,7 +364,7 @@ class AlarmToneFallbackTest {
       assertEquals(0, replacementTone.stopCalls)
       assertEquals(replacement.occurrenceId, AlarmStateStore.snapshot(context).ringing?.occurrenceId)
       assertEquals(alarmUri.toString(), AlarmStateStore.snapshot(context).ringing?.sourceUri)
-      AlarmPlaybackService.dismissIfMatching(context, replacement.occurrenceId)
+      AlarmPlaybackService.stopIfMatching(context, replacement.occurrenceId, snooze = false)
       Shadows.shadowOf(Looper.getMainLooper()).idle()
       alternateWatchdog.run()
       assertNull(AlarmStateStore.snapshot(context).ringing)

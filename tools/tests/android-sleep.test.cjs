@@ -20,13 +20,15 @@ test("Android sleep chips use the native timer and ignore saved PC power actions
   const chips = [0, 15].map(minutes => Object.assign(new Element("button"), { dataset: { mins: String(minutes) } }));
   h.queries.set("#sleep-chips .chip", chips);
   h.el("#sleep-action").value = "shutdown";
+  h.el("#power-countdown").open = false;
   h.evaluate("wire()");
   await chips[1].dispatch("click");
   assert.equal(h.calls[0].command, "plugin:android-audio|set_sleep_timer");
   assert.deepEqual(JSON.parse(JSON.stringify(h.calls[0].args)), { payload: { minutes: 15 } });
   assert.equal(chips[1].getAttribute("aria-pressed"), "true");
   assert.match(h.el("#sleep-hint").textContent, /screen locked/);
-  assert.equal(h.el("#power-countdown").open, undefined);
+  assert.equal(h.el("#status-msg").textContent, "Stop audio in 15 minutes");
+  assert.equal(h.el("#power-countdown").open, false);
   await chips[0].dispatch("click");
   assert.equal(h.calls[1].command, "plugin:android-audio|cancel_sleep_timer");
   assert.equal(chips[0].getAttribute("aria-pressed"), "true");

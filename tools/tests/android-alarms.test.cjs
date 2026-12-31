@@ -22,17 +22,20 @@ const ring = (occurrenceId = "one") => ({
 });
 
 test("native alarm rendering never starts webview playback or a desktop timer", () => {
-  const h = createHarness({ navigator });
+  let starts = 0;
+  const h = createHarness({ navigator, onPlay: () => { starts++; } });
   h.context.fixture = snapshot(4, ring());
   h.evaluate("applyAndroidAlarmState(fixture)");
   assert.equal(h.el("#ringing").open, true);
   assert.equal(h.el("#ring-label").textContent, "Wake");
   assert.equal(h.evaluate("ringing.native"), true);
   assert.equal(h.evaluate("autoStopTimer"), null);
+  assert.equal(starts, 0);
   assert.equal(h.calls.length, 0);
   h.context.fixture = snapshot(5);
   h.evaluate("applyAndroidAlarmState(fixture)");
   assert.equal(h.el("#ringing").open, false);
+  assert.equal(starts, 0);
   assert.equal(h.calls.length, 0);
 });
 
@@ -120,10 +123,14 @@ test("alarm edits serialize and source-only saves do not replace canonical alarm
   assert.equal(Object.hasOwn(calls[1].args.payload, "alarms"), false);
 });
 
-test("revoked exact permission has visible guidance and no invented next alarm", () => {
+test("revoked exact permission shows guidance and clears the previous next alarm", async () => {
   const h = createHarness({ navigator });
-  h.context.fixture = snapshot(3, null, { permissions: { exact: "denied", notifications: "denied" } });
-  h.evaluate("applyAndroidAlarmState(fixture)");
+  h.context.fixture = snapshot(3, null, { next: { alarmId: "wake", label: "Wake", atMs: Date.now() + 3600000 } });
+  await h.evaluate("applyAndroidAlarmState(fixture); refreshNextAlarm()");
+  assert.match(h.el("#status-next").textContent, /^Next Wake/);
+  h.context.fixture = snapshot(4, null, { permissions: { exact: "denied", notifications: "denied" } });
+  await h.evaluate("applyAndroidAlarmState(fixture); refreshNextAlarm()");
+  assert.equal(h.el("#status-next").textContent, "");
   assert.match(h.el("#android-alarm-status").textContent, /Alarms & reminders/);
   assert.match(h.el("#android-alarm-status").textContent, /notifications/);
   assert.equal(h.el("#android-alarm-status").classList.contains("warn"), true);

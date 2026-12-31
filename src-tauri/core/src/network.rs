@@ -201,6 +201,7 @@ mod tests {
             "radio.localhost.",
         ] {
             assert!(!public_http_destination_allowed("https", host), "{host}");
+            assert!(!public_http_destination_allowed("http", host), "{host}");
         }
         assert!(!public_http_destination_allowed("file", "example.com"));
         assert!(!public_http_destination_allowed("https", ""));
@@ -210,23 +211,12 @@ mod tests {
     fn public_broadcasters_and_cdns_remain_reachable() {
         for host in [
             "radio.example.com",
+            "images.example.com",
             "8.8.8.8",
             "[2606:4700:4700::1111]",
             "[::ffff:8.8.8.8]",
         ] {
             assert!(public_http_destination_allowed("https", host), "{host}");
-        }
-    }
-
-    #[test]
-    fn artwork_initial_and_redirect_destinations_use_the_same_public_rule() {
-        assert!(public_http_destination_allowed(
-            "https",
-            "images.example.com"
-        ));
-        for private_target in ["127.0.0.1", "169.254.169.254", "radio.localhost"] {
-            assert!(!public_http_destination_allowed("http", private_target));
-            assert!(!public_http_destination_allowed("https", private_target));
         }
     }
 

@@ -140,27 +140,29 @@ test("an earlier unconfirmed write keeps card deletion busy until readback finis
 
 for (const interruption of ["tab switch", "ringing alarm"]) {
   test(`card deletion does not take focus back after a ${interruption}`, async () => {
-    const pending = deferred();
-    let native = [alarm("wake", 7), alarm("other", 20)];
-    const h = harness({ invoke: (command, args) => {
-      if (command === "save_alarms") return pending.promise.then(() => { native = clone(args.alarms); });
-      if (command === "get_state") return { alarms: clone(native) };
-    } });
-    h.context.initial = clone(native);
-    h.evaluate("state.alarms=initial; renderAlarms()");
-    const button = remove(h, "wake");
-    button.focus();
-    const deleting = button.dispatch("click");
+    for (const bodyFocus of [false, true]) {
+      const pending = deferred();
+      let native = [alarm("wake", 7), alarm("other", 20)];
+      const h = harness({ invoke: (command, args) => {
+        if (command === "save_alarms") return pending.promise.then(() => { native = clone(args.alarms); });
+        if (command === "get_state") return { alarms: clone(native) };
+      } });
+      h.context.initial = clone(native);
+      h.evaluate("state.alarms=initial; renderAlarms()");
+      const button = remove(h, "wake");
+      button.focus();
+      const deleting = button.dispatch("click");
 
-    const destination = h.el(interruption === "tab switch" ? "#tab-radio" : "#ring-dismiss");
-    if (interruption === "tab switch") h.el("#pane-alarms").classList.remove("on");
-    else h.evaluate("ringing={alarmId:'other'}");
-    destination.focus();
-    pending.resolve();
-    await deleting;
+      const destination = bodyFocus ? h.document.body : h.el(interruption === "tab switch" ? "#tab-radio" : "#ring-dismiss");
+      if (interruption === "tab switch") h.el("#pane-alarms").classList.remove("on");
+      else h.evaluate("ringing={alarmId:'other'}");
+      destination.focus();
+      pending.resolve();
+      await deleting;
 
-    assert.deepEqual(native.map(item => item.id), ["other"]);
-    assert.equal(h.document.activeElement, destination);
+      assert.deepEqual(native.map(item => item.id), ["other"]);
+      assert.equal(h.document.activeElement, destination);
+    }
   });
 }
 

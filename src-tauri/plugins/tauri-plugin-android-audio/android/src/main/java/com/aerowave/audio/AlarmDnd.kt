@@ -25,20 +25,11 @@ internal object AlarmDnd {
       manager.getNotificationChannel(AlarmPlaybackService.CHANNEL_ID)?.canBypassDnd()
     }
     val categories = policy?.priorityCategories
-    val alarmsAllowed = when {
+    fun allowed(category: Int): Boolean? = when {
       active == false -> true
       filter == NotificationManager.INTERRUPTION_FILTER_NONE -> false
       filter == NotificationManager.INTERRUPTION_FILTER_ALARMS -> true
-      categories != null ->
-        categories and NotificationManager.Policy.PRIORITY_CATEGORY_ALARMS != 0
-      else -> null
-    }
-    val mediaAllowed = when {
-      active == false -> true
-      filter == NotificationManager.INTERRUPTION_FILTER_NONE -> false
-      filter == NotificationManager.INTERRUPTION_FILTER_ALARMS -> true
-      categories != null ->
-        categories and NotificationManager.Policy.PRIORITY_CATEGORY_MEDIA != 0
+      categories != null -> categories and category != 0
       else -> null
     }
     val fullScreenSuppressed = when {
@@ -53,8 +44,8 @@ internal object AlarmDnd {
       put("access", access)
       putNullableBoolean("alarmBypass", alarmBypass)
       putNullableBoolean("fullScreenSuppressed", fullScreenSuppressed)
-      putNullableBoolean("alarmsAllowed", alarmsAllowed)
-      putNullableBoolean("mediaAllowed", mediaAllowed)
+      putNullableBoolean("alarmsAllowed", allowed(NotificationManager.Policy.PRIORITY_CATEGORY_ALARMS))
+      putNullableBoolean("mediaAllowed", allowed(NotificationManager.Policy.PRIORITY_CATEGORY_MEDIA))
     }
   }
 

@@ -296,12 +296,7 @@ internal class ChainedOpusTrackOutput(
 
   fun setFilteringEnabled(enabled: Boolean) {
     if (filteringEnabled == enabled) return
-    pending.reset()
-    removedDurationUs = 0L
-    awaitingTags = false
-    activeChainAdjustmentUs = 0L
-    activeChainBoundaryUs = 0L
-    forwardedBytes = 0
+    reset()
     filteringEnabled = enabled
   }
 

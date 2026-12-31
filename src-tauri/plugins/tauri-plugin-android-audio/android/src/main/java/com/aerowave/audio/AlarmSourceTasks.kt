@@ -18,7 +18,4 @@ internal class AlarmSourceTaskPool(maxWorkers: Int = 2) : Executor {
   internal fun shutdown() = pool.shutdownNow()
 }
 
-internal object AlarmSourceTasks : Executor {
-  private val pool = AlarmSourceTaskPool()
-  override fun execute(command: Runnable) = pool.execute(command)
-}
+internal val alarmSourceTasks: Executor = AlarmSourceTaskPool()

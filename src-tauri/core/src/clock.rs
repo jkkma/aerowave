@@ -1,8 +1,10 @@
 //! Convert instants with the same timezone rules the alarm scheduler uses.
 
 use chrono::{Datelike, Offset, TimeZone, Timelike};
+use serde::Serialize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WallTime {
     pub at_ms: i64,
     pub year: i32,
@@ -72,6 +74,20 @@ mod tests {
                 hour: 23,
                 minute: 59,
                 second: 59,
+            })
+        );
+    }
+
+    #[test]
+    fn wall_time_serializes_the_ipc_clock_fields() {
+        let zone = FixedOffset::west_opt(3 * 3600).unwrap();
+        let at_ms = utc_ms("2026-01-01T02:04:05.678Z");
+        let wall = local_time(&zone, at_ms).unwrap();
+        assert_eq!(
+            serde_json::to_value(wall).unwrap(),
+            serde_json::json!({
+                "atMs": at_ms, "year": 2025, "month": 12, "day": 31,
+                "hour": 23, "minute": 4, "second": 5
             })
         );
     }

@@ -113,7 +113,6 @@ mod platform {
         armed_at_ms: Option<i64>,
         last_failure: Option<(i64, Instant, String)>,
         awake: bool,
-        display_awake: bool,
         awake_request_failed: bool,
     }
 
@@ -124,7 +123,6 @@ mod platform {
                 armed_at_ms: None,
                 last_failure: None,
                 awake: false,
-                display_awake: false,
                 awake_request_failed: false,
             }
         }
@@ -202,7 +200,7 @@ mod platform {
             // Windows can drop execution-state requests on resume or a power-
             // source change. Reassert active requests on the owning scheduler
             // thread; only an already cleared request is safe to cache.
-            if !awake && !self.awake && !self.display_awake {
+            if !awake && !self.awake {
                 return Ok(());
             }
             // Timer wakes leave the display off. Alarm preparation and ringing
@@ -218,7 +216,6 @@ mod platform {
             // the calling thread's execution-state request.
             if unsafe { SetThreadExecutionState(flags) } != 0 {
                 self.awake = awake;
-                self.display_awake = display_awake;
                 self.awake_request_failed = false;
                 Ok(())
             } else {

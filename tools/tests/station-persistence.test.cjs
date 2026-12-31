@@ -166,7 +166,7 @@ for (const fail of [false, true]) {
   });
 }
 
-test("a station failure during close acknowledgement keeps the failed draft open", async () => {
+test("a station write failure during native close acknowledgement prevents close", async () => {
   const save = deferred();
   const acknowledgement = deferred();
   const h = fixture(command => {

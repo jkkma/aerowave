@@ -116,12 +116,10 @@ impl ThumbnailRequests {
     }
 }
 
-pub(crate) fn thumbnails() -> &'static ThumbnailRequests {
-    REQUESTS.get_or_init(ThumbnailRequests::default)
-}
-
-#[cfg(windows)]
 pub(crate) fn for_id(id: &str) -> &'static ThumbnailRequests {
+    #[cfg(not(windows))]
+    let _ = id;
+    #[cfg(windows)]
     if id.starts_with("playback") {
         // The active station should be able to load even while the Browse
         // thumbnails fill their slots. Exact-URL recovery can try several hosts.
@@ -131,10 +129,5 @@ pub(crate) fn for_id(id: &str) -> &'static ThumbnailRequests {
             timeout: Duration::from_secs(60),
         });
     }
-    thumbnails()
-}
-
-#[cfg(not(windows))]
-pub(crate) fn for_id(_: &str) -> &'static ThumbnailRequests {
-    thumbnails()
+    REQUESTS.get_or_init(ThumbnailRequests::default)
 }

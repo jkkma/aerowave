@@ -62,6 +62,30 @@ internal data class PlaybackSnapshot(
     )
   }
 
+  fun buffering(
+    request: PlayRequest,
+    volume: Float = request.volume,
+    knownTitle: String? = null,
+    positionMs: Long = 0,
+  ): PlaybackSnapshot = copy(
+    status = STATUS_BUFFERING,
+    generation = request.generation,
+    sourceUrl = request.sourceUrl,
+    stationUrl = request.stationUrl,
+    title = request.title,
+    stationId = request.stationId,
+    volume = volume,
+    error = null,
+    trackTitle = knownTitle.takeIf { request.showMetadata },
+    hiddenTrackTitle = knownTitle,
+    positionMs = positionMs,
+    playableUrl = request.url,
+    isHls = request.isHls,
+    showMetadata = request.showMetadata,
+    artworkDataUrl = request.artworkDataUrl,
+    sourceFolder = request.sourceFolder,
+    backupFolder = request.backupFolder,
+  )
 }
 
 internal const val STATUS_IDLE = "idle"
@@ -80,25 +104,7 @@ internal object AudioStateStore {
 
   fun beginColdPlay(context: Context, request: PlayRequest, startId: String): PlaybackSnapshot = update(context) {
     pendingColdPlay = startId
-    it.copy(
-      status = STATUS_BUFFERING,
-      generation = request.generation,
-      sourceUrl = request.sourceUrl,
-      stationUrl = request.stationUrl,
-      title = request.title,
-      stationId = request.stationId,
-      volume = request.volume,
-      error = null,
-      trackTitle = null,
-      hiddenTrackTitle = null,
-      positionMs = 0,
-      playableUrl = request.url,
-      isHls = request.isHls,
-      showMetadata = request.showMetadata,
-      artworkDataUrl = request.artworkDataUrl,
-      sourceFolder = request.sourceFolder,
-      backupFolder = request.backupFolder,
-    )
+    it.buffering(request)
   }
 
   fun acceptColdPlay(startId: String?): Boolean = synchronized(lock) {

@@ -71,7 +71,6 @@ class AlarmReceiver : BroadcastReceiver() {
           mapOf("reason" to "not_claimed"))
         return
       }
-      AlarmPlaybackService.markPending(ring.occurrenceId)
       try {
         startService(
           context,
@@ -126,17 +125,10 @@ class AlarmReceiver : BroadcastReceiver() {
     AndroidAlarmScheduler.ACTION_FIRE -> "fire"
     AndroidAlarmScheduler.ACTION_PREPARE -> "prepare"
     AlarmServiceStarter.ACTION_RECOVER_START -> "recover_start"
-    Intent.ACTION_BOOT_COMPLETED -> "boot_completed"
-    Intent.ACTION_LOCKED_BOOT_COMPLETED -> "locked_boot_completed"
-    Intent.ACTION_MY_PACKAGE_REPLACED -> "package_replaced"
-    Intent.ACTION_TIME_CHANGED -> "clock_changed"
-    Intent.ACTION_TIMEZONE_CHANGED -> "timezone_changed"
-    AlarmManagerPermissionReceiver.ACTION_PERMISSION_CHANGED -> "exact_access_changed"
-    else -> "other"
+    else -> AndroidAlarmScheduler.systemActionName(action)
   }
 }
 
-/** Manifest alias kept separate so the exact-permission action is explicit. */
 internal object AlarmManagerPermissionReceiver {
   const val ACTION_PERMISSION_CHANGED = "android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED"
 }

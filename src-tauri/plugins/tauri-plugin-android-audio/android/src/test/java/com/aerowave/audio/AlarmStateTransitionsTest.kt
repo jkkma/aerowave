@@ -78,8 +78,6 @@ class AlarmStateTransitionsTest {
     val state = PersistedAlarmState(alarms = listOf(alarm), ringing = newRing)
     val requested = ScheduledOccurrence("wake", "later", 600_000, true)
     assertSame(state, AlarmStateTransitions.snooze(state, oldRing, requested, true))
-    assertEquals("new", state.ringing?.occurrenceId)
-    assertNull(state.snoozes["wake"])
   }
 
   @Test
