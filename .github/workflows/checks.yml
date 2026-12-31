@@ -16,8 +16,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: checks-${{ github.workflow }}-${{ github.ref }}
-  # A later main push must not interrupt a tag/asset publication half-way.
+  # Each push has its own vendor delta. A shared group replaces pending runs.
+  group: checks-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -63,12 +63,45 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2022]
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - &checkout-rust
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
+          # Include the PR merge parents and the usual single-commit push base.
+          fetch-depth: 2
           persist-credentials: false
+      - &rust-scope
+        name: Check for documentation and contributor guidance changes only
+        id: rust-scope
+        if: >-
+          github.event_name == 'pull_request' ||
+          (github.event_name == 'push' && toJSON(github.event.forced) == 'false' &&
+           github.event.head_commit.message && !startsWith(github.event.head_commit.message, 'Release '))
+        continue-on-error: true
+        shell: bash
+        env:
+          BASE_SHA: ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.sha) || (github.event_name == 'push' && github.event.before) }}
+        run: |
+          # Prove the base is available and belongs to the tested history.
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 0
+          git merge-base --is-ancestor "$BASE_SHA" HEAD || exit 0
+          # An intentional empty commit still runs the Rust checks.
+          if git diff --quiet --no-ext-diff --no-textconv --ignore-submodules=none "$BASE_SHA" HEAD --; then
+            exit 0
+          elif [[ $? != 1 ]]; then
+            exit 0
+          fi
+          # Treat renames as deletion plus addition to inspect both paths.
+          if git diff --quiet --no-ext-diff --no-textconv --no-renames --ignore-submodules=none "$BASE_SHA" HEAD -- \
+              ':(top,exclude,literal)README.md' ':(top,exclude,literal)AGENTS.md' \
+              ':(top,exclude,glob)docs/**/*.md' \
+              ':(top,exclude,glob).agents/skills/**' ':(top,exclude,glob).codex/agents/**'; then
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+          fi
       - name: Select stable Rust on the hosted runner
+        if: steps.rust-scope.outputs.skip != 'true'
         run: rustup toolchain install stable --profile minimal --no-self-update
       - name: Test GUI-independent core with the committed lockfile
+        if: steps.rust-scope.outputs.skip != 'true'
         run: cargo +stable test --manifest-path src-tauri/Cargo.toml --locked -p aerowave-core
 
   native-check:
@@ -80,32 +113,34 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2022]
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
+      - *checkout-rust
+      - *rust-scope
       - name: Linux compilation prerequisites
-        if: runner.os == 'Linux'
+        if: steps.rust-scope.outputs.skip != 'true' && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             build-essential pkg-config libssl-dev libxdo-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev
       - name: Select stable Rust on the hosted runner
+        if: steps.rust-scope.outputs.skip != 'true'
         run: rustup toolchain install stable --profile minimal --no-self-update
       - name: Install Rustfmt and Clippy
-        if: runner.os == 'Windows'
+        if: steps.rust-scope.outputs.skip != 'true' && runner.os == 'Windows'
         run: rustup component add --toolchain stable rustfmt clippy
       - name: Check Rust formatting
-        if: runner.os == 'Windows'
+        if: steps.rust-scope.outputs.skip != 'true' && runner.os == 'Windows'
         run: cargo +stable fmt --manifest-path src-tauri/Cargo.toml --all --check
       - name: Lint the Rust workspace with pedantic checks
-        if: runner.os == 'Windows'
+        if: steps.rust-scope.outputs.skip != 'true' && runner.os == 'Windows'
         run: cargo +stable clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings -D clippy::pedantic
       # The app crate has test=false: GUI dependencies are compile-checked,
       # while runnable Rust regression tests belong in aerowave-core.
       - name: Compile-check the workspace without packaging or launching the app
+        if: steps.rust-scope.outputs.skip != 'true'
         run: cargo +stable check --manifest-path src-tauri/Cargo.toml --workspace --locked
       - name: Compile-check the workspace on its minimum supported Rust toolchain
+        if: steps.rust-scope.outputs.skip != 'true'
         shell: pwsh
         run: |
           $metadata = cargo +stable metadata --manifest-path src-tauri/Cargo.toml --locked --no-deps --format-version 1 | ConvertFrom-Json
@@ -116,7 +151,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo "+$minimum" check --manifest-path src-tauri/Cargo.toml --workspace --all-targets --locked
       - name: Run Windows radio fixtures over loopback
-        if: runner.os == 'Windows'
+        if: steps.rust-scope.outputs.skip != 'true' && runner.os == 'Windows'
         shell: pwsh
         env:
           NO_PROXY: 127.0.0.1,localhost,::1
@@ -131,7 +166,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo +stable run --manifest-path src-tauri/Cargo.toml --locked --offline --example sourcecheck
       - name: Install Linux media-session test dependencies
-        if: runner.os == 'Linux'
+        if: steps.rust-scope.outputs.skip != 'true' && runner.os == 'Linux'
         run: |
           sudo apt-get install --no-install-recommends -y \
             dbus-daemon gir1.2-webkit2-4.1 gstreamer1.0-plugins-good \
@@ -141,7 +176,7 @@ jobs:
             gst-inspect-1.0 "$element" > /dev/null
           done
       - name: Verify Linux MPRIS artwork on a private session bus
-        if: runner.os == 'Linux'
+        if: steps.rust-scope.outputs.skip != 'true' && runner.os == 'Linux'
         run: |
           cargo +stable build --manifest-path src-tauri/Cargo.toml --locked --example networkcheck
           timeout 90s dbus-run-session -- xvfb-run -a bash -eu -c '
@@ -155,6 +190,8 @@ jobs:
     name: Publish Windows 0.16.0 prerelease
     needs: [regressions, rust-core, native-check]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'jkkma/aerowave' && startsWith(github.event.head_commit.message, 'Release Aerowave 0.16.0 prerelease')
+    # Serialize publication attempts after all of this push's checks succeed.
+    concurrency: checks-${{ github.workflow }}-windows-prerelease-0-16-0
     runs-on: windows-2022
     timeout-minutes: 60
     permissions:
