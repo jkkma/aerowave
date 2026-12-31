@@ -90,3 +90,7 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
+
+# Save debug symbol generation for workspace crates in dev and test builds.
+[profile.dev.package."*"]
+debug = 0

@@ -670,6 +670,14 @@ npm run dev          # tauri dev
 npm run build        # NSIS installer in src-tauri/target/release/bundle
 ```
 
+Local Rust dev and test builds keep full debug information for workspace crates
+and omit it for dependencies. To enable symbols for a dependency such as
+`reqwest`, run this from the repository root.
+
+```sh
+cargo --config 'profile.dev.package.reqwest.debug=2' build --manifest-path src-tauri/Cargo.toml --locked --bin aerowave
+```
+
 Desktop debug builds start the Tauri MCP Bridge on `127.0.0.1:9223`. If that
 port is busy, use the port printed at startup. With `npm run dev` running,
 start a Tauri MCP driver session to inspect the webview or monitor IPC.
