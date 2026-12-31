@@ -75,10 +75,6 @@ jobs:
     name: Native compile check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
     strategy:
       fail-fast: false
       matrix:
@@ -94,6 +90,12 @@ jobs:
           sudo apt-get install --no-install-recommends -y \
             build-essential pkg-config libssl-dev libxdo-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev
+      - name: Configure native Cargo profiles
+        shell: pwsh
+        run: |
+          'CARGO_INCREMENTAL=0' >> $env:GITHUB_ENV
+          'CARGO_PROFILE_DEV_DEBUG=0' >> $env:GITHUB_ENV
+          'CARGO_PROFILE_TEST_DEBUG=0' >> $env:GITHUB_ENV
       - name: Select stable Rust on the hosted runner
         run: rustup toolchain install stable --profile minimal --no-self-update
       - name: Install Rustfmt and Clippy
@@ -121,8 +123,9 @@ jobs:
           RUSTUP_TOOLCHAIN: stable
         with:
           workspaces: src-tauri
-          key: ${{ matrix.os }}
-          env-vars: ImageVersion
+          # Keep the namespace stable across job IDs. The action adds OS and architecture.
+          shared-key: aerowave-native-check
+          env-vars: ImageOS ImageVersion
           cache-bin: 'false'
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'jkkma/aerowave' }}
       - name: Lint the Rust workspace with pedantic checks
