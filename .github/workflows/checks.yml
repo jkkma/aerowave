@@ -75,6 +75,10 @@ jobs:
     name: Native compile check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     strategy:
       fail-fast: false
       matrix:
@@ -98,6 +102,29 @@ jobs:
       - name: Check Rust formatting
         if: runner.os == 'Windows'
         run: cargo +stable fmt --manifest-path src-tauri/Cargo.toml --all --check
+      - name: Install the minimum supported Rust toolchain
+        id: minimum-rust
+        shell: pwsh
+        run: |
+          $metadata = cargo +stable metadata --manifest-path src-tauri/Cargo.toml --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $minimum = $metadata.packages | Where-Object name -eq 'aerowave' | Select-Object -ExpandProperty rust_version
+          if (-not $minimum) { throw 'The workspace does not declare a minimum Rust version.' }
+          rustup toolchain install $minimum --profile minimal --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "version=$minimum" >> $env:GITHUB_OUTPUT
+      # The cache keys include both installed compilers. Keep the MSRV outputs
+      # under the cache root but separate from the stable fixture binaries.
+      - name: Cache native Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.os }}
+          env-vars: ImageVersion
+          cache-bin: 'false'
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'jkkma/aerowave' }}
       - name: Lint the Rust workspace with pedantic checks
         if: runner.os == 'Windows'
         run: cargo +stable clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings -D clippy::pedantic
@@ -107,14 +134,11 @@ jobs:
         run: cargo +stable check --manifest-path src-tauri/Cargo.toml --workspace --locked
       - name: Compile-check the workspace on its minimum supported Rust toolchain
         shell: pwsh
+        env:
+          CARGO_TARGET_DIR: src-tauri/target/msrv
+          RUST_MINIMUM: ${{ steps.minimum-rust.outputs.version }}
         run: |
-          $metadata = cargo +stable metadata --manifest-path src-tauri/Cargo.toml --locked --no-deps --format-version 1 | ConvertFrom-Json
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $minimum = $metadata.packages | Where-Object name -eq 'aerowave' | Select-Object -ExpandProperty rust_version
-          if (-not $minimum) { throw 'The workspace does not declare a minimum Rust version.' }
-          rustup toolchain install $minimum --profile minimal --no-self-update
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo "+$minimum" check --manifest-path src-tauri/Cargo.toml --workspace --all-targets --locked
+          cargo "+$env:RUST_MINIMUM" check --manifest-path src-tauri/Cargo.toml --workspace --all-targets --locked
       - name: Run Windows radio fixtures over loopback
         if: runner.os == 'Windows'
         shell: pwsh
