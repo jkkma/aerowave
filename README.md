@@ -47,7 +47,8 @@ Wake up to a radio station, or to a random track out of a folder you point it at
   fetches the stream itself — following playlists and redirects, and speaking
   Shoutcast v1 where that is what answers — and `<audio>` plays from there.
   Loopback only, unguessable per-station tokens, `GET` only, and a `Host` that
-  must be loopback too. `cargo run --example relaycheck` exercises the whole of
+  must be loopback too. From `src-tauri`,
+  `cargo run -p aerowave-fixtures --example relaycheck` exercises the whole of
   it against real stations without starting the app.
 - **What the relay tells a broadcaster it is turns out to matter more than
   expected, and not in the direction 0.5.0 guessed.** That release had it
@@ -693,10 +694,13 @@ Run the native fixture checks from the repository root to exercise stream
 selection, HLS, directory requests and station artwork without opening the app.
 
 ```powershell
-cargo test --manifest-path src-tauri/Cargo.toml --locked --example networkcheck
-cargo run --manifest-path src-tauri/Cargo.toml --locked --example networkcheck
-cargo run --manifest-path src-tauri/Cargo.toml --locked --example directorycheck
+cargo test --manifest-path src-tauri/Cargo.toml --locked -p aerowave-fixtures --example networkcheck
+cargo run --manifest-path src-tauri/Cargo.toml --locked -p aerowave-fixtures --example networkcheck
+cargo run --manifest-path src-tauri/Cargo.toml --locked -p aerowave-fixtures --example directorycheck
 ```
+
+The fixtures in `src-tauri/examples/` compile the app's own source files but are
+a separate crate without Tauri, so running them does not build the desktop app.
 
 Native decoding and audio output require separate playback checks on Windows
 and Linux.
@@ -720,6 +724,7 @@ src-tauri/src/
   stream.rs          playlist resolution, ICY metadata, the Shoutcast fallback
   browse.rs          searching the radio-browser.info directory
 src-tauri/core/      pure logic, no GUI dependencies, where the tests are
+src-tauri/examples/  fixtures that run the native sources above without Tauri
 tools/make_icon.py   draws the app icon (Pillow)
 tools/shot.ps1       screenshots the running window, for checking the look
 tools/orb-preview.html  the orb on its own, for working on it without a rebuild

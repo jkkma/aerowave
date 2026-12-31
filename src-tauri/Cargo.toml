@@ -1,8 +1,29 @@
 [workspace]
-members = ["core", "plugins/tauri-plugin-android-audio"]
+members = ["core", "examples", "plugins/tauri-plugin-android-audio"]
 
 [workspace.package]
 rust-version = "1.88"
+
+# Declared once for the app and the fixtures in examples/, which compile the same
+# modules and must not ask for other versions or features than the app does.
+[workspace.dependencies]
+aerowave-core = { path = "core" }
+# Station artwork reaches the webview inline, as a data URL.
+base64 = "0.22"
+chrono = "0.4"
+futures-util = "0.3"
+# Relayed artwork is decoded once before Linux media controls may fetch it.
+image = { version = "0.25", default-features = false, features = ["png"] }
+num-traits = "0.2"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "charset", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# net/io-util are for the Shoutcast fallback in stream.rs, which has to
+# talk to those servers over a socket rather than through an HTTP client.
+tokio = { version = "1", features = ["time", "sync", "net", "io-util"] }
+walkdir = "2"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Shutdown", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
@@ -18,6 +39,8 @@ authors = ["jkkma"]
 edition = "2021"
 license = "MIT"
 rust-version.workspace = true
+# examples/ is a workspace member of its own, built without Tauri.
+autoexamples = false
 
 [lints]
 workspace = true
@@ -37,30 +60,22 @@ name = "aerowave"
 path = "src/main.rs"
 test = false
 
-# The relaycheck example runs the relay outside the app, so it needs a
-# runtime of its own. Dev-only: none of this reaches a release build.
-[dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-aerowave-core = { path = "core" }
+aerowave-core.workspace = true
 tauri = { version = "2", features = ["image-png", "protocol-asset"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-chrono = "0.4"
-num-traits = "0.2"
-walkdir = "2"
-rand = "0.8"
-# Station artwork reaches the webview inline, as a data URL.
-base64 = "0.22"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "charset", "http2"] }
-# net/io-util are for the Shoutcast fallback in stream.rs, which has to
-# talk to those servers over a socket rather than through an HTTP client.
-tokio = { version = "1", features = ["time", "sync", "net", "io-util"] }
-futures-util = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+num-traits.workspace = true
+walkdir.workspace = true
+rand.workspace = true
+base64.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
@@ -75,14 +90,13 @@ rodio = { version = "=0.20.1", default-features = false }
 [target.'cfg(target_os = "android")'.dependencies]
 tauri-plugin-android-audio = { path = "plugins/tauri-plugin-android-audio" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+image.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 # auto-launch tells us one bit; the logon entry has more to say than that.
 winreg = "0.55"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Shutdown", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
-
-[target.'cfg(windows)'.dev-dependencies]
-# The power probe intercepts display-off requests in its own message-only window.
-windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }
+windows-sys.workspace = true
 
 [profile.release]
 codegen-units = 1

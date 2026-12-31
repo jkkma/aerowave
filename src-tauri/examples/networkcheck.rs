@@ -1,5 +1,6 @@
 //! Local regression fixtures for the production stream, relay and HLS paths.
-//! Run with `cargo run --example networkcheck`; no app or user settings open.
+//! Run with `cargo run -p aerowave-fixtures --example networkcheck`; no app or
+//! user settings open.
 
 #![allow(dead_code)]
 
@@ -568,7 +569,7 @@ async fn guarded_redirects() {
 #[cfg(target_os = "linux")]
 async fn local_files() {
     let fixture_dir =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/network-fixtures");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/network-fixtures");
     std::fs::create_dir_all(&fixture_dir).unwrap();
     let path = fixture_dir.join("relay-bytes.wav");
     let bytes: Vec<u8> = (0u8..251).cycle().take(256 * 1024).collect();

@@ -1,0 +1,55 @@
+[package]
+name = "aerowave-fixtures"
+# stream.rs sends this as its User-Agent, so keep it equal to the app version.
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Fixtures that run the app's native sources without Tauri"
+publish = false
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+# The fixtures include the app's modules by path, so each one tests the shipped
+# source. Leave Tauri out: it is most of the desktop build, and a module that
+# starts to need it should fail to compile here.
+[dev-dependencies]
+aerowave-core.workspace = true
+base64.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+num-traits.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+walkdir.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+image.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+# The power probe intercepts display-off requests in its own message-only window.
+windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi"] }
+
+[[example]]
+name = "directorycheck"
+path = "directorycheck.rs"
+
+[[example]]
+name = "networkcheck"
+path = "networkcheck.rs"
+
+[[example]]
+name = "powercheck"
+path = "powercheck.rs"
+
+[[example]]
+name = "relaycheck"
+path = "relaycheck.rs"
+
+[[example]]
+name = "sourcecheck"
+path = "sourcecheck.rs"

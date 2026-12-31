@@ -150,7 +150,7 @@ physical Close and tray-menu controls during this check.
 
 ## Power timer checks
 
-`cargo run --manifest-path src-tauri/Cargo.toml --example powercheck` reads the
+`cargo run --manifest-path src-tauri/Cargo.toml -p aerowave-fixtures --example powercheck` reads the
 current Windows capabilities and active AC/battery wake policy, briefly arms a
 wake timer for tomorrow, then cancels it. It also acquires/releases the
 system and display keep-awake requests, including a change of display state
@@ -204,7 +204,7 @@ a later successful save retained the original alarms and wake setting. These
 checks did not suspend or shut down Windows and do not establish speaker
 audibility or Android device behavior.
 
-`cargo run --manifest-path src-tauri/Cargo.toml --example sourcecheck --locked`
+`cargo run --manifest-path src-tauri/Cargo.toml -p aerowave-fixtures --example sourcecheck --locked`
 exercises the production folder workers with a stalled preferred-folder fixture
 and a responsive backup. It checks separate worker capacity and abandoned queued
 work without touching app settings or a real network share. The core tests check

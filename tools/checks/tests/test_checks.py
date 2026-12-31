@@ -143,7 +143,9 @@ class ProcessTreeTests(unittest.TestCase):
 
 class ReleaseChecksTests(unittest.TestCase):
     def test_strict_version_check_rejects_stale_and_missing_lock_entries(self):
-        for lock in ({"aerowave": "1", "aerowave-core": "0"}, {"aerowave": "1"}):
+        current = dict.fromkeys(check_version.LOCK_PACKAGES, "1")
+        for lock in ({**current, "aerowave-core": "0"}, {**current, "aerowave-fixtures": "0"},
+                     {"aerowave": "1"}):
             with patch.object(check_version, "json_version", return_value="1"), \
                     patch.object(check_version, "cargo_package_version", return_value="1"), \
                     patch.object(check_version, "cargo_lock_versions", return_value=lock):
