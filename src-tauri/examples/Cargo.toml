@@ -1,7 +1,7 @@
 [package]
 name = "aerowave-fixtures"
 # stream.rs sends this as its User-Agent, so keep it equal to the app version.
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "MIT"
 description = "Fixtures that run the app's native sources without Tauri"
